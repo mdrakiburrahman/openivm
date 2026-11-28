@@ -22,6 +22,7 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
 
 #include <cctype>
@@ -751,6 +752,25 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection 
 	                    lineage.output_col.c_str(), lineage.key_source.c_str(),
 	                    static_cast<unsigned long long>(lineage.key_occurrence));
 	return true;
+}
+
+case_insensitive_map_t<idx_t> CountPlanScans(LogicalOperator &op) {
+	case_insensitive_map_t<idx_t> counts;
+	vector<LogicalOperator *> pending = {&op};
+	while (!pending.empty()) {
+		auto *node = pending.back();
+		pending.pop_back();
+		if (node->type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = node->Cast<LogicalGet>();
+			auto table = get.GetTable();
+			counts[table ? SqlUtils::FullName(table->catalog.GetName(), table->schema.name, table->name)
+			             : get.function.GetName().GetIdentifierName()]++;
+		}
+		for (auto &child : node->children) {
+			pending.push_back(child.get());
+		}
+	}
+	return counts;
 }
 
 bool IsEmptyDeltaPlan(LogicalOperator *op) {

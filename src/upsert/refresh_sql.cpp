@@ -1705,46 +1705,52 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		string compute_delta = "select * from ComputeDelta('" + SqlUtils::EscapeValue(internal_catalog_name) + "','" +
 		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
 		                       "');";
-		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
-		auto compute_delta_plan_start = profile_now();
-		auto p = Parser::GetBuiltinParser();
-		p.ParseQuery(compute_delta);
-
-		con.BeginTransaction();
-		auto &con_ctx = planning_context;
-		OPENIVM_DEBUG_PRINT("[UPSERT] Creating planner...\n");
-		Planner planner(con_ctx);
-		OPENIVM_DEBUG_PRINT("[UPSERT] CreatePlan...\n");
-		planner.CreatePlan(std::move(p.statements[0]));
-		auto plan = std::move(planner.plan);
-		OPENIVM_DEBUG_PRINT("[UPSERT] Plan created. Running optimizer...\n");
-		// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
-		// delta plan data-independent (the rewrite rule fires within this Optimize()).
-		auto disabled =
-		    string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," + FinalPlanDisabledOptimizers(con_ctx, cross_system);
-		// Projection pullup merges join subtrees across projections. Keep those
-		// boundaries when Spark can reuse unchanged joins outside the delta union.
-		if (active_facts.target_dialect == SqlDialect::SPARK &&
-		    std::any_of(active_facts.delta_shape.begin(), active_facts.delta_shape.end(),
-		                [](const auto &source) { return StringUtil::CIEquals(source.second, "UNCHANGED"); })) {
-			disabled += ",projection_pullup";
-			OPENIVM_DEBUG_PRINT("[UPSERT] Preserving join boundaries for Spark refresh with unchanged sources\n");
-		}
-		ScopedDisabledOptimizers disabled_optimizers(con_ctx, disabled);
-		Optimizer optimizer(*planner.binder, con_ctx);
-		plan = optimizer.Optimize(std::move(plan)); // this transforms the plan into an incremental plan
-		OPENIVM_DEBUG_PRINT("[UPSERT] Optimizer done.\n");
-		con.Rollback();
-		add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
-		string raw_refresh_sql;
 		// The delta rows are written by position; name the internal delta table and its columns.
 		string delta_insert_target = delta_view_name + " (" + SqlUtils::JoinQuotedColumns(column_names) + ")";
-		if (IsEmptyDeltaPlan(plan.get())) {
-			raw_refresh_sql =
-			    BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, active_facts.target_dialect);
-			OPENIVM_DEBUG_PRINT("[UPSERT] Delta plan is empty; generated no-op delta insert for '%s'\n",
-			                    view_name.c_str());
-		} else {
+		struct CompiledDelta {
+			string sql;
+			string inline_select;
+			case_insensitive_map_t<idx_t> scans;
+		};
+		auto compile_delta = [&](bool keep_join_boundaries) {
+			CompiledDelta compiled;
+			OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
+			auto compute_delta_plan_start = profile_now();
+			auto p = Parser::GetBuiltinParser();
+			p.ParseQuery(compute_delta);
+
+			con.BeginTransaction();
+			auto &con_ctx = planning_context;
+			OPENIVM_DEBUG_PRINT("[UPSERT] Creating planner...\n");
+			Planner planner(con_ctx);
+			OPENIVM_DEBUG_PRINT("[UPSERT] CreatePlan...\n");
+			planner.CreatePlan(std::move(p.statements[0]));
+			auto plan = std::move(planner.plan);
+			OPENIVM_DEBUG_PRINT("[UPSERT] Plan created. Running optimizer...\n");
+			// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
+			// delta plan data-independent (the rewrite rule fires within this Optimize()).
+			auto disabled =
+			    string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," + FinalPlanDisabledOptimizers(con_ctx, cross_system);
+			// Projection pullup merges join subtrees across projections. Keeping those boundaries lets the join
+			// rule treat a projected join subtree as one leaf, so an unchanged input joined above it is scanned
+			// once outside the union of delta arms instead of once per arm.
+			if (keep_join_boundaries) {
+				disabled += ",projection_pullup";
+			}
+			ScopedDisabledOptimizers disabled_optimizers(con_ctx, disabled);
+			Optimizer optimizer(*planner.binder, con_ctx);
+			plan = optimizer.Optimize(std::move(plan)); // this transforms the plan into an incremental plan
+			OPENIVM_DEBUG_PRINT("[UPSERT] Optimizer done.\n");
+			con.Rollback();
+			add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
+			if (IsEmptyDeltaPlan(plan.get())) {
+				compiled.sql =
+				    BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, active_facts.target_dialect);
+				OPENIVM_DEBUG_PRINT("[UPSERT] Delta plan is empty; generated no-op delta insert for '%s'\n",
+				                    view_name.c_str());
+				return compiled;
+			}
+			compiled.scans = CountPlanScans(*plan);
 			try {
 				auto lpts_start = profile_now();
 				SqlDialect dialect = active_facts.target_dialect;
@@ -1762,23 +1768,55 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                        (active_facts.emit_spark_hints ||
 				                         SqlUtils::GetBoolSetting(con_ctx, "openivm_emit_spark_hints", false));
 				auto cte_list = AstToCteList(*ast, dialect, emit_spark_hints);
-				raw_refresh_sql = cte_list->ToQuery(false);
+				compiled.sql = cte_list->ToQuery(false);
 				if (use_transient_mv_delta && ast->NodeType() == "Insert" && ast->children.size() == 1) {
 					auto inline_cte_list = AstToCteList(*ast->children[0], dialect, emit_spark_hints);
-					inline_delta_select_query =
+					compiled.inline_select =
 					    SqlUtils::StripTrailingSemicolon(inline_cte_list->ToQuery(false, column_names));
 				}
 				add_profile_step("generate_refresh_sql.lpts", lpts_start,
-				                 "delta_sql_bytes=" + to_string(raw_refresh_sql.size()));
-				OPENIVM_DEBUG_PRINT("[UPSERT] ToQuery done. SQL:\n%s\n", raw_refresh_sql.c_str());
+				                 "delta_sql_bytes=" + to_string(compiled.sql.size()));
+				OPENIVM_DEBUG_PRINT("[UPSERT] ToQuery done. SQL:\n%s\n", compiled.sql.c_str());
 			} catch (const std::exception &e) {
 				OPENIVM_DEBUG_PRINT("[UPSERT] LPTS serialization failed (%s) for view '%s'\n", e.what(),
 				                    view_name.c_str());
 				throw Exception(ExceptionType::EXECUTOR, "IVM: failed to serialize incremental delta plan for view '" +
 				                                             view_name + "': " + e.what());
 			}
+			return compiled;
+		};
+		auto compiled = compile_delta(false);
+		// Spark has no shared-subplan reuse across the delta union, so an unchanged input repeated in every delta
+		// arm is rescanned per arm. Keeping join boundaries can hoist it above the union, but can also nest
+		// telescoping terms and grow the plan (unchanged input first or in the middle, outer joins). Keep the
+		// boundary-preserving plan only when it adds no scan of any relation and no SQL bytes.
+		if (active_facts.target_dialect == SqlDialect::SPARK && !compiled.scans.empty() &&
+		    std::any_of(active_facts.delta_shape.begin(), active_facts.delta_shape.end(),
+		                [](const auto &source) { return StringUtil::CIEquals(source.second, "UNCHANGED"); })) {
+			auto shared = compile_delta(true);
+			idx_t base_total = 0;
+			idx_t shared_total = 0;
+			bool no_added_scan = true;
+			for (auto &entry : shared.scans) {
+				auto base = compiled.scans.find(entry.first);
+				no_added_scan = no_added_scan && base != compiled.scans.end() && entry.second <= base->second;
+				shared_total += entry.second;
+			}
+			for (auto &entry : compiled.scans) {
+				base_total += entry.second;
+			}
+			bool keep_shared = no_added_scan && shared.sql.size() <= compiled.sql.size() &&
+			                   (shared_total < base_total || shared.sql.size() < compiled.sql.size());
+			OPENIVM_DEBUG_PRINT("[UPSERT] Spark shared-join plan: scans %llu -> %llu, bytes %zu -> %zu, %s\n",
+			                    static_cast<unsigned long long>(base_total),
+			                    static_cast<unsigned long long>(shared_total), compiled.sql.size(), shared.sql.size(),
+			                    keep_shared ? "kept" : "discarded");
+			if (keep_shared) {
+				compiled = std::move(shared);
+			}
 		}
-		delta_query += raw_refresh_sql;
+		inline_delta_select_query = std::move(compiled.inline_select);
+		delta_query += compiled.sql;
 
 		if (has_downstream && view_query_type == RefreshType::SIMPLE_AGGREGATE) {
 			build_snapshot_companion();
