@@ -129,7 +129,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
                            const string &scope_rows, const vector<string> &delta_metadata_tables, bool consumers_absent,
-                           bool private_connection) {
+                           bool private_connection, const string &default_collation) {
 	auto quote = [&](const string &name) {
 		return DialectQuoteIdent(name, dialect);
 	};
@@ -198,18 +198,24 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
-	// SQL equality merges signed zeros. Keep their sign-only retractions and
-	// insertions so downstream expressions observe the newly published value.
+	// SQL equality merges signed zeros and collation-equal strings. Keep their sign- and case-only
+	// retractions and insertions so downstream expressions observe the newly published value. The
+	// replacement below may match more rows than changed; it reinserts those from the new bag.
 	D_ASSERT(columns.size() == column_types.size());
 	string group_list = column_list;
-	idx_t zero_sign_keys = 0;
+	idx_t identity_keys = 0;
 	for (idx_t index = 0; index < columns.size(); index++) {
 		if (column_types[index].IsFloating()) {
 			group_list += ", " + SqlUtils::NegativeZeroSQL(quoted_columns[index], dialect);
-			zero_sign_keys++;
+			identity_keys++;
+		}
+		auto identity = SqlUtils::StringIdentitySQL(quoted_columns[index], column_types[index], default_collation);
+		if (!identity.empty()) {
+			group_list += ", " + identity;
+			identity_keys++;
 		}
 	}
-	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu zero-sign grouping keys for %s\n", zero_sign_keys, view_name.c_str());
+	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu identity grouping keys for %s\n", identity_keys, view_name.c_str());
 	sql += create + changes + " AS SELECT " + column_list + ", SUM(" + weight + ") AS " + weight +
 	       " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
 	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +

@@ -1,20 +1,52 @@
 # name: test/sql/issue_238_creation_collation.test
-# description: Issue #238: a view keeps the default_collation it was created with. Refreshes under another
+# description: Issue #238: a view keeps the default_collation it was created with, whatever the refreshing session uses
 # group: [sql]
-
-#              collation (either direction, incremental and full, autocommit and inside a transaction, through a
-#              session-only SET) must not regroup, re-partition or re-match its case-variant keys.
 
 require openivm
 
 statement ok
 SET openivm_disable_daemon = true;
 
-# Bag equality in both directions. Each caller first selects the view's creation-time collation, under which the
-# plain view evaluates the definition and EXCEPT ALL compares the rows.
+# Bag equality in both directions, under the session's collation at the call.
 statement ok
 CREATE MACRO chk(a, b) AS TABLE SELECT count(*) AS c FROM ((FROM query_table(a) EXCEPT ALL FROM query_table(b))
     UNION ALL (FROM query_table(b) EXCEPT ALL FROM query_table(a)));
+
+# The issue's repro: a NOCASE refresh of a binary aggregate merged the 'a' delta into 'A' too.
+statement ok
+CREATE TABLE r (g VARCHAR, v INT);
+
+statement ok
+INSERT INTO r VALUES ('A', 1), ('a', 2);
+
+statement ok
+CREATE MATERIALIZED VIEW rm AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM r GROUP BY g;
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+INSERT INTO r VALUES ('a', 10);
+
+statement ok
+PRAGMA refresh('rm');
+
+statement ok
+SET default_collation = '';
+
+query TII
+SELECT * FROM rm ORDER BY ALL;
+----
+A	1	1
+a	12	2
+
+statement ok
+CREATE VIEW rq AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM r GROUP BY g;
+
+query I
+FROM chk('rm', 'rq');
+----
+0
 
 statement ok
 CREATE TABLE t (id INT, g VARCHAR, v INT);
@@ -28,7 +60,8 @@ INSERT INTO t VALUES (1, 'A', 1), (2, 'a', 2), (3, 'b', 3), (4, 'B', 4), (5, 'c'
 statement ok
 INSERT INTO d VALUES ('A', 10), ('a', 20), ('b', 30), ('C', 50);
 
-# The definitions as plain views: bound when queried, under the collation selected at that point.
+# The definitions as plain views, bound when queried under the collation selected then. 7 has rows that
+# differ only in the case of g, 8 joins on the case-insensitive key, 9 keeps g beside a case-folded copy.
 statement ok
 CREATE VIEW q1 AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM t GROUP BY g;
 
@@ -39,8 +72,7 @@ statement ok
 CREATE VIEW q3 AS SELECT id, g, v, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM t;
 
 statement ok
-CREATE VIEW q4 AS SELECT t.id, t.g, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.id) AS rn
-    FROM t JOIN d ON t.g = d.g;
+CREATE VIEW q4 AS SELECT t.id, t.g, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.id, d.w) AS rn FROM t JOIN d ON t.g = d.g;
 
 statement ok
 CREATE VIEW q5 AS SELECT t.g, SUM(d.w) AS s, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY t.g;
@@ -48,9 +80,14 @@ CREATE VIEW q5 AS SELECT t.g, SUM(d.w) AS s, COUNT(*) AS c FROM t JOIN d ON t.g 
 statement ok
 CREATE VIEW q6 AS SELECT DISTINCT g FROM t;
 
-# A projection whose rows differ only in the case of g: consolidation must not cancel 'a' against 'A'.
 statement ok
 CREATE VIEW q7 AS SELECT g, v FROM t;
+
+statement ok
+CREATE VIEW q8 AS SELECT t.id, t.g AS tg, d.g AS dg, d.w FROM t JOIN d ON t.g = d.g;
+
+statement ok
+CREATE VIEW q9 AS SELECT id, upper(g) AS ug, g FROM t;
 
 # Explicit collations are part of the definition, whatever the default.
 statement ok
@@ -73,8 +110,7 @@ statement ok
 CREATE MATERIALIZED VIEW b3 AS SELECT id, g, v, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM t;
 
 statement ok
-CREATE MATERIALIZED VIEW b4 AS SELECT t.id, t.g, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.id) AS rn
-    FROM t JOIN d ON t.g = d.g;
+CREATE MATERIALIZED VIEW b4 AS SELECT t.id, t.g, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.id, d.w) AS rn FROM t JOIN d ON t.g = d.g;
 
 statement ok
 CREATE MATERIALIZED VIEW b5 AS SELECT t.g, SUM(d.w) AS s, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY t.g;
@@ -84,6 +120,12 @@ CREATE MATERIALIZED VIEW b6 AS SELECT DISTINCT g FROM t;
 
 statement ok
 CREATE MATERIALIZED VIEW b7 AS SELECT g, v FROM t;
+
+statement ok
+CREATE MATERIALIZED VIEW b8 AS SELECT t.id, t.g AS tg, d.g AS dg, d.w FROM t JOIN d ON t.g = d.g;
+
+statement ok
+CREATE MATERIALIZED VIEW b9 AS SELECT id, upper(g) AS ug, g FROM t;
 
 statement ok
 CREATE MATERIALIZED VIEW x1_m AS SELECT g COLLATE nocase AS g, SUM(v) AS s, COUNT(*) AS c FROM t
@@ -103,8 +145,7 @@ statement ok
 CREATE MATERIALIZED VIEW n3 AS SELECT id, g, v, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM t;
 
 statement ok
-CREATE MATERIALIZED VIEW n4 AS SELECT t.id, t.g, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.id) AS rn
-    FROM t JOIN d ON t.g = d.g;
+CREATE MATERIALIZED VIEW n4 AS SELECT t.id, t.g, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.id, d.w) AS rn FROM t JOIN d ON t.g = d.g;
 
 statement ok
 CREATE MATERIALIZED VIEW n5 AS SELECT t.g, SUM(d.w) AS s, COUNT(*) AS c FROM t JOIN d ON t.g = d.g GROUP BY t.g;
@@ -116,48 +157,93 @@ statement ok
 CREATE MATERIALIZED VIEW n7 AS SELECT g, v FROM t;
 
 statement ok
+CREATE MATERIALIZED VIEW n8 AS SELECT t.id, t.g AS tg, d.g AS dg, d.w FROM t JOIN d ON t.g = d.g;
+
+statement ok
+CREATE MATERIALIZED VIEW n9 AS SELECT id, upper(g) AS ug, g FROM t;
+
+statement ok
 CREATE MATERIALIZED VIEW x2_m AS SELECT DISTINCT g COLLATE nocase AS g FROM t;
 
-# A NOCASE view over a binary one: a cascade refresh of b1 refreshes it under its own collation.
+# A NOCASE view over a binary one, and a binary aggregate over a NOCASE projection. Cascades refresh each
+# under its own collation; the binary aggregate sees the NOCASE projection's case-only changes.
 statement ok
 CREATE VIEW chain_q AS SELECT g, SUM(s) AS s, SUM(c) AS c FROM b1 GROUP BY g;
 
 statement ok
 CREATE MATERIALIZED VIEW n_chain AS SELECT g, SUM(s) AS s, SUM(c) AS c FROM b1 GROUP BY g;
 
+statement ok
+SET default_collation = '';
+
+statement ok
+CREATE VIEW bn_q AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM q2 GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW bn_agg AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM n2 GROUP BY g;
+
 # The view metadata records each creation collation.
-query II
-SELECT view_sql_name, default_collation FROM openivm_views WHERE view_sql_name IN ('b1', 'n1', 'x1_m', 'x2_m')
-ORDER BY 1;
+query TT
+SELECT view_sql_name, default_collation FROM openivm_views
+WHERE view_sql_name IN ('b1', 'n1', 'x1_m', 'x2_m', 'bn_agg') ORDER BY 1;
 ----
 b1	(empty)
+bn_agg	(empty)
 n1	nocase
 x1_m	(empty)
 x2_m	nocase
 
-# Checks before any refresh.
+# Binary views against the definitions under binary collation.
 statement ok
 SET default_collation = '';
 
-query IIIIIIII
-SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')),
-    (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('x1_m', 'x1'));
+query IIIIIIIIIII
+SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')), (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('b8', 'q8')), (FROM chk('b9', 'q9')), (FROM chk('x1_m', 'x1')), (FROM chk('bn_agg', 'bn_q'));
 ----
-0	0	0	0	0	0	0	0
+0	0	0	0	0	0	0	0	0	0	0
 
+# NOCASE views: the deterministic outputs byte for byte against the definition evaluated under NOCASE,
+# the grouped ones under NOCASE.
 statement ok
 SET default_collation = 'nocase';
 
-query IIIIIIIII
-SELECT (FROM chk('n1', 'q1')), (FROM chk('n2', 'q2')), (FROM chk('n3', 'q3')), (FROM chk('n4', 'q4')),
-    (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('n7', 'q7')), (FROM chk('x2_m', 'x2')),
-    (FROM chk('n_chain', 'chain_q'));
-----
-0	0	0	0	0	0	0	0	0
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
 
-# Round 1: incremental refresh of every view under NOCASE. The batch inserts, updates and deletes
-# case-variant keys (including rows it inserted itself) before a single refresh. DML predicates use ids
-# and weights, so they select the same rows under either collation.
+statement ok
+CREATE OR REPLACE TABLE e3 AS FROM q3;
+
+statement ok
+CREATE OR REPLACE TABLE e4 AS FROM q4;
+
+statement ok
+CREATE OR REPLACE TABLE e7 AS FROM q7;
+
+statement ok
+CREATE OR REPLACE TABLE e8 AS FROM q8;
+
+statement ok
+CREATE OR REPLACE TABLE e9 AS FROM q9;
+
+query IIIII
+SELECT (FROM chk('n1', 'q1')), (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('x2_m', 'x2')), (FROM chk('n_chain', 'chain_q'));
+----
+0	0	0	0	0
+
+statement ok
+SET default_collation = '';
+
+query IIIIII
+SELECT (FROM chk('n2', 'e2')), (FROM chk('n3', 'e3')), (FROM chk('n4', 'e4')), (FROM chk('n7', 'e7')), (FROM chk('n8', 'e8')), (FROM chk('n9', 'e9'));
+----
+0	0	0	0	0	0
+
+# Round 1: incremental refresh of every view under NOCASE. One batch inserts, updates and deletes
+# case-variant keys, including case-only updates ('a' to 'A') and rows it inserted itself, on both tables.
+# Predicates use ids and weights, so they select the same rows under either collation.
+statement ok
+SET default_collation = 'nocase';
+
 statement ok
 INSERT INTO t VALUES (6, 'a', 6), (7, 'A', 7), (8, 'B', 8), (9, 'c', 9), (10, 'C', 10), (13, 'A', 5);
 
@@ -165,16 +251,25 @@ statement ok
 UPDATE t SET v = v + 100 WHERE id IN (2, 6, 9);
 
 statement ok
-DELETE FROM t WHERE id IN (1, 7, 10, 11);
+UPDATE t SET g = 'A' WHERE id = 2;
 
 statement ok
-UPDATE t SET g = 'b' WHERE id = 8;
+UPDATE t SET g = 'b' WHERE id IN (4, 8);
+
+statement ok
+UPDATE t SET g = 'c' WHERE id = 10;
+
+statement ok
+DELETE FROM t WHERE id IN (1, 7, 11);
 
 statement ok
 INSERT INTO d VALUES ('B', 40), ('c', 60);
 
 statement ok
 UPDATE d SET w = w + 1 WHERE w = 20;
+
+statement ok
+UPDATE d SET g = 'c' WHERE w = 50;
 
 statement ok
 DELETE FROM d WHERE w = 10;
@@ -201,6 +296,12 @@ statement ok
 PRAGMA refresh('b7');
 
 statement ok
+PRAGMA refresh('b8');
+
+statement ok
+PRAGMA refresh('b9');
+
+statement ok
 PRAGMA refresh('x1_m');
 
 statement ok
@@ -225,47 +326,67 @@ statement ok
 PRAGMA refresh('n7');
 
 statement ok
+PRAGMA refresh('n8');
+
+statement ok
+PRAGMA refresh('n9');
+
+statement ok
 PRAGMA refresh('x2_m');
 
+statement ok
+PRAGMA refresh('bn_agg');
+
 # The refreshes left the session collation alone.
-query I
+query T
 SELECT current_setting('default_collation');
 ----
 nocase
 
+# Binary views against the definitions under binary collation.
 statement ok
 SET default_collation = '';
 
-query IIIIIIII
-SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')),
-    (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('x1_m', 'x1'));
+query IIIIIIIIIII
+SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')), (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('b8', 'q8')), (FROM chk('b9', 'q9')), (FROM chk('x1_m', 'x1')), (FROM chk('bn_agg', 'bn_q'));
 ----
-0	0	0	0	0	0	0	0
+0	0	0	0	0	0	0	0	0	0	0
 
-# The binary aggregate keeps 'A' and 'a' apart.
-query III
-SELECT g, s, c FROM b1 ORDER BY g COLLATE c;
-----
-A	10	2
-B	4	1
-a	208	2
-b	11	2
-c	114	2
-
+# NOCASE views: the deterministic outputs byte for byte against the definition evaluated under NOCASE,
+# the grouped ones under NOCASE.
 statement ok
 SET default_collation = 'nocase';
 
-query IIIIIIII
-SELECT (FROM chk('n1', 'q1')), (FROM chk('n2', 'q2')), (FROM chk('n3', 'q3')), (FROM chk('n4', 'q4')),
-    (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('n7', 'q7')), (FROM chk('x2_m', 'x2'));
-----
-0	0	0	0	0	0	0	0
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
 
-# b1's cascade refreshed n_chain under NOCASE although b1 refreshed under binary.
-query I
-FROM chk('n_chain', 'chain_q');
+statement ok
+CREATE OR REPLACE TABLE e3 AS FROM q3;
+
+statement ok
+CREATE OR REPLACE TABLE e4 AS FROM q4;
+
+statement ok
+CREATE OR REPLACE TABLE e7 AS FROM q7;
+
+statement ok
+CREATE OR REPLACE TABLE e8 AS FROM q8;
+
+statement ok
+CREATE OR REPLACE TABLE e9 AS FROM q9;
+
+query IIIII
+SELECT (FROM chk('n1', 'q1')), (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('x2_m', 'x2')), (FROM chk('n_chain', 'chain_q'));
 ----
-0
+0	0	0	0	0
+
+statement ok
+SET default_collation = '';
+
+query IIIIII
+SELECT (FROM chk('n2', 'e2')), (FROM chk('n3', 'e3')), (FROM chk('n4', 'e4')), (FROM chk('n7', 'e7')), (FROM chk('n8', 'e8')), (FROM chk('n9', 'e9'));
+----
+0	0	0	0	0	0
 
 # Round 2: incremental refresh of every view under the binary default.
 statement ok
@@ -275,7 +396,13 @@ statement ok
 INSERT INTO t VALUES (14, 'b', 14), (15, 'B', 15), (16, 'a', 16), (17, 'C', 17);
 
 statement ok
-UPDATE t SET g = 'A' WHERE id IN (2, 16);
+UPDATE t SET g = 'A' WHERE id = 16;
+
+statement ok
+UPDATE t SET g = 'B' WHERE id = 3;
+
+statement ok
+UPDATE t SET g = 'c' WHERE id = 17;
 
 statement ok
 UPDATE t SET v = v - 1 WHERE id IN (3, 15, 17);
@@ -287,7 +414,10 @@ statement ok
 INSERT INTO d VALUES ('A', 70), ('c', 80);
 
 statement ok
-DELETE FROM d WHERE w = 40;
+UPDATE d SET g = 'b' WHERE w = 40;
+
+statement ok
+DELETE FROM d WHERE w = 30;
 
 statement ok
 PRAGMA refresh('b1');
@@ -309,6 +439,12 @@ PRAGMA refresh('b6');
 
 statement ok
 PRAGMA refresh('b7');
+
+statement ok
+PRAGMA refresh('b8');
+
+statement ok
+PRAGMA refresh('b9');
 
 statement ok
 PRAGMA refresh('x1_m');
@@ -335,35 +471,68 @@ statement ok
 PRAGMA refresh('n7');
 
 statement ok
+PRAGMA refresh('n8');
+
+statement ok
+PRAGMA refresh('n9');
+
+statement ok
 PRAGMA refresh('x2_m');
 
-query IIIIIIII
-SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')),
-    (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('x1_m', 'x1'));
-----
-0	0	0	0	0	0	0	0
+statement ok
+PRAGMA refresh('bn_agg');
 
+# Binary views against the definitions under binary collation.
+statement ok
+SET default_collation = '';
+
+query IIIIIIIIIII
+SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')), (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('b8', 'q8')), (FROM chk('b9', 'q9')), (FROM chk('x1_m', 'x1')), (FROM chk('bn_agg', 'bn_q'));
+----
+0	0	0	0	0	0	0	0	0	0	0
+
+# NOCASE views: the deterministic outputs byte for byte against the definition evaluated under NOCASE,
+# the grouped ones under NOCASE.
 statement ok
 SET default_collation = 'nocase';
 
-query IIIIIIIII
-SELECT (FROM chk('n1', 'q1')), (FROM chk('n2', 'q2')), (FROM chk('n3', 'q3')), (FROM chk('n4', 'q4')),
-    (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('n7', 'q7')), (FROM chk('x2_m', 'x2')),
-    (FROM chk('n_chain', 'chain_q'));
-----
-0	0	0	0	0	0	0	0	0
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
 
-# The NOCASE aggregate merges every case variant into one group.
-query II
-SELECT lower(g), c FROM n1 ORDER BY 1;
+statement ok
+CREATE OR REPLACE TABLE e3 AS FROM q3;
+
+statement ok
+CREATE OR REPLACE TABLE e4 AS FROM q4;
+
+statement ok
+CREATE OR REPLACE TABLE e7 AS FROM q7;
+
+statement ok
+CREATE OR REPLACE TABLE e8 AS FROM q8;
+
+statement ok
+CREATE OR REPLACE TABLE e9 AS FROM q9;
+
+query IIIII
+SELECT (FROM chk('n1', 'q1')), (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('x2_m', 'x2')), (FROM chk('n_chain', 'chain_q'));
 ----
-a	4
-b	3
-c	3
+0	0	0	0	0
+
+statement ok
+SET default_collation = '';
+
+query IIIIII
+SELECT (FROM chk('n2', 'e2')), (FROM chk('n3', 'e3')), (FROM chk('n4', 'e4')), (FROM chk('n7', 'e7')), (FROM chk('n8', 'e8')), (FROM chk('n9', 'e9'));
+----
+0	0	0	0	0	0
 
 # Round 3: full refresh under NOCASE.
 statement ok
 SET openivm_refresh_mode = 'full';
+
+statement ok
+SET default_collation = 'nocase';
 
 statement ok
 INSERT INTO t VALUES (18, 'B', 18), (19, 'a', 19);
@@ -372,10 +541,16 @@ statement ok
 UPDATE t SET g = 'c' WHERE id IN (5, 19);
 
 statement ok
+UPDATE t SET g = lower(g) WHERE id IN (2, 13);
+
+statement ok
 DELETE FROM t WHERE id IN (13, 18);
 
 statement ok
 INSERT INTO d VALUES ('b', 90);
+
+statement ok
+UPDATE d SET g = upper(g) WHERE w = 80;
 
 statement ok
 PRAGMA refresh('b1');
@@ -397,6 +572,12 @@ PRAGMA refresh('b6');
 
 statement ok
 PRAGMA refresh('b7');
+
+statement ok
+PRAGMA refresh('b8');
+
+statement ok
+PRAGMA refresh('b9');
 
 statement ok
 PRAGMA refresh('x1_m');
@@ -423,26 +604,61 @@ statement ok
 PRAGMA refresh('n7');
 
 statement ok
+PRAGMA refresh('n8');
+
+statement ok
+PRAGMA refresh('n9');
+
+statement ok
 PRAGMA refresh('x2_m');
+
+statement ok
+PRAGMA refresh('bn_agg');
+
+# Binary views against the definitions under binary collation.
+statement ok
+SET default_collation = '';
+
+query IIIIIIIIIII
+SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')), (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('b8', 'q8')), (FROM chk('b9', 'q9')), (FROM chk('x1_m', 'x1')), (FROM chk('bn_agg', 'bn_q'));
+----
+0	0	0	0	0	0	0	0	0	0	0
+
+# NOCASE views: the deterministic outputs byte for byte against the definition evaluated under NOCASE,
+# the grouped ones under NOCASE.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
+
+statement ok
+CREATE OR REPLACE TABLE e3 AS FROM q3;
+
+statement ok
+CREATE OR REPLACE TABLE e4 AS FROM q4;
+
+statement ok
+CREATE OR REPLACE TABLE e7 AS FROM q7;
+
+statement ok
+CREATE OR REPLACE TABLE e8 AS FROM q8;
+
+statement ok
+CREATE OR REPLACE TABLE e9 AS FROM q9;
+
+query IIIII
+SELECT (FROM chk('n1', 'q1')), (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('x2_m', 'x2')), (FROM chk('n_chain', 'chain_q'));
+----
+0	0	0	0	0
 
 statement ok
 SET default_collation = '';
 
-query IIIIIIII
-SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')),
-    (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('x1_m', 'x1'));
+query IIIIII
+SELECT (FROM chk('n2', 'e2')), (FROM chk('n3', 'e3')), (FROM chk('n4', 'e4')), (FROM chk('n7', 'e7')), (FROM chk('n8', 'e8')), (FROM chk('n9', 'e9'));
 ----
-0	0	0	0	0	0	0	0
-
-statement ok
-SET default_collation = 'nocase';
-
-query IIIIIIIII
-SELECT (FROM chk('n1', 'q1')), (FROM chk('n2', 'q2')), (FROM chk('n3', 'q3')), (FROM chk('n4', 'q4')),
-    (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('n7', 'q7')), (FROM chk('x2_m', 'x2')),
-    (FROM chk('n_chain', 'chain_q'));
-----
-0	0	0	0	0	0	0	0	0
+0	0	0	0	0	0
 
 # Round 4: full refresh under the binary default.
 statement ok
@@ -453,6 +669,9 @@ INSERT INTO t VALUES (20, 'A', 20), (21, 'b', 21);
 
 statement ok
 UPDATE t SET v = v * 2 WHERE id IN (6, 20);
+
+statement ok
+UPDATE t SET g = 'a' WHERE id = 20;
 
 statement ok
 DELETE FROM t WHERE id IN (21, 9);
@@ -482,6 +701,12 @@ statement ok
 PRAGMA refresh('b7');
 
 statement ok
+PRAGMA refresh('b8');
+
+statement ok
+PRAGMA refresh('b9');
+
+statement ok
 PRAGMA refresh('x1_m');
 
 statement ok
@@ -506,29 +731,70 @@ statement ok
 PRAGMA refresh('n7');
 
 statement ok
+PRAGMA refresh('n8');
+
+statement ok
+PRAGMA refresh('n9');
+
+statement ok
 PRAGMA refresh('x2_m');
+
+statement ok
+PRAGMA refresh('bn_agg');
 
 statement ok
 RESET openivm_refresh_mode;
 
-query IIIIIIII
-SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')),
-    (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('x1_m', 'x1'));
-----
-0	0	0	0	0	0	0	0
+# Binary views against the definitions under binary collation.
+statement ok
+SET default_collation = '';
 
+query IIIIIIIIIII
+SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')), (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('b8', 'q8')), (FROM chk('b9', 'q9')), (FROM chk('x1_m', 'x1')), (FROM chk('bn_agg', 'bn_q'));
+----
+0	0	0	0	0	0	0	0	0	0	0
+
+# NOCASE views: the deterministic outputs byte for byte against the definition evaluated under NOCASE,
+# the grouped ones under NOCASE.
 statement ok
 SET default_collation = 'nocase';
 
-query IIIIIIIII
-SELECT (FROM chk('n1', 'q1')), (FROM chk('n2', 'q2')), (FROM chk('n3', 'q3')), (FROM chk('n4', 'q4')),
-    (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('n7', 'q7')), (FROM chk('x2_m', 'x2')),
-    (FROM chk('n_chain', 'chain_q'));
-----
-0	0	0	0	0	0	0	0	0
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
 
-# Round 5: refreshes inside an explicit transaction run the returned program in the caller's context. Each
-# view's statements switch to its creation collation, and the caller's collation returns afterwards.
+statement ok
+CREATE OR REPLACE TABLE e3 AS FROM q3;
+
+statement ok
+CREATE OR REPLACE TABLE e4 AS FROM q4;
+
+statement ok
+CREATE OR REPLACE TABLE e7 AS FROM q7;
+
+statement ok
+CREATE OR REPLACE TABLE e8 AS FROM q8;
+
+statement ok
+CREATE OR REPLACE TABLE e9 AS FROM q9;
+
+query IIIII
+SELECT (FROM chk('n1', 'q1')), (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('x2_m', 'x2')), (FROM chk('n_chain', 'chain_q'));
+----
+0	0	0	0	0
+
+statement ok
+SET default_collation = '';
+
+query IIIIII
+SELECT (FROM chk('n2', 'e2')), (FROM chk('n3', 'e3')), (FROM chk('n4', 'e4')), (FROM chk('n7', 'e7')), (FROM chk('n8', 'e8')), (FROM chk('n9', 'e9'));
+----
+0	0	0	0	0	0
+
+# Round 5: refreshes inside an explicit transaction run the returned program in the caller's connection.
+# Each view's statements switch to its creation collation, and the caller's returns afterwards.
+statement ok
+SET default_collation = 'nocase';
+
 statement ok
 BEGIN;
 
@@ -537,6 +803,9 @@ INSERT INTO t VALUES (22, 'a', 22), (23, 'B', 23), (24, 'C', 24);
 
 statement ok
 UPDATE t SET g = 'b' WHERE id IN (22, 15);
+
+statement ok
+UPDATE t SET g = 'A' WHERE id = 6;
 
 statement ok
 DELETE FROM t WHERE id IN (23, 16);
@@ -560,6 +829,9 @@ statement ok
 PRAGMA refresh('b7');
 
 statement ok
+PRAGMA refresh('b8');
+
+statement ok
 PRAGMA refresh('n1');
 
 statement ok
@@ -571,7 +843,13 @@ PRAGMA refresh('n5');
 statement ok
 PRAGMA refresh('n6');
 
-query I
+statement ok
+PRAGMA refresh('n8');
+
+statement ok
+PRAGMA refresh('n9');
+
+query T
 SELECT current_setting('default_collation');
 ----
 nocase
@@ -584,6 +862,9 @@ PRAGMA refresh('b2');
 
 statement ok
 PRAGMA refresh('b4');
+
+statement ok
+PRAGMA refresh('b9');
 
 statement ok
 PRAGMA refresh('x1_m');
@@ -600,47 +881,56 @@ PRAGMA refresh('n7');
 statement ok
 PRAGMA refresh('x2_m');
 
-query IIIIIIIII
-SELECT (FROM chk('n1', 'q1')), (FROM chk('n2', 'q2')), (FROM chk('n3', 'q3')), (FROM chk('n4', 'q4')),
-    (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('n7', 'q7')), (FROM chk('x2_m', 'x2')),
-    (FROM chk('n_chain', 'chain_q'));
+statement ok
+PRAGMA refresh('bn_agg');
+
+# Binary views against the definitions under binary collation.
+statement ok
+SET default_collation = '';
+
+query IIIIIIIIIII
+SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')), (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('b8', 'q8')), (FROM chk('b9', 'q9')), (FROM chk('x1_m', 'x1')), (FROM chk('bn_agg', 'bn_q'));
 ----
-0	0	0	0	0	0	0	0	0
+0	0	0	0	0	0	0	0	0	0	0
+
+# NOCASE views: the deterministic outputs byte for byte against the definition evaluated under NOCASE,
+# the grouped ones under NOCASE.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
+
+statement ok
+CREATE OR REPLACE TABLE e3 AS FROM q3;
+
+statement ok
+CREATE OR REPLACE TABLE e4 AS FROM q4;
+
+statement ok
+CREATE OR REPLACE TABLE e7 AS FROM q7;
+
+statement ok
+CREATE OR REPLACE TABLE e8 AS FROM q8;
+
+statement ok
+CREATE OR REPLACE TABLE e9 AS FROM q9;
+
+query IIIII
+SELECT (FROM chk('n1', 'q1')), (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('x2_m', 'x2')), (FROM chk('n_chain', 'chain_q'));
+----
+0	0	0	0	0
 
 statement ok
 SET default_collation = '';
 
-query IIIIIIII
-SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')),
-    (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('x1_m', 'x1'));
+query IIIIII
+SELECT (FROM chk('n2', 'e2')), (FROM chk('n3', 'e3')), (FROM chk('n4', 'e4')), (FROM chk('n7', 'e7')), (FROM chk('n8', 'e8')), (FROM chk('n9', 'e9'));
 ----
-0	0	0	0	0	0	0	0
-
-# A rolled-back transactional refresh restores the caller's collation as well.
-statement ok
-BEGIN;
-
-statement ok
-INSERT INTO t VALUES (25, 'A', 25);
-
-statement ok
-PRAGMA refresh('n1');
-
-query I
-SELECT current_setting('default_collation');
-----
-(empty)
-
-statement ok
-ROLLBACK;
-
-query I
-SELECT current_setting('default_collation');
-----
-(empty)
+0	0	0	0	0	0
 
 # Round 6: a session-only SET. Helper connections inherit the database default (binary), so a NOCASE view
-# must still be planned and executed under its own collation, and a view created under the session setting
+# must still plan and execute under its own collation, and a view created under the session setting
 # records and populates with it.
 statement ok
 SET SESSION default_collation = 'nocase';
@@ -649,13 +939,20 @@ statement ok
 CREATE MATERIALIZED VIEW s1 AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM t GROUP BY g;
 
 statement ok
+CREATE MATERIALIZED VIEW s2 AS SELECT id, g, v FROM t WHERE v > 0;
+
+statement ok
 CREATE MATERIALIZED VIEW s6 AS SELECT DISTINCT g FROM t;
 
-query II
-SELECT view_sql_name, default_collation FROM openivm_views WHERE view_sql_name IN ('s1', 's6') ORDER BY 1;
+query TT
+SELECT view_sql_name, default_collation FROM openivm_views WHERE view_sql_name IN ('s1', 's2', 's6') ORDER BY 1;
 ----
 s1	nocase
+s2	nocase
 s6	nocase
+
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
 
 query II
 SELECT (FROM chk('s1', 'q1')), (FROM chk('s6', 'q6'));
@@ -663,10 +960,24 @@ SELECT (FROM chk('s1', 'q1')), (FROM chk('s6', 'q6'));
 0	0
 
 statement ok
+RESET SESSION default_collation;
+
+query I
+SELECT (FROM chk('s2', 'e2'));
+----
+0
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
 INSERT INTO t VALUES (26, 'a', 26), (27, 'B', 27), (28, 'c', 28);
 
 statement ok
 UPDATE t SET g = 'A' WHERE id IN (26, 3);
+
+statement ok
+UPDATE t SET g = 'C' WHERE id = 28;
 
 statement ok
 DELETE FROM t WHERE id IN (27, 5);
@@ -678,38 +989,10 @@ statement ok
 PRAGMA refresh('s1');
 
 statement ok
+PRAGMA refresh('s2');
+
+statement ok
 PRAGMA refresh('s6');
-
-statement ok
-PRAGMA refresh('n1');
-
-statement ok
-PRAGMA refresh('n2');
-
-statement ok
-PRAGMA refresh('n3');
-
-statement ok
-PRAGMA refresh('n4');
-
-statement ok
-PRAGMA refresh('n5');
-
-statement ok
-PRAGMA refresh('n6');
-
-statement ok
-PRAGMA refresh('n7');
-
-statement ok
-PRAGMA refresh('x2_m');
-
-query IIIIIIIIIII
-SELECT (FROM chk('n1', 'q1')), (FROM chk('n2', 'q2')), (FROM chk('n3', 'q3')), (FROM chk('n4', 'q4')),
-    (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('n7', 'q7')), (FROM chk('x2_m', 'x2')),
-    (FROM chk('n_chain', 'chain_q')), (FROM chk('s1', 'q1')), (FROM chk('s6', 'q6'));
-----
-0	0	0	0	0	0	0	0	0	0	0
 
 statement ok
 PRAGMA refresh('b1');
@@ -733,46 +1016,465 @@ statement ok
 PRAGMA refresh('b7');
 
 statement ok
+PRAGMA refresh('b8');
+
+statement ok
+PRAGMA refresh('b9');
+
+statement ok
 PRAGMA refresh('x1_m');
+
+statement ok
+PRAGMA refresh('n1');
+
+statement ok
+PRAGMA refresh('n2');
+
+statement ok
+PRAGMA refresh('n3');
+
+statement ok
+PRAGMA refresh('n4');
+
+statement ok
+PRAGMA refresh('n5');
+
+statement ok
+PRAGMA refresh('n6');
+
+statement ok
+PRAGMA refresh('n7');
+
+statement ok
+PRAGMA refresh('n8');
+
+statement ok
+PRAGMA refresh('n9');
+
+statement ok
+PRAGMA refresh('x2_m');
+
+statement ok
+PRAGMA refresh('bn_agg');
+
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
+
+query II
+SELECT (FROM chk('s1', 'q1')), (FROM chk('s6', 'q6'));
+----
+0	0
 
 statement ok
 RESET SESSION default_collation;
 
-query IIIIIIII
-SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')),
-    (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('x1_m', 'x1'));
-----
-0	0	0	0	0	0	0	0
-
-statement ok
-SET default_collation = 'nocase';
-
 query I
-FROM chk('n_chain', 'chain_q');
+SELECT (FROM chk('s2', 'e2'));
 ----
 0
 
-# A view registered before the creation collation was recorded (NULL) keeps refreshing under the session's
-# collation, as before.
+# Binary views against the definitions under binary collation.
 statement ok
-UPDATE openivm_views SET default_collation = NULL WHERE view_sql_name = 'b6';
+SET default_collation = '';
+
+query IIIIIIIIIII
+SELECT (FROM chk('b1', 'q1')), (FROM chk('b2', 'q2')), (FROM chk('b3', 'q3')), (FROM chk('b4', 'q4')), (FROM chk('b5', 'q5')), (FROM chk('b6', 'q6')), (FROM chk('b7', 'q7')), (FROM chk('b8', 'q8')), (FROM chk('b9', 'q9')), (FROM chk('x1_m', 'x1')), (FROM chk('bn_agg', 'bn_q'));
+----
+0	0	0	0	0	0	0	0	0	0	0
+
+# NOCASE views: the deterministic outputs byte for byte against the definition evaluated under NOCASE,
+# the grouped ones under NOCASE.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE e2 AS FROM q2;
+
+statement ok
+CREATE OR REPLACE TABLE e3 AS FROM q3;
+
+statement ok
+CREATE OR REPLACE TABLE e4 AS FROM q4;
+
+statement ok
+CREATE OR REPLACE TABLE e7 AS FROM q7;
+
+statement ok
+CREATE OR REPLACE TABLE e8 AS FROM q8;
+
+statement ok
+CREATE OR REPLACE TABLE e9 AS FROM q9;
+
+query IIIII
+SELECT (FROM chk('n1', 'q1')), (FROM chk('n5', 'q5')), (FROM chk('n6', 'q6')), (FROM chk('x2_m', 'x2')), (FROM chk('n_chain', 'chain_q'));
+----
+0	0	0	0	0
+
+statement ok
+SET default_collation = '';
+
+query IIIIII
+SELECT (FROM chk('n2', 'e2')), (FROM chk('n3', 'e3')), (FROM chk('n4', 'e4')), (FROM chk('n7', 'e7')), (FROM chk('n8', 'e8')), (FROM chk('n9', 'e9'));
+----
+0	0	0	0	0	0
+
+# openivm_compile_with_facts reports the collation its program must run under.
+query T
+SELECT DISTINCT default_collation FROM openivm_compile_with_facts('b6',
+    '{"target_dialect":"duckdb","compile_only":true}');
+----
+(empty)
+
+query T
+SELECT DISTINCT default_collation FROM openivm_compile_with_facts('n6',
+    '{"target_dialect":"duckdb","compile_only":true}');
+----
+nocase
+
+# Hooks are user SQL: before and after hooks run under the refreshing session's collation, in autocommit
+# and inside a transaction, whatever the view's collation.
+statement ok
+CREATE TABLE hook_log (view_name VARCHAR, session_collation VARCHAR);
 
 statement ok
 SET default_collation = '';
 
 statement ok
-INSERT INTO t VALUES (29, 'd', 29), (30, 'D', 30);
+CREATE MATERIALIZED VIEW hb_before AS SELECT DISTINCT g FROM t;
 
 statement ok
-UPDATE t SET g = 'D' WHERE id = 29;
+CREATE MATERIALIZED VIEW hb_after AS SELECT DISTINCT g FROM t;
 
 statement ok
-DELETE FROM t WHERE id IN (2, 30);
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW hn_before AS SELECT DISTINCT g FROM t;
+
+statement ok
+CREATE MATERIALIZED VIEW hn_after AS SELECT DISTINCT g FROM t;
+
+statement ok
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'INSERT INTO hook_log SELECT ''' || view_sql_name || ''', current_setting(''default_collation'')',
+    CASE WHEN view_sql_name LIKE '%before' THEN 'before' ELSE 'after' END
+FROM openivm_views WHERE view_sql_name IN ('hb_before', 'hb_after', 'hn_before', 'hn_after');
+
+statement ok
+SET default_collation = '';
+
+statement ok
+INSERT INTO t VALUES (30, 'H', 30);
+
+statement ok
+PRAGMA refresh('hb_before');
+
+statement ok
+PRAGMA refresh('hb_after');
+
+statement ok
+PRAGMA refresh('hn_before');
+
+statement ok
+PRAGMA refresh('hn_after');
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+INSERT INTO t VALUES (31, 'h', 31);
+
+statement ok
+PRAGMA refresh('hb_before');
+
+statement ok
+PRAGMA refresh('hb_after');
+
+statement ok
+PRAGMA refresh('hn_before');
+
+statement ok
+PRAGMA refresh('hn_after');
+
+statement ok
+SET default_collation = '';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (32, 'i', 32);
+
+statement ok
+PRAGMA refresh('hb_before');
+
+statement ok
+PRAGMA refresh('hb_after');
+
+statement ok
+PRAGMA refresh('hn_before');
+
+statement ok
+PRAGMA refresh('hn_after');
+
+statement ok
+COMMIT;
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (33, 'I', 33);
+
+statement ok
+PRAGMA refresh('hb_before');
+
+statement ok
+PRAGMA refresh('hb_after');
+
+statement ok
+PRAGMA refresh('hn_before');
+
+statement ok
+PRAGMA refresh('hn_after');
+
+statement ok
+COMMIT;
+
+query TTI
+SELECT view_name, session_collation, count(*) FROM hook_log GROUP BY ALL
+ORDER BY view_name COLLATE c, session_collation COLLATE c;
+----
+hb_after	(empty)	2
+hb_after	nocase	2
+hb_before	(empty)	2
+hb_before	nocase	2
+hn_after	(empty)	2
+hn_after	nocase	2
+hn_before	(empty)	2
+hn_before	nocase	2
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('hb_before', 'q6')), (FROM chk('hb_after', 'q6'));
+----
+0	0
+
+statement ok
+SET default_collation = 'nocase';
+
+query II
+SELECT (FROM chk('hn_before', 'q6')), (FROM chk('hn_after', 'q6'));
+----
+0	0
+
+# Transactional refreshes restore the caller's collation exactly once: a SET after a completed refresh
+# survives COMMIT and ROLLBACK, and a refresh that stops partway is restored to the collation its caller had.
+statement ok
+CREATE TABLE tf (id INT, g VARCHAR, v VARCHAR);
+
+statement ok
+INSERT INTO tf VALUES (1, 'A', '1'), (2, 'a', '2');
+
+statement ok
+CREATE VIEW fq AS SELECT DISTINCT g, v::INT AS vi FROM tf;
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW fn AS SELECT DISTINCT g, v::INT AS vi FROM tf;
+
+statement ok
+SET default_collation = '';
+
+statement ok
+CREATE MATERIALIZED VIEW fb AS SELECT DISTINCT g, v::INT AS vi FROM tf;
+
+statement ok
+INSERT INTO tf VALUES (3, 'B', '3');
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('fn');
+
+query T
+SELECT current_setting('default_collation');
+----
+(empty)
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+COMMIT;
+
+query T
+SELECT current_setting('default_collation');
+----
+nocase
+
+statement ok
+RESET SESSION default_collation;
+
+statement ok
+INSERT INTO tf VALUES (4, 'b', '4');
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('fn');
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+ROLLBACK;
+
+query T
+SELECT current_setting('default_collation');
+----
+nocase
+
+# A row the view's cast rejects makes the program fail inside the view's statements.
+statement ok
+SET SESSION default_collation = 'noaccent';
+
+statement ok
+INSERT INTO tf VALUES (5, 'C', 'x');
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('fn');
+----
+Could not convert string 'x'
+
+statement ok
+ROLLBACK;
+
+query T
+SELECT current_setting('default_collation');
+----
+noaccent
+
+statement ok
+BEGIN;
+
+statement error
+PRAGMA refresh('fn');
+----
+Could not convert string 'x'
+
+statement ok
+COMMIT;
+
+query T
+SELECT current_setting('default_collation');
+----
+noaccent
+
+statement ok
+DELETE FROM tf WHERE id = 5;
+
+statement ok
+RESET SESSION default_collation;
+
+statement ok
+PRAGMA refresh('fn');
+
+statement ok
+PRAGMA refresh('fb');
+
+statement ok
+INSERT INTO tf VALUES (6, 'D', '6');
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('fn');
+
+statement ok
+SET SESSION default_collation = 'noaccent';
+
+statement ok
+INSERT INTO tf VALUES (7, 'E', 'y');
+
+statement error
+PRAGMA refresh('fb');
+----
+Could not convert string 'y'
+
+statement ok
+ROLLBACK;
+
+query T
+SELECT current_setting('default_collation');
+----
+noaccent
+
+statement ok
+DELETE FROM tf WHERE id = 7;
+
+statement ok
+RESET SESSION default_collation;
+
+statement ok
+PRAGMA refresh('fn');
+
+statement ok
+PRAGMA refresh('fb');
+
+query I
+SELECT (FROM chk('fb', 'fq'));
+----
+0
+
+statement ok
+SET default_collation = 'nocase';
+
+query I
+SELECT (FROM chk('fn', 'fq'));
+----
+0
+
+# A view registered before the creation collation was recorded (NULL) keeps refreshing under the session's
+# collation, as before, and compiles without one.
+statement ok
+UPDATE openivm_views SET default_collation = NULL WHERE view_sql_name = 'b6';
+
+query T
+SELECT DISTINCT default_collation FROM openivm_compile_with_facts('b6',
+    '{"target_dialect":"duckdb","compile_only":true}');
+----
+NULL
+
+statement ok
+SET default_collation = '';
+
+statement ok
+INSERT INTO t VALUES (40, 'd', 40), (41, 'D', 41);
+
+statement ok
+UPDATE t SET g = 'D' WHERE id = 40;
+
+statement ok
+DELETE FROM t WHERE id IN (2, 41);
 
 statement ok
 PRAGMA refresh('b6');
 
 query I
-FROM chk('b6', 'q6');
+SELECT (FROM chk('b6', 'q6'));
 ----
 0

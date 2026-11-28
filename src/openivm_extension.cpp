@@ -265,6 +265,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
+	db_config.AddExtensionOption(RESTORE_COLLATION_SETTING,
+	                             "internal: a transactional refresh program returns to the caller's default_collation",
+	                             LogicalType::UBIGINT, Value(), RestoreCollationSetting);
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.
 	try {

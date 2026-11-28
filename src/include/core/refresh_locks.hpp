@@ -4,6 +4,7 @@
 #include "duckdb.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/scoped_optimizer_settings.hpp"
+#include "core/sql_utils.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
@@ -190,9 +191,12 @@ public:
 	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
 	//! the refresh optimizer overrides until that transaction ends.
 	void DisableRefreshOptimizers(ClientContext &context);
-	//! Such a program also switches default_collation to each view's creation-time collation and back to
-	//! the caller's. Should it stop in between, the transaction's end restores the caller's collation.
-	void RestoreCollationAtEnd(bool had_session_value, string previous, unordered_set<string> collations);
+	//! Such a program also runs a view's statements under the view's creation-time collation, then returns to the
+	//! caller's with SET openivm_internal_restore_collation = id, which calls RestoreCollation(id). Restores a
+	//! program did not reach (it stopped in between) run when the transaction ends.
+	idx_t NextCollationRestore();
+	void DeferCollationRestore(idx_t id, SessionCollation caller);
+	void RestoreCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
 	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source);
@@ -225,7 +229,7 @@ private:
 	void CleanupUnusedSourceDeltas(ClientContext &context, const vector<RefreshMetadata::DeltaSource> &sources,
 	                               vector<string> cleanup);
 	void Release();
-	void RestoreCollation();
+	void RestorePendingCollation();
 	string SourceDeltaCacheKey(const string &catalog, const string &schema, const string &table);
 	bool FindCachedSourceDelta(const string &catalog, const string &key, optional_idx epoch,
 	                           optional_ptr<TableCatalogEntry> &delta);
@@ -243,11 +247,9 @@ private:
 	const void *mutation_owner;
 	vector<string> deferred_delta_cleanup;
 	unique_ptr<ScopedDisabledOptimizers> refresh_optimizers;
-	// The caller's default_collation to restore unless a refresh program switched it back itself.
-	bool restore_collation = false;
-	bool collation_had_session_value = false;
-	string caller_collation;
-	unordered_set<string> program_collations;
+	// Each switch of a refresh program to a view's collation, with the caller's collation to return to.
+	vector<pair<idx_t, SessionCollation>> collation_restores;
+	idx_t next_collation_restore = 0;
 	vector<RefreshMetadata::DeltaSource> deferred_source_delta_cleanup;
 	vector<RefreshMetadata::DeltaSource> allocated_source_deltas;
 	unordered_set<string> dropped_source_deltas;

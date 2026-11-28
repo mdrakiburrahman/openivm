@@ -581,6 +581,9 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			                    SqlUtils::ReplaceAllOccurrences(error, vn, probe_meta.GetViewSQLName(vn)));
 		}
 		if (!after_hook.empty()) {
+			// Hooks are user SQL: they run under the caller's collation, not the view's.
+			ScopedDefaultCollation hook_collation(*exec_con.context,
+			                                      Value(Settings::Get<DefaultCollationSetting>(context)));
 			SqlUtils::QueryOrThrow<InvalidInputException>(exec_con, after_hook, "after-hook for '%s' failed: %s",
 			                                              display_name);
 		}
@@ -1113,6 +1116,8 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	OPENIVM_DEBUG_PRINT("[UPSERT] UpsertDeltaQueriesLocked START\n");
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
+	// Hooks are user SQL and run under the caller's collation, even one only its session sets.
+	ScopedDefaultCollation hook_collation(*con.context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	// Hooks run through this helper connection while the caller owns the
 	// database-wide mutation gate. Give tracked DML in the hook the same logical
 	// owner so delta capture re-enters the gate instead of waiting on its caller.
@@ -1388,13 +1393,11 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		refresh_order = metadata.CascadeOrder(target.view_name, cascade_mode);
 	}
 
-	// Each view's statements run under the collation it was created with, then under the caller's again.
-	auto caller_collation = Settings::Get<DefaultCollationSetting>(context);
-	bool caller_session_collation = context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex);
-	string restore_collation_sql = caller_session_collation
-	                                   ? "SET SESSION default_collation = " + Value(caller_collation).ToSQLString()
-	                                   : string("RESET SESSION default_collation");
-	unordered_set<string> program_collations;
+	// Each view's statements run under the collation it was created with, then under the caller's again. Hooks are
+	// user SQL and keep the caller's.
+	auto caller_collation = SessionCollation::Capture(context);
+	auto &lock_state = TransactionalMVLockState::Get(context);
+	vector<idx_t> collation_restores;
 	string program;
 	unordered_set<string> seen;
 	vector<pair<string, ViewLocation>> ordered_nodes;
@@ -1425,27 +1428,35 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			auto node_program = BuildTransactionalRefreshViewSQL(
 			    context, metadata_con, location.catalog_name, location.schema_name, node,
 			    target.attached_db_catalog_name, target.attached_db_schema_name, creation_collation);
-			bool switch_collation = !creation_collation.IsNull() && creation_collation.ToString() != caller_collation;
+			bool switch_collation =
+			    !creation_collation.IsNull() && creation_collation.ToString() != caller_collation.value;
 			if (switch_collation) {
-				program_collations.insert(creation_collation.ToString());
 				program += "SET SESSION default_collation = " + creation_collation.ToSQLString() + ";\n";
 			}
 			program += node_program;
 			program += '\n';
 			if (switch_collation) {
-				program += restore_collation_sql + ";\n";
+				collation_restores.push_back(lock_state.NextCollationRestore());
+				program += "SET SESSION " + string(RESTORE_COLLATION_SETTING) + " = " +
+				           to_string(collation_restores.back()) + ";\n";
 			}
 		}
 		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
 			program += hook_sql + ";\n";
 		}
 	}
-	if (!program_collations.empty()) {
-		TransactionalMVLockState::Get(context).RestoreCollationAtEnd(caller_session_collation, caller_collation,
-		                                                             std::move(program_collations));
+	// Registered once the whole program compiled: a program that never runs leaves nothing to restore.
+	for (auto id : collation_restores) {
+		lock_state.DeferCollationRestore(id, caller_collation);
 	}
 	program += "SELECT true AS Success";
 	return program;
+}
+
+void RestoreCollationSetting(ClientContext &context, SetScope scope, Value &parameter) {
+	if (!parameter.IsNull()) {
+		TransactionalMVLockState::Get(context).RestoreCollation(parameter.GetValue<uint64_t>());
+	}
 }
 
 string TransactionalRefreshQuery(ClientContext &context, const FunctionParameters &parameters) {

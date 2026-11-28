@@ -56,7 +56,7 @@ FROM openivm_compile_with_facts(
 ORDER BY stmt_order;
 ```
 
-Result columns: `refresh_type` (INTEGER), `refresh_type_name` (VARCHAR), `stmt_order` (INTEGER), `stmt_kind` (VARCHAR), `sql` (VARCHAR). There is one row per top-level statement. `stmt_kind` is `meta_pre`, `data` or `meta_post`. The `data` rows hold the refresh statements. `refresh_type` and `refresh_type_name` repeat the view's refresh type on every row (for example `2` and `SIMPLE_PROJECTION`).
+Result columns: `refresh_type` (INTEGER), `refresh_type_name` (VARCHAR), `stmt_order` (INTEGER), `stmt_kind` (VARCHAR), `sql` (VARCHAR), `default_collation` (VARCHAR). There is one row per top-level statement. `stmt_kind` is `meta_pre`, `data` or `meta_post`. The `data` rows hold the refresh statements. `refresh_type` and `refresh_type_name` repeat the view's refresh type on every row (for example `2` and `SIMPLE_PROJECTION`). `default_collation` repeats the DuckDB `default_collation` the view was created under (`''` is binary; NULL for views created before OpenIVM recorded it). The program was planned under it, and its string grouping and key matching assume it: a DuckDB executor must run the program with `SET default_collation` to that value.
 
 Facts JSON fields, as parsed in `src/compile_facts.cpp`:
 

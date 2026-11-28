@@ -626,7 +626,7 @@ void TransactionalMVLockState::TransactionCommit(MetaTransaction &transaction, C
 		allocated_source_deltas.clear();
 	}
 	CleanupUnusedSourceDeltas(context, source_cleanup, std::move(cleanup));
-	RestoreCollation();
+	RestorePendingCollation();
 	Release();
 }
 
@@ -729,7 +729,7 @@ void TransactionalMVLockState::TransactionRollback(MetaTransaction &transaction,
 	// Existing deltas scheduled for final-consumer cleanup belong to the restored
 	// owners after rollback. Only newly helper-committed allocations need checking.
 	CleanupUnusedSourceDeltas(context, allocations, {});
-	RestoreCollation();
+	RestorePendingCollation();
 	Release();
 }
 
@@ -749,35 +749,36 @@ void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context) 
 	refresh_optimizers = make_uniq<ScopedDisabledOptimizers>(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 }
 
-void TransactionalMVLockState::RestoreCollationAtEnd(bool had_session_value, string previous,
-                                                     unordered_set<string> collations) {
+idx_t TransactionalMVLockState::NextCollationRestore() {
 	lock_guard<mutex> guard(state_lock);
-	if (!restore_collation) {
-		restore_collation = true;
-		collation_had_session_value = had_session_value;
-		caller_collation = std::move(previous);
-	}
-	program_collations.insert(collations.begin(), collations.end());
+	return next_collation_restore++;
 }
 
-void TransactionalMVLockState::RestoreCollation() {
+void TransactionalMVLockState::DeferCollationRestore(idx_t id, SessionCollation caller) {
 	lock_guard<mutex> guard(state_lock);
-	if (!restore_collation) {
-		return;
-	}
-	auto &settings = owner.config.user_settings;
-	auto index = DefaultCollationSetting::SettingIndex;
-	// Only a collation a refresh program switched to and did not switch back from; a later SET stays.
-	if (settings.IsSet(index) && program_collations.count(Settings::Get<DefaultCollationSetting>(owner))) {
-		OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");
-		if (collation_had_session_value) {
-			settings.SetUserSetting(index, Value(caller_collation));
-		} else {
-			settings.ClearSetting(index);
+	collation_restores.emplace_back(id, std::move(caller));
+}
+
+void TransactionalMVLockState::RestoreCollation(idx_t id) {
+	lock_guard<mutex> guard(state_lock);
+	for (auto it = collation_restores.begin(); it != collation_restores.end(); ++it) {
+		if (it->first == id) {
+			it->second.Restore(owner);
+			collation_restores.erase(it);
+			return;
 		}
 	}
-	restore_collation = false;
-	program_collations.clear();
+}
+
+void TransactionalMVLockState::RestorePendingCollation() {
+	lock_guard<mutex> guard(state_lock);
+	if (collation_restores.empty()) {
+		return;
+	}
+	// The first pending switch is where a program stopped; nothing after it ran.
+	OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");
+	collation_restores.front().second.Restore(owner);
+	collation_restores.clear();
 }
 
 void TransactionalMVLockState::Release() {

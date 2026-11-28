@@ -161,8 +161,11 @@ string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool 
 bool IsEmptyDeltaPlan(LogicalOperator *op);
 string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &column_names,
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);
+// Collation-equal strings stay separate rows (see SqlUtils::StringIdentitySQL); `column_types` align with
+// `column_names`.
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,
-                                const vector<string> &column_names, const string &delta_ts_filter);
+                                const vector<string> &column_names, const string &delta_ts_filter,
+                                const vector<LogicalType> &column_types = {}, const string &default_collation = "");
 // When `upsert_keys`, `recompute_temp_table` and the data table's `upsert_columns` are supplied, emits
 // a keyed MERGE upsert that never deletes and re-inserts the same key inside one transaction. Required
 // when the data table carries a UNIQUE index: DuckDB's on-disk unique index keeps deleted keys for
@@ -238,8 +241,8 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 bool skip_proj_delete, bool insert_only = false,
                                 const vector<string> &active_delta_table_names = {},
                                 bool can_use_runtime_delta_shape = false,
-                                ProjectionDeleteRetryPlan *delete_retry_plan = nullptr,
-                                string *appended_rows = nullptr);
+                                ProjectionDeleteRetryPlan *delete_retry_plan = nullptr, string *appended_rows = nullptr,
+                                const string &default_collation = "");
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, const string &view_catalog_name,

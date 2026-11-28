@@ -87,32 +87,38 @@ void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const 
 	}
 }
 
+SessionCollation SessionCollation::Capture(ClientContext &context) {
+	return {context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex),
+	        Settings::Get<DefaultCollationSetting>(context)};
+}
+
+void SessionCollation::Restore(ClientContext &context) const {
+	auto &settings = context.config.user_settings;
+	if (is_set) {
+		settings.SetUserSetting(DefaultCollationSetting::SettingIndex, Value(value));
+	} else {
+		settings.ClearSetting(DefaultCollationSetting::SettingIndex);
+	}
+}
+
 ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Value &collation_p) : context(context) {
 	if (collation_p.IsNull()) {
 		return;
 	}
 	collation = collation_p.ToString();
-	auto current = Settings::Get<DefaultCollationSetting>(context);
-	if (current == collation) {
+	previous = SessionCollation::Capture(context);
+	if (previous.value == collation) {
 		return;
 	}
-	had_session_value = context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex);
-	previous = std::move(current);
 	Settings::Set<DefaultCollationSetting>(context, SetScope::SESSION, Value(collation));
 	applied = true;
-	OPENIVM_DEBUG_PRINT("[COLLATION] Using creation-time default_collation '%s' instead of '%s'\n", collation.c_str(),
-	                    previous.c_str());
+	OPENIVM_DEBUG_PRINT("[COLLATION] Using default_collation '%s' instead of '%s'\n", collation.c_str(),
+	                    previous.value.c_str());
 }
 
 ScopedDefaultCollation::~ScopedDefaultCollation() {
-	if (!applied || Settings::Get<DefaultCollationSetting>(context) != collation) {
-		return;
-	}
-	auto &settings = context.config.user_settings;
-	if (had_session_value) {
-		settings.SetUserSetting(DefaultCollationSetting::SettingIndex, Value(previous));
-	} else {
-		settings.ClearSetting(DefaultCollationSetting::SettingIndex);
+	if (applied && Settings::Get<DefaultCollationSetting>(context) == collation) {
+		previous.Restore(context);
 	}
 }
 

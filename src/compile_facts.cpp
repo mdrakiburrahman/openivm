@@ -133,7 +133,9 @@ CompileFacts CompileFactsContextSlot::Get(ClientContext &ctx) {
 // openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR) table function
 //
 // Schema: (refresh_type INTEGER, refresh_type_name VARCHAR,
-//          stmt_order INTEGER, stmt_kind VARCHAR, sql VARCHAR)
+//          stmt_order INTEGER, stmt_kind VARCHAR, sql VARCHAR, default_collation VARCHAR)
+// `default_collation` is the view's creation-time collation, which the program was planned under and must
+// execute under (NULL for a view created before it was recorded).
 //
 // The bind step parses the JSON into a `CompileFacts`, installs it onto
 // `ClientContext::registered_state` via `CompileFactsContextSlot`, then
@@ -150,6 +152,7 @@ struct CompileWithFactsBindData : public TableFunctionData {
 	string refresh_type_name;
 	vector<string> stmt_kinds;
 	vector<string> stmt_sqls;
+	Value default_collation;
 };
 
 struct CompileWithFactsGlobalState : public GlobalTableFunctionState {
@@ -179,6 +182,7 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 	view_name = resolved.view_name;
 	RefreshMetadata metadata(con);
 	RefreshType type = metadata.GetViewType(view_name);
+	auto default_collation = metadata.GetDefaultCollation(view_name);
 
 	string sql;
 	string out_pre_meta;
@@ -195,14 +199,15 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 	auto result = make_uniq<CompileWithFactsBindData>();
 	result->refresh_type_int = static_cast<int32_t>(type);
 	result->refresh_type_name = string(RefreshTypeName(type));
+	result->default_collation = default_collation;
 
 	PushBucket(*result, "meta_pre", out_pre_meta);
 	PushBucket(*result, "data", sql);
 	PushBucket(*result, "meta_post", out_post_meta);
 
-	return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
-	                LogicalType::VARCHAR};
-	names = {"refresh_type", "refresh_type_name", "stmt_order", "stmt_kind", "sql"};
+	return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::INTEGER,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"refresh_type", "refresh_type_name", "stmt_order", "stmt_kind", "sql", "default_collation"};
 
 	return std::move(result);
 }
@@ -224,6 +229,7 @@ void OpenIvmCompileWithFactsExecute(ClientContext &context, TableFunctionInput &
 		output.data[2].SetValue(emitted, Value::INTEGER(static_cast<int32_t>(state.offset)));
 		output.data[3].SetValue(emitted, Value(bd.stmt_kinds[state.offset]));
 		output.data[4].SetValue(emitted, Value(bd.stmt_sqls[state.offset]));
+		output.data[5].SetValue(emitted, bd.default_collation);
 		state.offset++;
 		emitted++;
 	}

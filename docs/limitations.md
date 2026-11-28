@@ -237,8 +237,11 @@ other dialects.
   (`openivm_views.default_collation`). Every refresh, incremental or full, plans and runs
   under that collation, whatever the refreshing session, the daemon or a cascade has set,
   so `SET default_collation` never regroups, re-partitions or re-matches the keys of an
-  existing view. `openivm_compile_with_facts` plans under it too, so an external executor
-  must run the compiled program under the same collation. To change a view's collation,
+  existing view. `openivm_compile_with_facts` plans under it too and returns it in its
+  `default_collation` column; an external executor must run the compiled program under that
+  collation. Statements that consolidate or match whole rows (projection deltas, the published
+  table) compare strings byte-wise, so a case-only update of a NOCASE view is applied; group,
+  partition, join and DISTINCT keys follow the view's collation. To change a view's collation,
   recreate it (`CREATE OR REPLACE`). A refresh
   inside an explicit transaction runs each view's statements in the caller's connection
   under the view's collation and then restores the caller's; it is also restored if the

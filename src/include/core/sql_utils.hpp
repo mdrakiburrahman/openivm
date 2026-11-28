@@ -34,6 +34,11 @@ public:
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
+	// Strings a collation equates ('a' and 'A' under NOCASE) are still different rows. Statements that consolidate
+	// or match rows by identity also compare this key; empty when SQL equality already compares the bytes.
+	static string StringIdentitySQL(const string &value, const LogicalType &type, const string &default_collation) {
+		return type.id() == LogicalTypeId::VARCHAR ? ValueIdentitySQL(value, type, default_collation) : "";
+	}
 	static EntryLookupInfo QualifyLookup(const EntryLookupInfo &lookup, const Identifier &catalog,
 	                                     const Identifier &schema) {
 		return EntryLookupInfo(lookup, QualifiedName(catalog, schema, lookup.GetEntryIdentifier()));
@@ -181,6 +186,14 @@ public:
 	}
 };
 
+// A context's own default_collation: a session value, or none (it then follows the database default).
+struct SessionCollation {
+	bool is_set = false;
+	string value;
+	static SessionCollation Capture(ClientContext &context);
+	void Restore(ClientContext &context) const;
+};
+
 // Plans or runs a materialized view's maintenance under the default_collation the view was created with
 // (openivm_views.default_collation), so a later SET default_collation cannot change its grouping, DISTINCT,
 // partitioning or key matching. Session scope: neither the database default nor other connections change.
@@ -197,8 +210,7 @@ private:
 	ClientContext &context;
 	bool applied = false;
 	string collation;
-	bool had_session_value = false;
-	string previous;
+	SessionCollation previous;
 };
 
 } // namespace duckdb

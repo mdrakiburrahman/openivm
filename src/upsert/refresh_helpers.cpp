@@ -849,7 +849,8 @@ string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &
 }
 
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,
-                                const vector<string> &column_names, const string &delta_ts_filter) {
+                                const vector<string> &column_names, const string &delta_ts_filter,
+                                const vector<LogicalType> &column_types, const string &default_collation) {
 	auto data_columns = SqlUtils::WithoutMultiplicity(column_names);
 	if (data_columns.empty()) {
 		return "";
@@ -857,7 +858,14 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
 
 	string col_list = SqlUtils::JoinQuotedColumns(column_names);
 	string data_select = SqlUtils::JoinQuotedColumns(data_columns);
-	const string &group_by = data_select;
+	string group_by = data_select;
+	for (idx_t i = 0; i < column_types.size() && i < column_names.size(); i++) {
+		auto identity =
+		    SqlUtils::StringIdentitySQL(SqlUtils::QuoteIdentifier(column_names[i]), column_types[i], default_collation);
+		if (!identity.empty()) {
+			group_by += ", " + identity;
+		}
+	}
 
 	string where_clause = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string delete_filter = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
@@ -1572,7 +1580,7 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                string *appended_rows) {
+                                string *appended_rows, const string &default_collation) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
 		                                       delta_ts_filter, catalog_prefix);
@@ -1583,14 +1591,14 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 			OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n",
 			                    view_name.c_str());
 			return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
-			                                 /*insert_only=*/true, appended_rows);
+			                                 /*insert_only=*/true, appended_rows, default_collation);
 		}
 		return BuildLeftJoinProjectionRefresh(metadata, view_name, column_names, delta_table_names, data_table,
 		                                      view_query_sql, delta_ts_filter, catalog_prefix,
 		                                      can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan);
 	}
 	return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
-	                                 skip_proj_delete, appended_rows);
+	                                 skip_proj_delete, appended_rows, default_collation);
 }
 
 ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name) {
