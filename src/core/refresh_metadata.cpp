@@ -1909,10 +1909,11 @@ pair<string, string> RefreshMetadata::ParseWindowColumn(const string &spec) {
 	return ParseLegacyWindowColumn(spec);
 }
 
-string RefreshMetadata::SerializeWindowColumns(const vector<string> &columns, optional<bool> requires_result_diff) {
+string RefreshMetadata::SerializeWindowColumns(const vector<string> &columns, optional<bool> requires_result_diff,
+                                               bool recovered) {
 	if (requires_result_diff) {
 		return WINDOW_COLUMN_LIST_PREFIX + SqlUtils::JsonArray(columns) + ",\"requires_result_diff\":\"" +
-		       (*requires_result_diff ? "true" : "false") + "\"}";
+		       (*requires_result_diff ? "true" : "false") + "\"" + (recovered ? ",\"recovered\":\"true\"" : "") + "}";
 	}
 	for (const auto &spec : columns) {
 		if (StringUtil::StartsWith(spec, VIEW_LIST_JSON_PREFIX)) {
@@ -1925,10 +1926,15 @@ string RefreshMetadata::SerializeWindowColumns(const vector<string> &columns, op
 }
 
 vector<string> RefreshMetadata::ReadWindowColumns(const string &view_name, const string &column,
-                                                  optional<bool> *requires_result_diff) {
+                                                  optional<bool> *requires_result_diff, bool *recovered) {
 	auto text = ReadViewString(view_name, column);
 	if (requires_result_diff) {
 		requires_result_diff->reset();
+	}
+	if (recovered) {
+		string flag;
+		*recovered = StringUtil::StartsWith(text, WINDOW_COLUMN_LIST_PREFIX) &&
+		             MetadataJson::ExtractJsonString(text, "recovered", flag) && flag == "true";
 	}
 	if (StringUtil::StartsWith(text, WINDOW_COLUMN_LIST_PREFIX)) {
 		vector<string> columns;
@@ -1953,9 +1959,9 @@ vector<string> RefreshMetadata::ReadWindowColumns(const string &view_name, const
 	return columns;
 }
 
-vector<string> RefreshMetadata::GetWindowPartitionColumns(const string &view_name,
-                                                          optional<bool> *requires_result_diff) {
-	return ReadWindowColumns(view_name, "group_columns", requires_result_diff);
+vector<string> RefreshMetadata::GetWindowPartitionColumns(const string &view_name, optional<bool> *requires_result_diff,
+                                                          bool *recovered) {
+	return ReadWindowColumns(view_name, "group_columns", requires_result_diff, recovered);
 }
 
 vector<string> RefreshMetadata::GetWindowOrderColumns(const string &view_name) {

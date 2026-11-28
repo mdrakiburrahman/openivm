@@ -1917,7 +1917,7 @@ SELECT count(*) FROM (
 endloop
 
 query I
-SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current') AND contains(sql, 'unhex(hex(')) > 0
+SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current') AND contains(sql, '"label") COLLATE "binary"')) > 0
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_explicit_collation_mv');
@@ -2148,3 +2148,106 @@ WHERE operation = 'refresh'
 true
 
 endloop
+
+# Equalities filtered over a cross product, IN subqueries and an aggregate grouped by the
+# partition key all keep the refresh scoped by lineage instead of a whole-view diff.
+statement ok
+CREATE TABLE scope_shape_t (id INT, g INT, v INT);
+CREATE TABLE scope_shape_d (k INT, g INT, w INT);
+INSERT INTO scope_shape_t SELECT i, i % 7, (i * 13) % 101 FROM range(300) r(i);
+INSERT INTO scope_shape_t VALUES (900, NULL, 3);
+INSERT INTO scope_shape_d SELECT i, 100 + i, i * 10 FROM range(6) r(i);
+CREATE VIEW scope_shape_comma_expected AS
+    SELECT t.id, t.g, t.v, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM scope_shape_t t, scope_shape_d d WHERE t.g = d.k;
+CREATE VIEW scope_shape_in_expected AS
+    SELECT t.id, t.g, t.v, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM scope_shape_t t WHERE t.g IN (SELECT k FROM scope_shape_d WHERE w > 10);
+CREATE VIEW scope_shape_agg_expected AS
+    SELECT g, sum(rn) AS srn, count(*) AS c FROM (
+        SELECT t.g, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+        FROM scope_shape_t t JOIN scope_shape_d d ON t.g = d.k) x
+    GROUP BY g;
+CREATE MATERIALIZED VIEW scope_shape_comma AS SELECT * FROM scope_shape_comma_expected;
+CREATE MATERIALIZED VIEW scope_shape_in AS SELECT * FROM scope_shape_in_expected;
+CREATE MATERIALIZED VIEW scope_shape_agg AS SELECT * FROM scope_shape_agg_expected;
+
+statement ok
+INSERT INTO scope_shape_t VALUES (1000, 2, 1), (1001, 6, 5), (1002, NULL, 7);
+DELETE FROM scope_shape_t WHERE id IN (3, 1001);
+UPDATE scope_shape_t SET g = 5 WHERE id = 10;
+UPDATE scope_shape_d SET w = 5 WHERE k = 2;
+INSERT INTO scope_shape_d VALUES (6, 1, 60), (NULL, 2, 70);
+DELETE FROM scope_shape_d WHERE k = 4;
+UPDATE scope_shape_d SET g = 999 WHERE k = 1;
+
+foreach mv scope_shape_comma scope_shape_in scope_shape_agg
+
+query I
+SELECT bool_or(contains(sql, 'openivm_changed_partitions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
+FROM openivm_compile_with_facts('{mv}', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM (
+    (FROM {mv} EXCEPT ALL FROM {mv}_expected)
+    UNION ALL
+    (FROM {mv}_expected EXCEPT ALL FROM {mv})
+);
+----
+0
+
+endloop
+
+# A window view created before the key proof existed is planned once to recover it. The
+# refresh stores the recovered metadata, so later refreshes use it directly.
+statement ok
+CREATE TABLE recovered_window_src (id INT, k INT, v INT);
+INSERT INTO recovered_window_src SELECT i, i % 5, i FROM range(40) r(i);
+CREATE TABLE recovered_window_dim (k INT, w INT);
+INSERT INTO recovered_window_dim SELECT i, i FROM range(5) r(i);
+CREATE VIEW recovered_window_expected AS
+    SELECT s.id, s.k, d.w, row_number() OVER (PARTITION BY s.k ORDER BY s.id) AS rn
+    FROM recovered_window_src s JOIN recovered_window_dim d ON s.k = d.k;
+CREATE MATERIALIZED VIEW recovered_window_mv AS SELECT * FROM recovered_window_expected;
+UPDATE openivm_views SET group_columns = 'k=k', lineage_json = NULL WHERE view_sql_name = 'recovered_window_mv';
+
+foreach round 1 2
+
+statement ok
+INSERT INTO recovered_window_src VALUES (100 + {round}, 1, 0), (200 + {round}, 3, 0);
+DELETE FROM recovered_window_src WHERE id = {round};
+UPDATE recovered_window_dim SET w = w + 10 WHERE k = 2;
+
+statement ok
+PRAGMA refresh('recovered_window_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM recovered_window_mv EXCEPT ALL FROM recovered_window_expected)
+    UNION ALL
+    (FROM recovered_window_expected EXCEPT ALL FROM recovered_window_mv)
+);
+----
+0
+
+query II
+SELECT group_columns, lineage_json LIKE '%"proven_columns":["k"]%'
+FROM openivm_views WHERE view_sql_name = 'recovered_window_mv';
+----
+json:{"window_columns":["k=k"],"requires_result_diff":"false","recovered":"true"}	true
+
+endloop
+
+query I
+SELECT bool_or(contains(sql, 'openivm_changed_partitions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'recovered_window_mv');
+----
+true

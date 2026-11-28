@@ -1358,7 +1358,6 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	}
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
-	string match_conditions = SqlUtils::BuildNullSafeMatch(data_columns, "v", "d");
 
 	if (insert_only) {
 		// Insert-only fast path: append projected delta rows directly. Do not run the signed net
@@ -1373,48 +1372,79 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		return "INSERT INTO " + data_table + " " + rows + ";\n";
 	}
 
-	// Consolidate and delete copies by the same representation-aware identity.
+	// Consolidate and delete copies by the same representation-aware identity. SQL equality
+	// merges values that projections can still tell apart: collated strings, signed zeros,
+	// interval components and such values nested in composite types.
 	D_ASSERT(column_names.size() == column_types.size());
-	string group_columns = select_columns;
+	const bool native = dialect == SqlDialect::DUCKDB;
 	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
+	vector<string> net_columns, group_keys, row_keys, match_keys, identity_filters;
 	for (idx_t index = 0; index < column_names.size(); index++) {
-		auto identity = [&](const string &value) {
-			return SqlUtils::ValueIdentitySQL(value, column_types[index], dialect, default_collation);
-		};
-		auto column = SqlUtils::QuoteIdentifier(column_names[index]);
-		auto unqualified = identity(column);
-		if (!unqualified.empty()) {
-			group_columns += ", " + unqualified;
-			match_conditions +=
-			    " AND (" + identity("v." + column) + ") IS NOT DISTINCT FROM (" + identity("d." + column) + ")";
+		if (column_names[index] == mul) {
+			continue;
 		}
+		auto column = SqlUtils::QuoteIdentifier(column_names[index]);
+		const auto &type = column_types[index];
+		net_columns.push_back(column);
+		group_keys.push_back(column);
+		row_keys.push_back(column);
+		match_keys.push_back("v." + column + " IS NOT DISTINCT FROM d." + column);
+		auto identity = [&](const string &value) {
+			return SqlUtils::ComparisonIdentitySQL(value, type, dialect, default_collation);
+		};
+		auto unqualified = identity(column);
+		if (unqualified.empty()) {
+			continue;
+		}
+		group_keys.push_back(unqualified);
+		if (!native) {
+			match_keys.push_back("(" + identity("v." + column) + ") IS NOT DISTINCT FROM (" + identity("d." + column) +
+			                     ")");
+			row_keys.push_back(unqualified);
+			continue;
+		}
+		// Carry the identity of each net tuple, and compare it only on rows that already match it
+		// under SQL equality, so the materialized view is not scanned with the identity function.
+		auto identity_column = SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(identity_filters.size()));
+		net_columns.push_back(unqualified + " AS " + identity_column);
+		row_keys.push_back(identity_column);
+		identity_filters.push_back("(" + unqualified + ") IS NOT DISTINCT FROM " + identity_column);
 	}
-	OPENIVM_DEBUG_PRINT("[CompileProjectionDelta] Compiled representation-aware tuple consolidation for %s\n",
-	                    data_table.c_str());
+	OPENIVM_DEBUG_PRINT("[CompileProjectionDelta] Compiled representation-aware tuple consolidation for %s (%zu "
+	                    "identity filters)\n",
+	                    data_table.c_str(), identity_filters.size());
 
 	// Consolidate deltas into net changes per distinct tuple (1 pass over delta_view).
 	// _net > 0 = net insertions, _net < 0 = net deletions. With integer weights this is
 	// just SUM(weight) — no CASE round-trip needed.
-	string cte_body = "SELECT " + select_columns + ",\n    SUM(" + mul + ") AS _net\n  FROM " + delta_view + ts_where +
-	                  "\n  GROUP BY " + group_columns + "\n  HAVING SUM(" + mul + ") != 0";
+	string cte_body = "SELECT " + StringUtil::Join(net_columns, ", ") + ",\n    SUM(" + mul + ") AS _net\n  FROM " +
+	                  delta_view + ts_where + "\n  GROUP BY " + StringUtil::Join(group_keys, ", ") + "\n  HAVING SUM(" +
+	                  mul + ") != 0";
 
 	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
 	// negative net tuples to the MV first so duplicate ranking only touches affected
 	// candidates, not the whole materialized view.
+	string identity_columns;
+	for (idx_t i = 0; i < identity_filters.size(); i++) {
+		identity_columns += ", d." + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	}
+	string matches = "  SELECT v.rowid, " + delete_candidate_columns + ", d._net" + identity_columns + "\n  FROM " +
+	                 data_table + " v JOIN openivm_delete_net d ON " + StringUtil::Join(match_keys, " AND ");
+	string candidates = identity_filters.empty()
+	                        ? "openivm_delete_candidates AS (\n" + matches + "\n)"
+	                        : "openivm_delete_matches AS MATERIALIZED (\n" + matches +
+	                              "\n), openivm_delete_candidates AS (\n  SELECT * FROM openivm_delete_matches WHERE " +
+	                              StringUtil::Join(identity_filters, " AND ") + "\n)";
 	string delete_query = "WITH openivm_net AS (\n  " + cte_body +
 	                      "\n)\n"
 	                      ", openivm_delete_net AS (\n"
 	                      "  SELECT * FROM openivm_net WHERE _net < 0\n"
-	                      "), openivm_delete_candidates AS (\n"
-	                      "  SELECT v.rowid, " +
-	                      delete_candidate_columns +
-	                      ", d._net\n"
-	                      "  FROM " +
-	                      data_table + " v JOIN openivm_delete_net d ON " + match_conditions +
-	                      "\n), openivm_ranked_deletes AS (\n"
+	                      "), " +
+	                      candidates +
+	                      ", openivm_ranked_deletes AS (\n"
 	                      "  SELECT rowid, _net,\n"
 	                      "    ROW_NUMBER() OVER (PARTITION BY " +
-	                      group_columns +
+	                      StringUtil::Join(row_keys, ", ") +
 	                      " ORDER BY rowid) AS _rn\n"
 	                      "  FROM openivm_delete_candidates\n"
 	                      ")\n"

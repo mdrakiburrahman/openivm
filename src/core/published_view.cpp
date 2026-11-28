@@ -205,7 +205,7 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
 	for (idx_t index = 0; index < columns.size(); index++) {
 		auto identity =
-		    SqlUtils::ValueIdentitySQL(quoted_columns[index], column_types[index], dialect, default_collation);
+		    SqlUtils::ComparisonIdentitySQL(quoted_columns[index], column_types[index], dialect, default_collation);
 		if (!identity.empty()) {
 			group_list += ", " + identity;
 		}

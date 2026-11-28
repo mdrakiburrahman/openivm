@@ -2127,7 +2127,7 @@ SELECT count(*) FROM (
 0
 
 query I
-SELECT count(*) FILTER (WHERE contains(sql,'openivm_internal_value_key') AND contains(sql,
+SELECT count(*) FILTER (WHERE contains(sql,'signbit(openivm_element)') AND regexp_matches(sql, 'CAST\([a-z_."]*duration"? AS VARCHAR\)') AND contains(sql,
     CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
@@ -2189,7 +2189,7 @@ SELECT count(*) FROM (
 0
 
 query I
-SELECT count(*) FILTER (WHERE contains(sql, 'unhex(hex(') AND contains(sql,
+SELECT count(*) FILTER (WHERE contains(sql, '"label") COLLATE "binary"') AND contains(sql,
     CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'

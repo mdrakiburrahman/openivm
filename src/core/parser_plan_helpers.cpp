@@ -2703,6 +2703,7 @@ struct WindowLineageOp {
 	string lookup_cast;
 	string lookup_output_col;
 	string lookup_output_cast;
+	bool null_safe = false;
 };
 
 struct WindowLookupEdge {
@@ -2711,6 +2712,8 @@ struct WindowLookupEdge {
 	string lookup_cast;
 	OccurrenceColumnRef changed_join;
 	string changed_cast;
+	// Match changed values to lookup values with IS NOT DISTINCT FROM.
+	bool null_safe = false;
 };
 
 struct WindowEquivalenceEdge {
@@ -2817,6 +2820,97 @@ static bool IsLosslessIntegerJoinKey(const Expression &key, const CreateMVPlanFa
 	return key.GetReturnType().id() != LogicalTypeId::UHUGEINT && IsDirectWindowKey(key, facts, true);
 }
 
+// Edges of one comparison between the two inputs of a join. comparison_join is false for an
+// equality filtered over a cross product, which behaves like an INNER comparison join.
+static void CollectWindowConditionEdges(const Expression &left_expr, const Expression &right_expr,
+                                        ExpressionType comparison, JoinType join_type, bool comparison_join,
+                                        idx_t join_id, const CreateMVPlanFacts &facts,
+                                        const unordered_set<string> &null_extended_sources,
+                                        vector<WindowEquivalenceEdge> &equivalence_edges,
+                                        vector<WindowLookupEdge> &lookup_edges, bool allow_seed_normalization) {
+	const bool null_safe = comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	auto add_lookup_edge = [&](OccurrenceColumnRef lookup_ref, string lookup_cast, OccurrenceColumnRef changed_ref,
+	                           string changed_cast) {
+		lookup_edges.push_back({join_id, std::move(lookup_ref), std::move(lookup_cast), std::move(changed_ref),
+		                        std::move(changed_cast), null_safe});
+	};
+	bool null_safe_inner = comparison_join && join_type == JoinType::INNER && null_safe;
+	bool null_safe_semi = comparison_join && join_type == JoinType::SEMI && null_safe;
+	if (comparison != ExpressionType::COMPARE_EQUAL && !null_safe_inner && !null_safe_semi) {
+		return;
+	}
+	string left_cast;
+	string right_cast;
+	auto *left = GetColumnRefThroughCasts(const_cast<Expression *>(&left_expr), &left_cast);
+	auto *right = GetColumnRefThroughCasts(const_cast<Expression *>(&right_expr), &right_cast);
+	if (!left || !right) {
+		return;
+	}
+	OccurrenceColumnRef left_ref, right_ref;
+	if (!ResolveBindingToOccurrenceRefWithCast(left->Binding(), facts, left_ref, left_cast, left->GetReturnType()) ||
+	    !ResolveBindingToOccurrenceRefWithCast(right->Binding(), facts, right_ref, right_cast, right->GetReturnType(),
+	                                           allow_seed_normalization && join_type == JoinType::LEFT)) {
+		return;
+	}
+	if (join_type == JoinType::SEMI) {
+		// A changed right row can only admit or drop left rows with its key.
+		add_lookup_edge(left_ref, left_cast, right_ref, right_cast);
+	} else if (null_safe_inner) {
+		// An outer join can add or remove a padded NULL without a source
+		// delta for that key. Null-safe equalities only transfer direct keys.
+		if (null_extended_sources.count(OccurrenceKey(left_ref)) ||
+		    null_extended_sources.count(OccurrenceKey(right_ref))) {
+			return;
+		}
+	} else {
+		switch (join_type) {
+		case JoinType::INNER:
+		case JoinType::LEFT:
+			add_lookup_edge(left_ref, left_cast, right_ref, right_cast);
+			add_lookup_edge(right_ref, right_cast, left_ref, left_cast);
+			break;
+		case JoinType::RIGHT:
+			add_lookup_edge(right_ref, right_cast, left_ref, left_cast);
+			add_lookup_edge(left_ref, left_cast, right_ref, right_cast);
+			break;
+		default:
+			break;
+		}
+	}
+	if (join_type == JoinType::INNER) {
+		bool widened = !left_cast.empty() || !right_cast.empty();
+		if (!widened || (comparison_join && IsLosslessIntegerJoinKey(left_expr, facts) &&
+		                 IsLosslessIntegerJoinKey(right_expr, facts))) {
+			equivalence_edges.push_back({join_id, std::move(left_ref), std::move(right_ref), widened});
+		}
+	}
+}
+
+// Whether a filter directly above a MARK join keeps only rows whose marker is TRUE.
+static bool MarkFilteredDirectlyAbove(const LogicalComparisonJoin &join, const CreateMVPlanFacts &facts) {
+	const ColumnBinding mark(join.mark_index, ProjectionIndex(0));
+	std::function<bool(const Expression &)> requires_mark = [&](const Expression &expr) {
+		if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND &&
+		    expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+			auto &children = expr.Cast<BoundConjunctionExpression>().GetChildren();
+			return std::any_of(children.begin(), children.end(),
+			                   [&](const unique_ptr<Expression> &child) { return requires_mark(*child); });
+		}
+		return expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		       expr.Cast<BoundColumnRefExpression>().Depth() == 0 &&
+		       expr.Cast<BoundColumnRefExpression>().Binding() == mark;
+	};
+	for (const auto &node : facts.plan_nodes_post_order) {
+		auto &op = *node.plan_node;
+		if (op.type == LogicalOperatorType::LOGICAL_FILTER && op.children.size() == 1 &&
+		    op.children[0].get() == &join) {
+			return std::any_of(op.expressions.begin(), op.expressions.end(),
+			                   [&](const unique_ptr<Expression> &expr) { return requires_mark(*expr); });
+		}
+	}
+	return false;
+}
+
 static void CollectWindowJoinEdges(LogicalComparisonJoin &join, const CreateMVPlanFacts &facts,
                                    const unordered_set<string> &null_extended_sources,
                                    vector<WindowEquivalenceEdge> &equivalence_edges,
@@ -2826,66 +2920,55 @@ static void CollectWindowJoinEdges(LogicalComparisonJoin &join, const CreateMVPl
 		return;
 	}
 	auto join_id = facts.plan_node_ids.at(&join);
-	auto add_lookup_edge = [&](OccurrenceColumnRef lookup_ref, string lookup_cast, OccurrenceColumnRef changed_ref,
-	                           string changed_cast) {
-		lookup_edges.push_back(
-		    {join_id, std::move(lookup_ref), std::move(lookup_cast), std::move(changed_ref), std::move(changed_cast)});
-	};
+	auto join_type = join.join_type;
+	if (join_type == JoinType::MARK && MarkFilteredDirectlyAbove(join, facts)) {
+		// WHERE <mark> keeps a left row only when it matches, as a SEMI join does. A NULL
+		// marker is filtered out just like FALSE, so a NULL right key changes no output row.
+		join_type = JoinType::SEMI;
+	}
 	for (auto &condition : join.conditions) {
 		if (!condition.IsComparison()) {
 			continue;
 		}
-		auto comparison = condition.GetComparisonType();
-		bool null_safe_inner = join.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-		                       join.join_type == JoinType::INNER &&
-		                       comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
-		if (comparison != ExpressionType::COMPARE_EQUAL && !null_safe_inner) {
+		CollectWindowConditionEdges(*condition.LeftReference(), *condition.RightReference(),
+		                            condition.GetComparisonType(), join_type,
+		                            join.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN, join_id, facts,
+		                            null_extended_sources, equivalence_edges, lookup_edges, allow_seed_normalization);
+	}
+}
+
+// Equalities filtered directly over a cross product (`FROM a, b WHERE a.k = b.k`) relate the
+// product's inputs exactly like the conditions of an INNER comparison join.
+static void CollectCrossProductFilterEdges(const CreateMVPlanFacts &facts,
+                                           const unordered_set<string> &null_extended_sources,
+                                           vector<WindowEquivalenceEdge> &equivalence_edges,
+                                           vector<WindowLookupEdge> &lookup_edges) {
+	std::function<void(const Expression &, idx_t)> add_conjunct = [&](const Expression &expr, idx_t filter_id) {
+		if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND &&
+		    expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+			for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+				add_conjunct(*child, filter_id);
+			}
+			return;
+		}
+		if (!BoundComparisonExpression::IsComparison(expr)) {
+			return;
+		}
+		auto &comparison = expr.Cast<BoundFunctionExpression>();
+		CollectWindowConditionEdges(BoundComparisonExpression::Left(comparison),
+		                            BoundComparisonExpression::Right(comparison), expr.GetExpressionType(),
+		                            JoinType::INNER, false, filter_id, facts, null_extended_sources, equivalence_edges,
+		                            lookup_edges, false);
+	};
+	for (const auto &node : facts.plan_nodes_post_order) {
+		auto &op = *node.plan_node;
+		if (op.type != LogicalOperatorType::LOGICAL_FILTER || op.children.size() != 1 ||
+		    op.children[0]->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
 			continue;
 		}
-		string left_cast;
-		string right_cast;
-		auto *left = GetColumnRefThroughCasts(condition.LeftReference().get(), &left_cast);
-		auto *right = GetColumnRefThroughCasts(condition.RightReference().get(), &right_cast);
-		if (!left || !right) {
-			continue;
-		}
-		OccurrenceColumnRef left_ref, right_ref;
-		if (!ResolveBindingToOccurrenceRefWithCast(left->Binding(), facts, left_ref, left_cast,
-		                                           left->GetReturnType()) ||
-		    !ResolveBindingToOccurrenceRefWithCast(right->Binding(), facts, right_ref, right_cast,
-		                                           right->GetReturnType(),
-		                                           allow_seed_normalization && join.join_type == JoinType::LEFT)) {
-			continue;
-		}
-		if (null_safe_inner) {
-			// An outer join can add or remove a padded NULL without a source
-			// delta for that key. Null-safe equalities only transfer direct keys.
-			if (null_extended_sources.count(OccurrenceKey(left_ref)) ||
-			    null_extended_sources.count(OccurrenceKey(right_ref))) {
-				continue;
-			}
-		} else {
-			switch (join.join_type) {
-			case JoinType::INNER:
-			case JoinType::LEFT:
-				add_lookup_edge(left_ref, left_cast, right_ref, right_cast);
-				add_lookup_edge(right_ref, right_cast, left_ref, left_cast);
-				break;
-			case JoinType::RIGHT:
-				add_lookup_edge(right_ref, right_cast, left_ref, left_cast);
-				add_lookup_edge(left_ref, left_cast, right_ref, right_cast);
-				break;
-			default:
-				break;
-			}
-		}
-		if (join.join_type == JoinType::INNER) {
-			bool widened = !left_cast.empty() || !right_cast.empty();
-			if (!widened || (join.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-			                 IsLosslessIntegerJoinKey(*condition.LeftReference(), facts) &&
-			                 IsLosslessIntegerJoinKey(*condition.RightReference(), facts))) {
-				equivalence_edges.push_back({join_id, std::move(left_ref), std::move(right_ref), widened});
-			}
+		auto filter_id = facts.plan_node_ids.at(&op);
+		for (auto &expr : op.expressions) {
+			add_conjunct(*expr, filter_id);
 		}
 	}
 }
@@ -2900,6 +2983,26 @@ static const Expression &WindowKeyExpression(const Expression &expr, const Creat
 			break;
 		}
 		current = projection->second->expressions[binding.column_index].get();
+	}
+	return *current;
+}
+
+// The value an output column carries, also through the group keys of an aggregate above the window: a row
+// grouped by the partition key reads exactly the rows of that partition.
+static const Expression &OutputKeyExpression(const Expression &expr, const CreateMVPlanFacts &facts) {
+	auto *current = &WindowKeyExpression(expr, facts);
+	for (idx_t depth = 0; depth < 16 && current->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF; depth++) {
+		auto &ref = current->Cast<BoundColumnRefExpression>();
+		auto binding = ref.Binding();
+		auto aggregate =
+		    std::find_if(facts.aggregates.begin(), facts.aggregates.end(), [&](const LogicalAggregate *candidate) {
+			    return candidate->group_index == binding.table_index;
+		    });
+		if (ref.Depth() != 0 || aggregate == facts.aggregates.end() ||
+		    binding.column_index >= (*aggregate)->groups.size() || (*aggregate)->grouping_sets.size() > 1) {
+			break;
+		}
+		current = &WindowKeyExpression(*(*aggregate)->groups[binding.column_index], facts);
 	}
 	return *current;
 }
@@ -3143,7 +3246,7 @@ static bool SameOp(const WindowLineageOp &a, const WindowLineageOp &b) {
 	       StringUtil::CIEquals(a.lookup_table, b.lookup_table) && a.lookup_occurrence == b.lookup_occurrence &&
 	       StringUtil::CIEquals(a.lookup_col, b.lookup_col) && StringUtil::CIEquals(a.lookup_cast, b.lookup_cast) &&
 	       StringUtil::CIEquals(a.lookup_output_col, b.lookup_output_col) &&
-	       StringUtil::CIEquals(a.lookup_output_cast, b.lookup_output_cast);
+	       StringUtil::CIEquals(a.lookup_output_cast, b.lookup_output_cast) && a.null_safe == b.null_safe;
 }
 
 static void AddUniqueLineageOp(vector<WindowLineageOp> &ops, WindowLineageOp op) {
@@ -3179,6 +3282,7 @@ static RefreshMetadata::WindowPartitionLineageOp ToMetadataWindowLineageOp(const
 	metadata_op.lookup_cast = op.lookup_cast;
 	metadata_op.lookup_out = op.lookup_output_col;
 	metadata_op.lookup_out_cast = op.lookup_output_cast;
+	metadata_op.null_safe = op.null_safe;
 	return metadata_op;
 }
 
@@ -3649,6 +3753,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 	for (auto *join : facts.comparison_joins) {
 		CollectWindowJoinEdges(*join, facts, nullable_sources, edges, lookup_edges, false);
 	}
+	CollectCrossProductFilterEdges(facts, nullable_sources, edges, lookup_edges);
 
 	const WindowKeyEquality equal_keys {facts, edges, nullable_sources};
 	vector<WindowLineageOp> direct_ops;
@@ -3658,7 +3763,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		const auto &projection = *spine.projections.front();
 		for (idx_t i = 0; i < projection.expressions.size() && i < output_names.size(); i++) {
 			window_keys.emplace(StringUtil::Lower(output_names[i]),
-			                    &WindowKeyExpression(*projection.expressions[i], facts));
+			                    &OutputKeyExpression(*projection.expressions[i], facts));
 		}
 	}
 	unordered_set<string> coalesce_candidates;
@@ -3685,6 +3790,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		for (auto *join : facts.comparison_joins) {
 			CollectWindowJoinEdges(*join, facts, nullable_sources, seed_edges, lookup_edges, true);
 		}
+		CollectCrossProductFilterEdges(facts, nullable_sources, seed_edges, lookup_edges);
 	}
 
 	vector<WindowLineageOp> partition_ops;
@@ -3770,6 +3876,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 			lookup.lookup_cast = edge.lookup_cast;
 			lookup.lookup_output_col = direct.source_col;
 			lookup.lookup_output_cast = direct.source_cast;
+			lookup.null_safe = edge.null_safe;
 			AddUniqueLineageOp(ops, std::move(lookup));
 		}
 	}

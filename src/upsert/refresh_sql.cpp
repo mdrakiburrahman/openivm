@@ -260,8 +260,9 @@ void PropagateRefreshCollation(ClientContext &from, ClientContext &to, RefreshMe
 		return;
 	}
 	optional<bool> requires_result_diff;
-	metadata.GetWindowPartitionColumns(view_name, &requires_result_diff);
-	if (!requires_result_diff) {
+	bool recovered = false;
+	metadata.GetWindowPartitionColumns(view_name, &requires_result_diff, &recovered);
+	if (!requires_result_diff || recovered) {
 		// Older stored window SQL was replayed with the helper's default.
 		// It may have omitted explicit binary collations during serialization.
 		OPENIVM_DEBUG_PRINT("[REFRESH] Keeping helper collation for legacy window view '%s'\n", view_name.c_str());
@@ -1458,7 +1459,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    delta_ts_filter, internal_catalog_prefix, view_catalog_name, view_schema_name, attached_db_catalog_name,
 		    attached_db_schema_name, cross_system, has_join,
 		    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
-		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope);
+		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
+		    !cross_system && !active_facts.compile_only && active_facts.target_dialect == SqlDialect::DUCKDB
+		        ? views_metadata_table
+		        : string());
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {

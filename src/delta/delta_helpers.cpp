@@ -125,6 +125,10 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 		return optimizer.BindScalarFunction(Identifier("unhex"),
 		                                    optimizer.BindScalarFunction(Identifier("hex"), std::move(value)));
 	}
+	if (SqlUtils::IsTextIdentityType(type)) {
+		// Grouped next to the value itself, so the text form only has to tell apart SQL-equal values.
+		return BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR);
+	}
 	if (SqlUtils::EqualityCanHideValueIdentity(type)) {
 		return optimizer.BindScalarFunction(Identifier("openivm_internal_value_key"), std::move(value));
 	}

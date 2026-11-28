@@ -73,6 +73,30 @@ string SqlUtils::ValueIdentitySQL(const string &value, const LogicalType &type, 
 	return dialect == SqlDialect::DUCKDB ? ValueIdentitySQL(value, type, default_collation) : "";
 }
 
+string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+                                       const string &default_collation) {
+	if (dialect == SqlDialect::DUCKDB && IsCollatedString(type, default_collation)) {
+		// Byte comparison, without copying the string. Only for comparisons: the type stays VARCHAR.
+		return "(" + value + ") COLLATE \"binary\"";
+	}
+	if (dialect == SqlDialect::DUCKDB && type.id() == LogicalTypeId::LIST &&
+	    ListType::GetChildType(type).IsFloating()) {
+		// Among SQL-equal lists only the signs of zeros differ.
+		return "list_transform(" + value + ", lambda openivm_element: signbit(openivm_element))";
+	}
+	if (dialect == SqlDialect::DUCKDB && IsTextIdentityType(type)) {
+		return "CAST(" + value + " AS VARCHAR)";
+	}
+	return ValueIdentitySQL(value, type, dialect, default_collation);
+}
+
+bool SqlUtils::IsTextIdentityType(const LogicalType &type) {
+	// Among SQL-equal values, the text form still shows interval components and the
+	// signs of nested floating zeros. A VARIANT keeps the serialized value key.
+	return !type.IsFloating() && EqualityCanHideValueIdentity(type) &&
+	       !TypeVisitor::Contains(type, [](const LogicalType &child) { return child.id() == LogicalTypeId::VARIANT; });
+}
+
 bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
 	return type.id() == LogicalTypeId::VARCHAR &&
 	       (!StringType::GetCollation(type).empty() || !default_collation.empty());

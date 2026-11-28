@@ -163,7 +163,7 @@ Stores one row per materialized view.
 
 `group_columns`, `window_order_columns` and `aggregate_types` keep the plain comma-separated form when no name needs escaping, for example `a,b` or `k=k`. A list that contains a name with a comma, or a name starting with `json:`, is stored as `json:` followed by a JSON array of strings, for example `json:["a,b","c"]`.
 
-A window key normally maps a stored output column to its window source column as `output=source`. When either name contains `=`, or the output name starts with `json:`, that key is stored as the tagged pair `json:["output","source"]`. A partition key that no stored output carries is dropped, because it cannot scope a refresh.
+A window key normally maps a stored output column to its window source column as `output=source`. Readers split an untagged key at the first `=`, so only its source name may contain `=`. The key is stored as the tagged pair `json:["output","source"]` when the output name contains `=` or starts with `json:`. It is also tagged when the window named the key with an `=` but it resolved to a source column without one, which records that the key needed quoted-name resolution. A partition key that no stored output carries is dropped, because it cannot scope a refresh.
 
 New window views always store their partition list in an object form that also records whether the view needs a result diff:
 
@@ -171,7 +171,7 @@ New window views always store their partition list in an object form that also r
 json:{"window_columns":["k=k","json:[\"p=key\",\"key\"]"],"requires_result_diff":"false"}
 ```
 
-Readers go through `RefreshMetadata`: `GetGroupColumns` (which returns nothing for a window list), `GetWindowPartitionColumns`, `GetWindowOrderColumns` and `ParseWindowColumn`. They also accept the older forms, in which a bare name `k` means `k=k`. Window lineage in `lineage_json` records the proven output keys in `proven_columns`. An empty list is still a proof: it tells refresh not to re-plan the view to look for one. Views created before that field existed are re-planned at each refresh.
+Readers go through `RefreshMetadata`: `GetGroupColumns` (which returns nothing for a window list), `GetWindowPartitionColumns`, `GetWindowOrderColumns` and `ParseWindowColumn`. They also accept the older forms, in which a bare name `k` means `k=k`. Window lineage in `lineage_json` records the proven output keys in `proven_columns`. An empty list is still a proof: it tells refresh not to re-plan the view to look for one. For a view created before these fields existed, the first refresh plans the stored query once, then stores the recovered list and proof in the same transaction as the refresh. The stored list carries `"recovered":"true"` so that refresh keeps such a view's earlier collation behaviour.
 
 Example content:
 

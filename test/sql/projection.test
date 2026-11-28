@@ -1376,3 +1376,47 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# Identity-bearing columns keep their representations, but the delete still joins the
+# view on plain columns and compares identities only on the matching rows.
+statement ok
+SET SESSION default_collation = 'nocase';
+CREATE TABLE identity_join_src (id INT, iv INTERVAL, l DOUBLE[], s VARCHAR);
+INSERT INTO identity_join_src VALUES
+    (1, INTERVAL 1 DAY, [0.0, 1.0], 'a'), (1, INTERVAL 24 HOUR, ['-0.0'::DOUBLE, 1.0], 'A'),
+    (2, INTERVAL 1 MONTH, [2.0], 'b'), (3, INTERVAL 30 DAY, [3.0], 'B');
+CREATE VIEW identity_join_expected AS SELECT id, iv, l, s FROM identity_join_src;
+CREATE MATERIALIZED VIEW identity_join_mv AS SELECT id, iv, l, s FROM identity_join_src;
+
+statement ok
+DELETE FROM identity_join_src WHERE iv = INTERVAL 24 HOUR AND datepart('hour', iv) = 24;
+INSERT INTO identity_join_src VALUES (2, INTERVAL 30 DAY, [2.0], 'B'), (4, INTERVAL 1 DAY, ['-0.0'::DOUBLE], 'c');
+UPDATE identity_join_src SET s = 'b' WHERE id = 3;
+DELETE FROM identity_join_src WHERE id = 4;
+
+query I
+SELECT bool_or(contains(sql, 'openivm_delete_matches AS MATERIALIZED')
+               AND contains(sql, 'JOIN openivm_delete_net d ON v.id IS NOT DISTINCT FROM d.id AND v.iv IS NOT DISTINCT FROM d.iv')
+               AND contains(sql, 'signbit(openivm_element)'))
+       AND NOT bool_or(contains(sql, 'openivm_internal_value_key') OR contains(sql, 'unhex(hex('))
+FROM openivm_compile_with_facts('identity_join_mv', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('identity_join_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_mv
+     EXCEPT ALL SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_expected)
+    UNION ALL
+    (SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_expected
+     EXCEPT ALL SELECT id, iv::VARCHAR, l::VARCHAR, hex(s) FROM identity_join_mv)
+);
+----
+0
+
+statement ok
+SET SESSION default_collation = '';

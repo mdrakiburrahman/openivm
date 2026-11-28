@@ -36,6 +36,11 @@ public:
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
 	                               const string &default_collation);
+	// Like ValueIdentitySQL, for values that are only compared or grouped, never stored.
+	static string ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+	                                    const string &default_collation);
+	// Whether CAST(value AS VARCHAR) tells apart SQL-equal values of this type.
+	static bool IsTextIdentityType(const LogicalType &type);
 	static bool IsCollatedString(const LogicalType &type, const string &default_collation);
 	static EntryLookupInfo QualifyLookup(const EntryLookupInfo &lookup, const Identifier &catalog,
 	                                     const Identifier &schema) {

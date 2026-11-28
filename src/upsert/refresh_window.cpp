@@ -505,8 +505,8 @@ struct WindowOutput {
 			if (IncrementalTableNames::IsInternalColumn(column_names[i])) {
 				continue;
 			}
-			auto identity = SqlUtils::ValueIdentitySQL(prefix + SqlUtils::QuoteIdentifier(column_names[i]),
-			                                           column_types[i], dialect, default_collation);
+			auto identity = SqlUtils::ComparisonIdentitySQL(prefix + SqlUtils::QuoteIdentifier(column_names[i]),
+			                                                column_types[i], dialect, default_collation);
 			if (!identity.empty()) {
 				identities.push_back(std::move(identity));
 			}
@@ -685,6 +685,8 @@ static bool HasDirectDuckLakeWindowPartitionOps(const RefreshMetadata::WindowPar
 struct ReboundWindowPartition {
 	RefreshMetadata::WindowPartitionLineage lineage;
 	bool requires_result_diff = true;
+	// Whether planning the stored query succeeded, so the result can be stored.
+	bool recovered = false;
 };
 
 static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, const string &view_query_sql,
@@ -696,11 +698,13 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 			auto parser = Parser::GetBuiltinParser();
 			parser.ParseQuery(view_query_sql);
 			if (parser.statements.size() != 1) {
+				OPENIVM_DEBUG_PRINT("[UPSERT] Legacy window query is not one statement; using the result diff\n");
 				return;
 			}
 			Planner planner(*con.context);
 			PlanWithSourceColumns(planner, std::move(parser.statements[0]));
 			if (!planner.plan) {
+				OPENIVM_DEBUG_PRINT("[UPSERT] Legacy window query has no plan; using the result diff\n");
 				return;
 			}
 			InlineCtesIfPresent(*con.context, *planner.binder, planner.plan);
@@ -712,9 +716,10 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 			}
 			rebound.requires_result_diff =
 			    WindowPlanRequiresResultDiff(facts, partitions, column_names, rebound.lineage);
+			rebound.recovered = true;
 		});
 	} catch (const std::exception &error) {
-		OPENIVM_DEBUG_PRINT("[UPSERT] Could not prove legacy window key: %s\n", error.what());
+		OPENIVM_DEBUG_PRINT("[UPSERT] Could not prove legacy window key, using the result diff: %s\n", error.what());
 	}
 	return rebound;
 }
@@ -871,16 +876,15 @@ static string BuildDuckLakeWindowRefreshWithLineage(
 	                                          publication_scope);
 }
 
-string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                   const string &view_query_sql, const vector<string> &delta_table_names,
-                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                   const string &data_table, const string &delta_ts_filter,
-                                   const string &internal_catalog_prefix, const string &view_catalog_name,
-                                   const string &view_schema_name, const string &attached_db_catalog_name,
-                                   const string &attached_db_schema_name, bool cross_system, bool has_join,
-                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
-                                   bool emit_cascade_delta, bool running_window_incremental, bool *uses_running_suffix,
-                                   RefreshPublicationScope *publication_scope) {
+static string BuildWindowPartitionRefreshProgram(
+    RefreshMetadata &metadata, Connection &con, const string &view_name, const string &view_query_sql,
+    const vector<string> &delta_table_names, const vector<string> &column_names,
+    const vector<LogicalType> &column_types, const string &data_table, const string &delta_ts_filter,
+    const string &internal_catalog_prefix, const string &view_catalog_name, const string &view_schema_name,
+    const string &attached_db_catalog_name, const string &attached_db_schema_name, bool cross_system, bool has_join,
+    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction, bool emit_cascade_delta,
+    bool running_window_incremental, bool *uses_running_suffix, RefreshPublicationScope *publication_scope,
+    const string &views_metadata_table, string &recovered_metadata_sql) {
 	if (uses_running_suffix) {
 		*uses_running_suffix = false;
 	}
@@ -901,6 +905,18 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			rebound = RebindWindowPartitionLineage(con, view_query_sql, column_names, scope);
 			if (any_ducklake && ducklake_scope.empty()) {
 				ducklake_scope = DuckLakeWindowScope(partition_cols, column_names);
+			}
+			if (rebound->recovered && !views_metadata_table.empty()) {
+				// Store what CREATE now records, so later refreshes skip planning the view.
+				auto columns = RefreshMetadata::SerializeWindowColumns(
+				    partition_cols, saved_result_diff.value_or(rebound->requires_result_diff), true);
+				auto lineage =
+				    BuildRefreshLineageJson({RefreshMetadata::WindowPartitionLineageToJson(rebound->lineage)});
+				recovered_metadata_sql = "UPDATE " + views_metadata_table +
+				                         " SET group_columns = " + Value(columns).ToSQLString() +
+				                         ", lineage_json = " + Value(lineage).ToSQLString() +
+				                         " WHERE view_name = " + Value(view_name).ToSQLString() + ";\n";
+				OPENIVM_DEBUG_PRINT("[UPSERT] Storing recovered window metadata for '%s'\n", view_name.c_str());
 			}
 		}
 		return *rebound;
@@ -1028,6 +1044,27 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		return result_diff.setup + refresh_sql + result_diff.cleanup;
 	}
 	return refresh_sql;
+}
+
+string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
+                                   const string &view_query_sql, const vector<string> &delta_table_names,
+                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                   const string &data_table, const string &delta_ts_filter,
+                                   const string &internal_catalog_prefix, const string &view_catalog_name,
+                                   const string &view_schema_name, const string &attached_db_catalog_name,
+                                   const string &attached_db_schema_name, bool cross_system, bool has_join,
+                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
+                                   bool emit_cascade_delta, bool running_window_incremental, bool *uses_running_suffix,
+                                   RefreshPublicationScope *publication_scope, const string &views_metadata_table) {
+	string recovered_metadata_sql;
+	auto sql = BuildWindowPartitionRefreshProgram(
+	    metadata, con, view_name, view_query_sql, delta_table_names, column_names, column_types, data_table,
+	    delta_ts_filter, internal_catalog_prefix, view_catalog_name, view_schema_name, attached_db_catalog_name,
+	    attached_db_schema_name, cross_system, has_join, activity, caller_transaction, emit_cascade_delta,
+	    running_window_incremental, uses_running_suffix, publication_scope, views_metadata_table,
+	    recovered_metadata_sql);
+	// Recovered metadata commits with this refresh.
+	return sql + recovered_metadata_sql;
 }
 
 } // namespace duckdb
