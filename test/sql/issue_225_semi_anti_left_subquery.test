@@ -477,13 +477,78 @@ statement ok
 CREATE VIEW expected_l225_right_view_distinct AS
     SELECT id, x FROM l225_a WHERE id NOT IN (SELECT id FROM l225_vdist);
 
+# A UNION ALL joined to another relation: deltas of the relation outside the union reach every branch.
+statement ok
+CREATE MATERIALIZED VIEW l225_union_join AS
+    SELECT u.id, c.z FROM (SELECT id FROM l225_a UNION ALL SELECT id FROM l225_b) u JOIN l225_c c ON u.id = c.id
+    WHERE EXISTS (SELECT 1 FROM l225_b b WHERE b.id = u.id);
+
+statement ok
+CREATE VIEW expected_l225_union_join AS
+    SELECT u.id, c.z FROM (SELECT id FROM l225_a UNION ALL SELECT id FROM l225_b) u JOIN l225_c c ON u.id = c.id
+    WHERE EXISTS (SELECT 1 FROM l225_b b WHERE b.id = u.id);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_two_unions AS
+    SELECT u.id, v.z FROM (SELECT id FROM l225_a UNION ALL SELECT id FROM l225_c) u
+    JOIN (SELECT id, w AS z FROM l225_b UNION ALL SELECT id, z FROM l225_c) v ON u.id = v.id
+    WHERE u.id NOT IN (SELECT id FROM l225_b WHERE id IS NOT NULL);
+
+statement ok
+CREATE VIEW expected_l225_two_unions AS
+    SELECT u.id, v.z FROM (SELECT id FROM l225_a UNION ALL SELECT id FROM l225_c) u
+    JOIN (SELECT id, w AS z FROM l225_b UNION ALL SELECT id, z FROM l225_c) v ON u.id = v.id
+    WHERE u.id NOT IN (SELECT id FROM l225_b WHERE id IS NOT NULL);
+
+# A right subquery under LIMIT whose ORDER BY names its select list by position or alias.
+statement ok
+CREATE MATERIALIZED VIEW l225_right_limit_pos AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT b.id FROM l225_b b JOIN l225_c c ON b.id = c.id ORDER BY 1 LIMIT 3);
+
+statement ok
+CREATE VIEW expected_l225_right_limit_pos AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT b.id FROM l225_b b JOIN l225_c c ON b.id = c.id ORDER BY 1 LIMIT 3);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_right_limit_alias AS
+    SELECT id, x FROM l225_a
+    WHERE id NOT IN (SELECT b.id AS k FROM l225_b b WHERE b.id IS NOT NULL ORDER BY k LIMIT 3);
+
+statement ok
+CREATE VIEW expected_l225_right_limit_alias AS
+    SELECT id, x FROM l225_a
+    WHERE id NOT IN (SELECT b.id AS k FROM l225_b b WHERE b.id IS NOT NULL ORDER BY k LIMIT 3);
+
+# A plain view read inside an expression subquery, of the left input and of the right side.
+statement ok
+CREATE VIEW l225_vc AS SELECT id, z FROM l225_c WHERE z > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW l225_view_expr_left AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a WHERE EXISTS (SELECT 1 FROM l225_vc v WHERE v.id = l225_a.id)) s
+    WHERE id IN (SELECT id FROM l225_b);
+
+statement ok
+CREATE VIEW expected_l225_view_expr_left AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a WHERE EXISTS (SELECT 1 FROM l225_vc v WHERE v.id = l225_a.id)) s
+    WHERE id IN (SELECT id FROM l225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_view_expr_right AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT b.id FROM l225_b b WHERE b.id IN (SELECT id FROM l225_vc));
+
+statement ok
+CREATE VIEW expected_l225_view_expr_right AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT b.id FROM l225_b b WHERE b.id IN (SELECT id FROM l225_vc));
+
 # None of these is maintained by full refresh.
 query II
 SELECT view_sql_name, type FROM openivm_views
 WHERE view_sql_name IN ('l225_view_sub', 'l225_view_plain', 'l225_view_right', 'l225_mv_leaf', 'l225_distinct_join',
     'l225_distinct_plain', 'l225_four', 'l225_star_join', 'l225_union', 'l225_sub_distinct', 'l225_sub_limit',
     'l225_left_join', 'l225_sub_left_join', 'l225_right_join', 'l225_right_nested', 'l225_right_const',
-    'l225_right_limit', 'l225_right_view_distinct')
+    'l225_right_limit', 'l225_right_view_distinct', 'l225_union_join', 'l225_two_unions', 'l225_right_limit_pos',
+    'l225_right_limit_alias', 'l225_view_expr_left', 'l225_view_expr_right')
 ORDER BY 1;
 ----
 l225_distinct_join	9
@@ -494,18 +559,24 @@ l225_mv_leaf	9
 l225_right_const	9
 l225_right_join	9
 l225_right_limit	9
+l225_right_limit_alias	9
+l225_right_limit_pos	9
 l225_right_nested	9
 l225_right_view_distinct	9
 l225_star_join	9
 l225_sub_distinct	9
 l225_sub_left_join	9
 l225_sub_limit	9
+l225_two_unions	9
 l225_union	9
+l225_union_join	9
+l225_view_expr_left	9
+l225_view_expr_right	9
 l225_view_plain	9
 l225_view_right	9
 l225_view_sub	9
 
-foreach mv l225_view_sub l225_view_plain l225_view_right l225_mv_leaf l225_distinct_join l225_distinct_plain l225_four l225_star_join l225_union l225_sub_distinct l225_sub_limit l225_left_join l225_sub_left_join l225_right_join l225_right_nested l225_right_const l225_right_limit l225_right_view_distinct
+foreach mv l225_view_sub l225_view_plain l225_view_right l225_mv_leaf l225_distinct_join l225_distinct_plain l225_four l225_star_join l225_union l225_sub_distinct l225_sub_limit l225_left_join l225_sub_left_join l225_right_join l225_right_nested l225_right_const l225_right_limit l225_right_view_distinct l225_union_join l225_two_unions l225_right_limit_pos l225_right_limit_alias l225_view_expr_left l225_view_expr_right
 
 query I
 SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
@@ -562,7 +633,7 @@ INSERT INTO l225_c SELECT 3, 333 WHERE {round} IN (2, 3);
 statement ok
 PRAGMA refresh('l225_parent');
 
-foreach mv l225_in_sub l225_notin_subjoin l225_exists_join l225_in_selfjoin l225_view_sub l225_view_plain l225_view_right l225_mv_leaf l225_distinct_join l225_distinct_plain l225_four l225_star_join l225_union l225_sub_distinct l225_sub_limit l225_left_join l225_sub_left_join l225_right_join l225_right_nested l225_right_const l225_right_limit l225_right_view_distinct
+foreach mv l225_in_sub l225_notin_subjoin l225_exists_join l225_in_selfjoin l225_view_sub l225_view_plain l225_view_right l225_mv_leaf l225_distinct_join l225_distinct_plain l225_four l225_star_join l225_union l225_sub_distinct l225_sub_limit l225_left_join l225_sub_left_join l225_right_join l225_right_nested l225_right_const l225_right_limit l225_right_view_distinct l225_union_join l225_two_unions l225_right_limit_pos l225_right_limit_alias l225_view_expr_left l225_view_expr_right
 
 statement ok
 PRAGMA refresh('{mv}');
@@ -686,4 +757,76 @@ INSERT INTO l225_a VALUES (40, 400);
 statement error
 PRAGMA refresh('l225_full_sub');
 ----
-recreate the materialized view
+Materialized view 'l225_full_sub' was created by an OpenIVM version that cannot maintain its subquery left input; recreate the materialized view
+
+# Uncorrelated NOT IN: the right side's counts cross zero (it empties, gains a NULL key, refills), and
+# the left side empties and refills, each in a conflicting batch before one refresh.
+statement ok
+CREATE TABLE n225_a (id INT, x INT);
+
+statement ok
+CREATE TABLE n225_b (id INT);
+
+statement ok
+INSERT INTO n225_a VALUES (1, 10), (2, 20), (2, 20), (3, 30);
+
+statement ok
+INSERT INTO n225_b VALUES (1), (5);
+
+statement ok
+CREATE MATERIALIZED VIEW n225_plain AS SELECT id, x FROM n225_a WHERE id NOT IN (SELECT id FROM n225_b);
+
+statement ok
+CREATE VIEW expected_n225_plain AS SELECT id, x FROM n225_a WHERE id NOT IN (SELECT id FROM n225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW n225_sub AS SELECT id, x FROM (SELECT id, x FROM n225_a) s WHERE id NOT IN (SELECT id FROM n225_b);
+
+statement ok
+CREATE VIEW expected_n225_sub AS SELECT id, x FROM (SELECT id, x FROM n225_a) s WHERE id NOT IN (SELECT id FROM n225_b);
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'n225_%' ORDER BY 1;
+----
+n225_plain	9
+n225_sub	9
+
+loop round 0 5
+
+# Round 0 empties the right side, 1 adds a NULL key, 2 removes it and refills, 3 empties the left
+# side, 4 refills it.
+statement ok
+DELETE FROM n225_b WHERE {round} = 0 OR (id IS NULL AND {round} = 2);
+
+statement ok
+INSERT INTO n225_b SELECT NULL WHERE {round} = 1;
+
+statement ok
+INSERT INTO n225_b SELECT 2 WHERE {round} = 2;
+
+statement ok
+INSERT INTO n225_a SELECT 4, 40 WHERE {round} IN (0, 1);
+
+statement ok
+DELETE FROM n225_a WHERE {round} = 3;
+
+statement ok
+INSERT INTO n225_a SELECT i, i * 10 FROM range(1, 5) t(i) WHERE {round} = 4;
+
+statement ok
+INSERT INTO n225_b SELECT 3 WHERE {round} = 4;
+
+foreach mv n225_plain n225_sub
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+endloop

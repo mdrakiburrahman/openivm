@@ -1465,6 +1465,20 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			             meta.post_filter, meta.right_filter, meta.left_cols, meta.left_exprs, replace_aux,
 			             meta.null_aware, meta.null_aware_right_expr);
 		         });
+		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
+		if (!stats.empty()) {
+			auto right_source = qualify_source(meta.right_table);
+			if (meta.derived_right) {
+				vector<SemiAntiInputSource> leaves;
+				for (auto &leaf : SemiAntiInputSourceNames(meta.right_table)) {
+					leaves.push_back({qualify_source(leaf), "", ""});
+				}
+				right_source = RenderSemiAntiInput(meta.right_table, leaves);
+			}
+			ddl.push_back(BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), right_source, meta.right_alias,
+			                                               meta.right_filter, meta.null_aware_right_expr, replace_aux));
+			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(stats));
+		}
 	}
 
 	// LEFT JOIN pipeline secondary-delta (Larson & Zhou): generate the secondary-delta INSERT once at CREATE

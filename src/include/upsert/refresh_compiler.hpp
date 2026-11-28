@@ -173,7 +173,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
                                 const string &left_last_update, const string &right_last_update,
                                 const string &catalog_prefix = "", bool null_aware = false,
                                 const string &null_aware_left_col = "", const string &null_aware_right_expr = "",
-                                bool distinct_output = false);
+                                bool distinct_output = false, const string &right_stats_table = "");
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
@@ -204,6 +204,10 @@ string RenderSemiAntiInput(const string &input, const vector<SemiAntiInputSource
 string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
                                const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
                                const string &old_rows = "", const string &catalog_prefix = "");
+// The right side's row and NULL-key counts of an uncorrelated NOT IN (SemiAntiRightStatsTable).
+string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
+                                        const string &right_alias, const string &right_filter,
+                                        const string &null_aware_right_expr, bool replace);
 // The data rows of the visible aux tuples (a full refresh recomputes them from the rebuilt aux state).
 string BuildSemiAntiDataRowsSQL(const string &aux_table, SemiAntiJoinType join_type, const vector<string> &output_cols,
                                 bool null_aware = false, const string &null_aware_left_col = "",

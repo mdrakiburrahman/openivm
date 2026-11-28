@@ -594,6 +594,10 @@ public:
 	static vector<string> ExpectedCountDistinctAuxColumns(const CountDistinctAuxMeta &meta);
 	static vector<string> ExpectedFilteredGroupCountAuxColumns(const FilteredGroupCountAuxMeta &meta);
 	static vector<string> ExpectedSemiAntiAuxColumns(const SemiAntiAuxMeta &meta);
+	// The one-row table holding the right side's exact row and NULL-key counts of an uncorrelated
+	// NOT IN; empty when the view has none. Aux tuples keep those counts as of their last zero
+	// crossing, which is all their visibility depends on.
+	static string SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta);
 	bool AuxStateNeedsRepair(const string &view_name, const string &catalog_name, const string &schema_name);
 	vector<string> GetAuxiliaryTables(const string &view_name);
 };

@@ -154,10 +154,20 @@ static bool ReadsRelations(QueryNode &node) {
 	return reads;
 }
 
-// Replaces each plain DuckDB view in a FROM tree with its query: refresh reads the deltas of the
-// tables under it, which a view does not have.
+// Replaces each plain DuckDB view a query reads, also in its expression subqueries, with the view's
+// query: refresh reads the deltas of the tables under it, which a view does not have.
 static void InlinePlainViews(unique_ptr<TableRef> &ref, const std::function<string(const string &)> &view_sql,
-                             idx_t depth = 0);
+                             idx_t depth);
+
+static void InlinePlainViews(QueryNode &node, const std::function<string(const string &)> &view_sql, idx_t depth = 0);
+
+static void InlinePlainViews(ParsedExpression &expression, const std::function<string(const string &)> &view_sql,
+                             idx_t depth) {
+	ParsedExpressionIterator::VisitExpressionClassMutable(
+	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
+		    InlinePlainViews(*subquery.Cast<SubqueryExpression>().Subquery()->node, view_sql, depth);
+	    });
+}
 
 static void InlinePlainViews(QueryNode &node, const std::function<string(const string &)> &view_sql, idx_t depth) {
 	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
@@ -165,7 +175,16 @@ static void InlinePlainViews(QueryNode &node, const std::function<string(const s
 			InlinePlainViews(*child, view_sql, depth);
 		}
 	} else if (node.type == QueryNodeType::SELECT_NODE) {
-		InlinePlainViews(node.Cast<SelectNode>().from_table, view_sql, depth);
+		auto &select = node.Cast<SelectNode>();
+		InlinePlainViews(select.from_table, view_sql, depth);
+		for (auto &expression : select.select_list) {
+			InlinePlainViews(*expression, view_sql, depth);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				InlinePlainViews(**clause, view_sql, depth);
+			}
+		}
 	}
 }
 
@@ -175,6 +194,9 @@ static void InlinePlainViews(unique_ptr<TableRef> &ref, const std::function<stri
 		auto &join = ref->Cast<JoinRef>();
 		InlinePlainViews(join.left, view_sql, depth);
 		InlinePlainViews(join.right, view_sql, depth);
+		if (join.condition) {
+			InlinePlainViews(*join.condition, view_sql, depth);
+		}
 	} else if (ref->type == TableReferenceType::SUBQUERY) {
 		InlinePlainViews(*ref->Cast<SubqueryRef>().subquery->node, view_sql, depth);
 	} else if (ref->type == TableReferenceType::BASE_TABLE && view_sql && depth < 16) {
@@ -530,8 +552,7 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	}
 	meta.join_type = anti ? SemiAntiJoinType::ANTI : SemiAntiJoinType::SEMI;
 	meta.post_filter = StringUtil::Join(filters, " AND ");
-	InlinePlainViews(select->from_table, plain_view_sql);
-	InlinePlainViews(right->from_table, plain_view_sql);
+	InlinePlainViews(*select, plain_view_sql);
 	bool right_limited = std::any_of(right->modifiers.begin(), right->modifiers.end(), [](const auto &modifier) {
 		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
 		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER;
@@ -661,10 +682,23 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 		}
 	}
 	auto right_condition = StringUtil::Join(correlated, " AND ");
+	// Under a LIMIT the right subquery keeps its own select list, which its ORDER BY can name by position
+	// or alias; the derived input reads its key from it (it has no correlated conditions).
+	string limited_right;
+	if (!simple_right && right_limited) {
+		// The column alias names the key positionally, leaving the subquery's own names to its ORDER BY.
+		string key = exists ? "" : ", openivm_saj_rsrc.openivm_saj_key AS openivm_saj_rref_key";
+		limited_right = "(SELECT 1 AS openivm_saj_rone" + key + " FROM (" + right->ToString() + ") openivm_saj_rsrc" +
+		                (exists ? "" : "(openivm_saj_key)") + ")";
+	}
 	// The derived right input: the right subquery projecting the right-side columns the semi/anti
 	// condition uses, filtered by its uncorrelated conditions.
 	auto build_right_input = [&]() {
 		if (simple_right) {
+			return true;
+		}
+		if (!limited_right.empty()) {
+			meta.right_table = limited_right;
 			return true;
 		}
 		auto input = unique_ptr_cast<QueryNode, SelectNode>(right->Copy());
@@ -707,7 +741,8 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	                        : subquery->GetChild()->ToString();
 	out.right_key_expr =
 	    simple_right ? RenameQualifier(*right->select_list[0], meta.right_table, original_right_alias, meta.right_alias)
-	                 : right->select_list[0]->ToString();
+	    : limited_right.empty() ? right->select_list[0]->ToString()
+	                            : meta.right_alias + ".openivm_saj_rref_key";
 	meta.predicate = out.left_key_expr + " = " + out.right_key_expr;
 	if (!right_condition.empty()) {
 		auto condition = SqlUtils::TryParseSelect("SELECT 1 WHERE " + right_condition);

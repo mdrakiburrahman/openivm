@@ -20,6 +20,9 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -2736,6 +2739,29 @@ vector<string> RefreshMetadata::ExpectedSemiAntiAuxColumns(const SemiAntiAuxMeta
 	return expected;
 }
 
+string RefreshMetadata::SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta) {
+	if (!meta.null_aware || meta.join_type != SemiAntiJoinType::ANTI || meta.null_aware_left_col.empty() ||
+	    meta.null_aware_right_expr.empty()) {
+		return "";
+	}
+	if (!meta.right_filter.empty()) {
+		// A right filter that reads the left tuple gives every tuple its own counts.
+		bool correlated = false;
+		for (auto &expression : Parser::GetBuiltinParser().ParseExpressionList(meta.right_filter)) {
+			ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+			    *expression, [&](const ColumnRefExpression &column) {
+				    correlated = correlated ||
+				                 (column.ColumnNames().size() >= 2 &&
+				                  StringUtil::CIEquals(column.ColumnNames()[0].GetIdentifierName(), meta.left_alias));
+			    });
+		}
+		if (correlated) {
+			return "";
+		}
+	}
+	return meta.aux_table + "_rstats";
+}
+
 vector<string> RefreshMetadata::GetAuxiliaryTables(const string &view_name) {
 	vector<string> tables;
 	DistinctAuxMeta distinct;
@@ -2756,6 +2782,10 @@ vector<string> RefreshMetadata::GetAuxiliaryTables(const string &view_name) {
 	SemiAntiAuxMeta semi;
 	if (GetSemiAntiAuxMeta(view_name, semi)) {
 		tables.push_back(semi.aux_table);
+		auto stats = SemiAntiRightStatsTable(semi);
+		if (!stats.empty()) {
+			tables.push_back(stats);
+		}
 	}
 	return tables;
 }
@@ -2785,7 +2815,10 @@ bool RefreshMetadata::AuxStateNeedsRepair(const string &view_name, const string 
 	}
 	SemiAntiAuxMeta semi;
 	if (GetSemiAntiAuxMeta(view_name, semi) &&
-	    !TableColumnsMatch(catalog_name, schema_name, semi.aux_table, ExpectedSemiAntiAuxColumns(semi))) {
+	    (!TableColumnsMatch(catalog_name, schema_name, semi.aux_table, ExpectedSemiAntiAuxColumns(semi)) ||
+	     (!SemiAntiRightStatsTable(semi).empty() &&
+	      !TableColumnsMatch(catalog_name, schema_name, SemiAntiRightStatsTable(semi),
+	                         {"_right_count", "_right_null_count"})))) {
 		return true;
 	}
 	return false;
