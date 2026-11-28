@@ -649,6 +649,107 @@ SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view})
 
 endloop
 
+# An aggregate nested in an expression of the subquery (COUNT(*) + 2, MAX(k) + 0) still
+# makes its rows derived values, with the view grouped by the left key.
+statement ok
+CREATE TABLE ha(k1 INT, v INT);
+
+statement ok
+CREATE TABLE hb(k INT, g INT);
+
+statement ok
+INSERT INTO ha VALUES (3, 1), (4, 1), (5, 1), (7, 2), (9, 2);
+
+statement ok
+INSERT INTO hb VALUES (1, 1), (2, 1), (5, 1), (7, 2), (3, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_hcnt AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 NOT IN (SELECT COUNT(*) + 2 FROM hb GROUP BY g) GROUP BY k1;
+
+statement ok
+CREATE VIEW q_hcnt AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 NOT IN (SELECT COUNT(*) + 2 FROM hb GROUP BY g) GROUP BY k1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_hincnt AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 IN (SELECT COUNT(*) + 2 FROM hb GROUP BY g) GROUP BY k1;
+
+statement ok
+CREATE VIEW q_hincnt AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 IN (SELECT COUNT(*) + 2 FROM hb GROUP BY g) GROUP BY k1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_hmax AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 NOT IN (SELECT MAX(k) + 0 FROM hb GROUP BY g) GROUP BY k1;
+
+statement ok
+CREATE VIEW q_hmax AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 NOT IN (SELECT MAX(k) + 0 FROM hb GROUP BY g) GROUP BY k1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_hinmax AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 IN (SELECT MAX(k) + 0 FROM hb GROUP BY g) GROUP BY k1;
+
+statement ok
+CREATE VIEW q_hinmax AS SELECT k1, COUNT(*) AS n FROM ha WHERE k1 IN (SELECT MAX(k) + 0 FROM hb GROUP BY g) GROUP BY k1;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_hcnt', 'mv_hincnt', 'mv_hinmax', 'mv_hmax') ORDER BY 1;
+----
+mv_hcnt	6
+mv_hincnt	6
+mv_hinmax	6
+mv_hmax	6
+
+# A single delete shrinks a group's count and its maximum.
+statement ok
+DELETE FROM hb WHERE k = 5;
+
+# refresh after one subquery-table delete
+foreach view hcnt hincnt hmax hinmax
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM hb WHERE k = 2;
+
+statement ok
+INSERT INTO hb VALUES (9, 2), (4, 4), (4, 4), (6, 5);
+
+statement ok
+UPDATE hb SET g = 2 WHERE k = 1;
+
+statement ok
+DELETE FROM ha WHERE k1 = 7;
+
+statement ok
+INSERT INTO ha VALUES (6, 3), (4, 3), (NULL, 3);
+
+# refresh after a mixed batch on both tables
+foreach view hcnt hincnt hmax hinmax
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
 # NOT IN over a large left input: the affected-group discovery must stay a hash join on
 # the subquery keys (a nested loop over the left input takes tens of seconds here).
 statement ok
