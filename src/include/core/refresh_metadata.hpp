@@ -451,12 +451,18 @@ public:
 	struct SemiAntiAuxMeta {
 		string aux_table;
 		SemiAntiJoinType join_type = SemiAntiJoinType::SEMI;
-		// A plain relation name, or with derived_left a "(SELECT <left_cols> FROM <inner joins of
-		// tables and filtering/projecting subqueries> [WHERE ...])" whose leaf deltas refresh reads.
+		// A plain relation name, or with derived_left a "(SELECT <left_cols> FROM ... [WHERE ...])"
+		// whose leaf relations' deltas refresh reads; left_nonlinear when it is diffed instead of
+		// maintained by delta terms (see ClassifySemiAntiInput). Likewise for the right side.
 		string left_table;
 		bool derived_left = false;
+		bool left_nonlinear = false;
 		string left_alias;
 		string right_table;
+		bool derived_right = false;
+		bool right_nonlinear = false;
+		// SELECT DISTINCT: the data table holds each visible output once with its support count.
+		bool distinct_output = false;
 		string right_alias;
 		string predicate;
 		string post_filter;

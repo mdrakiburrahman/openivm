@@ -797,20 +797,23 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	// Semi/anti aux state over the current sources. A full recompute rebuilds it too: its watermarks
 	// consume the deltas a later incremental refresh would otherwise apply to the stale state.
+	auto semi_anti_source = [&](const string &input, bool derived) {
+		if (!derived) {
+			return aux_source_table(input);
+		}
+		vector<SemiAntiInputSource> leaves;
+		for (auto &leaf : SemiAntiInputSourceNames(input)) {
+			leaves.push_back({aux_source_table(leaf), "", ""});
+		}
+		return RenderSemiAntiInput(input, leaves);
+	};
 	auto build_semi_anti_aux = [&](const RefreshMetadata::SemiAntiAuxMeta &meta) {
 		RequireMaintainableSemiAntiLeft(meta, view_name);
-		string left_source = aux_source_table(meta.left_table);
-		if (meta.derived_left) {
-			vector<SemiAntiLeftSource> leaves;
-			for (auto &leaf : SemiAntiLeftSourceNames(meta.left_table)) {
-				leaves.push_back({aux_source_table(leaf), "", ""});
-			}
-			left_source = RenderSemiAntiLeftInput(meta.left_table, leaves);
-		}
-		return BuildSemiAntiAuxStateCreateSQL(aux_table_sql(meta.aux_table), left_source, meta.left_alias,
-		                                      aux_source_table(meta.right_table), meta.right_alias, meta.predicate,
-		                                      meta.post_filter, meta.right_filter, meta.left_cols, meta.left_exprs,
-		                                      /*replace=*/true, meta.null_aware, meta.null_aware_right_expr);
+		return BuildSemiAntiAuxStateCreateSQL(
+		    aux_table_sql(meta.aux_table), semi_anti_source(meta.left_table, meta.derived_left), meta.left_alias,
+		    semi_anti_source(meta.right_table, meta.derived_right), meta.right_alias, meta.predicate, meta.post_filter,
+		    meta.right_filter, meta.left_cols, meta.left_exprs, /*replace=*/true, meta.null_aware,
+		    meta.null_aware_right_expr);
 	};
 	auto rebuild_aux_state = [&](string &source_sql) {
 		auto query = rebuild_distinct_aux(source_sql);
@@ -819,6 +822,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			OPENIVM_DEBUG_PRINT("[UPSERT] Rebuilding semi/anti aux state for %s with full refresh\n",
 			                    view_name.c_str());
 			query += build_semi_anti_aux(semi_anti) + ";\n";
+			// The data table holds exactly the visible aux rows, which the stored query need not.
+			source_sql = BuildSemiAntiDataRowsSQL(aux_table_sql(semi_anti.aux_table), semi_anti.join_type,
+			                                      semi_anti.output_cols, semi_anti.null_aware,
+			                                      semi_anti.null_aware_left_col, semi_anti.distinct_output);
 		}
 		return query;
 	};
@@ -1561,39 +1568,52 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                                 view_schema_name, attached_db_catalog_name, attached_db_schema_name);
 			};
 			RequireMaintainableSemiAntiLeft(aux_meta, view_name);
-			auto right_input = resolve(aux_meta.right_table);
-			auto left_sources = aux_meta.derived_left ? SemiAntiLeftSourceNames(aux_meta.left_table)
-			                                          : vector<string> {aux_meta.left_table};
-			auto aux_sources = left_sources;
-			aux_sources.push_back(aux_meta.right_table);
-			ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedSemiAntiAuxColumns(aux_meta), aux_sources,
-			                 [&]() { return build_semi_anti_aux(aux_meta); });
-			string left_table_sql;
-			string left_delta;
-			string left_ts;
-			if (aux_meta.derived_left) {
-				// Each leaf of the derived left input is a tracked source with its own delta; a
-				// leaf without pending rows contributes no term.
-				bool skip_empty = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
-				vector<SemiAntiLeftSource> leaves;
-				for (auto &leaf : left_sources) {
-					auto input = resolve(leaf);
+			bool skip_empty = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
+			vector<string> aux_sources;
+			// A derived input reads the deltas of its leaf relations; a leaf without pending rows
+			// contributes nothing.
+			auto resolve_input = [&](const string &input, bool derived, bool nonlinear, const vector<string> &cols,
+			                         const string &old_rows) {
+				if (!derived) {
+					aux_sources.push_back(input);
+					return resolve(input);
+				}
+				TrackedSourceInput result;
+				vector<SemiAntiInputSource> leaves;
+				for (auto &leaf : SemiAntiInputSourceNames(input)) {
+					aux_sources.push_back(leaf);
+					auto leaf_input = resolve(leaf);
 					if (skip_empty && !HasPendingDeltaRows(metadata, con, view_name, aux_source_key(leaf),
 					                                       view_catalog_name, view_schema_name)) {
-						input.last_update.clear();
+						leaf_input.last_update.clear();
 					}
-					leaves.push_back({input.table_sql, input.delta_sql, input.last_update});
-					left_ts = left_ts.empty() ? input.last_update : left_ts;
+					leaves.push_back({leaf_input.table_sql, leaf_input.delta_sql, leaf_input.last_update});
+					result.last_update = result.last_update.empty() ? leaf_input.last_update : result.last_update;
 				}
-				left_table_sql = RenderSemiAntiLeftInput(aux_meta.left_table, leaves);
-				left_delta = BuildSemiAntiLeftInputDelta(aux_meta.left_table, aux_meta.left_cols, leaves, left_ts,
-				                                         internal_catalog_prefix);
-			} else {
-				auto left_input = resolve(aux_meta.left_table);
-				left_table_sql = left_input.table_sql;
-				left_delta = left_input.delta_sql;
-				left_ts = left_input.last_update;
+				result.table_sql = RenderSemiAntiInput(input, leaves);
+				result.delta_sql = BuildSemiAntiInputDelta(input, cols, leaves, result.last_update, !nonlinear,
+				                                           old_rows, internal_catalog_prefix);
+				return result;
+			};
+			auto left_input =
+			    resolve_input(aux_meta.left_table, aux_meta.derived_left, aux_meta.left_nonlinear, aux_meta.left_cols,
+			                  "SELECT " + SqlUtils::JoinQuotedColumns(aux_meta.left_cols) + ", -_left_count FROM " +
+			                      aux_table_sql(aux_meta.aux_table));
+			auto right_cols = aux_meta.derived_right ? SemiAntiInputColumns(aux_meta.right_table) : vector<string>();
+			auto right_input =
+			    resolve_input(aux_meta.right_table, aux_meta.derived_right, aux_meta.right_nonlinear, right_cols, "");
+			if (right_input.delta_sql.empty()) {
+				// No right leaf changed: an empty delta over the input's columns.
+				right_input.last_update = "epoch";
+				right_input.delta_sql = "(SELECT *, 0::INTEGER AS " + string(openivm::MULTIPLICITY_COL) +
+				                        ", 'epoch'::TIMESTAMP AS " + string(openivm::TIMESTAMP_COL) + " FROM " +
+				                        right_input.table_sql + " openivm_saj_none WHERE false)";
 			}
+			ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedSemiAntiAuxColumns(aux_meta), aux_sources,
+			                 [&]() { return build_semi_anti_aux(aux_meta); });
+			string left_table_sql = left_input.table_sql;
+			string left_delta = left_input.delta_sql;
+			string left_ts = left_input.last_update;
 			if (left_ts.empty()) {
 				left_delta.clear();
 			}
@@ -1602,7 +1622,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    right_input.table_sql, aux_meta.right_alias, aux_meta.predicate, aux_meta.post_filter,
 			    aux_meta.right_filter, aux_meta.left_cols, aux_meta.left_exprs, aux_meta.output_cols, left_delta,
 			    right_input.delta_sql, left_ts, right_input.last_update, internal_catalog_prefix, aux_meta.null_aware,
-			    aux_meta.null_aware_left_col, aux_meta.null_aware_right_expr);
+			    aux_meta.null_aware_left_col, aux_meta.null_aware_right_expr, aux_meta.distinct_output);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: SEMI_ANTI_RECOMPUTE (%s, %zu left cols)\n",
 			                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(aux_meta.join_type)],
 			                    aux_meta.left_cols.size());

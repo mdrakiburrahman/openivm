@@ -296,8 +296,8 @@ SELECT count(*) FROM ((SELECT * FROM r225_vs EXCEPT ALL SELECT id, x FROM (SELEC
 0
 
 # A plain DuckDB view is not a tracked source: its changes are recorded on its base tables, so a
-# semi/anti relation that is a view is maintained by full refresh. A materialized view has its own
-# delta and keeps the incremental path.
+# semi/anti relation that is a view is read as the view's query over those tables. A materialized
+# view has its own delta.
 statement ok
 CREATE VIEW l225_va AS SELECT id, x FROM l225_a WHERE x > 0;
 
@@ -335,7 +335,7 @@ statement ok
 CREATE VIEW expected_l225_mv_leaf AS
     SELECT id, x FROM (SELECT id, x FROM l225_parent) s WHERE id IN (SELECT id FROM l225_b);
 
-# An outer DISTINCT is not the per-tuple aux state's bag semantics; such views used to fail at CREATE.
+# An outer DISTINCT keeps each visible output once with its support count; such views used to fail at CREATE.
 statement ok
 CREATE MATERIALIZED VIEW l225_distinct_join AS
     SELECT DISTINCT a.id FROM l225_a a JOIN l225_c c ON a.id = c.id
@@ -365,19 +365,155 @@ CREATE VIEW expected_l225_four AS
     FROM l225_a a JOIN l225_c c ON a.id = c.id JOIN l225_c d ON d.id = a.id JOIN l225_a e ON e.id = c.id
     WHERE a.id NOT IN (SELECT id FROM l225_b WHERE id IS NOT NULL);
 
+# SELECT * over a join whose relations share column names: the view names them id, x, id_1, z.
+statement ok
+CREATE MATERIALIZED VIEW l225_star_join AS
+    SELECT * FROM l225_a JOIN l225_c ON l225_a.id = l225_c.id WHERE l225_a.id IN (SELECT id FROM l225_b);
+
+statement ok
+CREATE VIEW expected_l225_star_join AS
+    SELECT * FROM l225_a JOIN l225_c ON l225_a.id = l225_c.id WHERE l225_a.id IN (SELECT id FROM l225_b);
+
+query I
+SELECT string_agg(column_name, ',' ORDER BY column_index) FROM duckdb_columns() WHERE table_name = 'l225_star_join';
+----
+id,x,id_1,z
+
+# UNION ALL inside the left subquery, including a branch that joins.
+statement ok
+CREATE MATERIALIZED VIEW l225_union AS
+    SELECT id, v FROM (SELECT id, x AS v FROM l225_a UNION ALL SELECT c.id, c.z FROM l225_c c JOIN l225_a a ON a.id = c.id
+    UNION ALL SELECT id, x FROM l225_a WHERE x > 15) s
+    WHERE id NOT IN (SELECT id FROM l225_b WHERE id IS NOT NULL);
+
+statement ok
+CREATE VIEW expected_l225_union AS
+    SELECT id, v FROM (SELECT id, x AS v FROM l225_a UNION ALL SELECT c.id, c.z FROM l225_c c JOIN l225_a a ON a.id = c.id
+    UNION ALL SELECT id, x FROM l225_a WHERE x > 15) s
+    WHERE id NOT IN (SELECT id FROM l225_b WHERE id IS NOT NULL);
+
+# Non-linear left inputs are diffed against the stored left tuples: DISTINCT and LIMIT inside the
+# left subquery, and a LEFT JOIN as the left input or inside it.
+statement ok
+CREATE MATERIALIZED VIEW l225_sub_distinct AS
+    SELECT id FROM (SELECT DISTINCT id FROM l225_a) s WHERE id IN (SELECT id FROM l225_b);
+
+statement ok
+CREATE VIEW expected_l225_sub_distinct AS
+    SELECT id FROM (SELECT DISTINCT id FROM l225_a) s WHERE id IN (SELECT id FROM l225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_sub_limit AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a ORDER BY id NULLS LAST, x LIMIT 4) s
+    WHERE EXISTS (SELECT 1 FROM l225_b b WHERE b.id = s.id);
+
+statement ok
+CREATE VIEW expected_l225_sub_limit AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a ORDER BY id NULLS LAST, x LIMIT 4) s
+    WHERE EXISTS (SELECT 1 FROM l225_b b WHERE b.id = s.id);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_left_join AS
+    SELECT a.id, c.z FROM l225_a a LEFT JOIN l225_c c ON a.id = c.id WHERE a.id NOT IN (SELECT id FROM l225_b);
+
+statement ok
+CREATE VIEW expected_l225_left_join AS
+    SELECT a.id, c.z FROM l225_a a LEFT JOIN l225_c c ON a.id = c.id WHERE a.id NOT IN (SELECT id FROM l225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_sub_left_join AS
+    SELECT id, z FROM (SELECT a.id, c.z FROM l225_a a LEFT JOIN l225_c c ON a.id = c.id) s
+    WHERE EXISTS (SELECT 1 FROM l225_b b WHERE b.id = s.id);
+
+statement ok
+CREATE VIEW expected_l225_sub_left_join AS
+    SELECT id, z FROM (SELECT a.id, c.z FROM l225_a a LEFT JOIN l225_c c ON a.id = c.id) s
+    WHERE EXISTS (SELECT 1 FROM l225_b b WHERE b.id = s.id);
+
+# Right subqueries that are not one table: a join, a nested subquery over a relation, a constant
+# subquery, a LIMIT, and a view whose query is not linear.
+statement ok
+CREATE VIEW l225_vdist AS SELECT DISTINCT id FROM l225_b;
+
+statement ok
+CREATE MATERIALIZED VIEW l225_right_join AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT b.id FROM l225_b b JOIN l225_c c ON b.id = c.id);
+
+statement ok
+CREATE VIEW expected_l225_right_join AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT b.id FROM l225_b b JOIN l225_c c ON b.id = c.id);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_right_nested AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a) s
+    WHERE id NOT IN (SELECT b.id FROM l225_b b WHERE b.id IN (SELECT id FROM l225_c) AND b.id IS NOT NULL);
+
+statement ok
+CREATE VIEW expected_l225_right_nested AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a) s
+    WHERE id NOT IN (SELECT b.id FROM l225_b b WHERE b.id IN (SELECT id FROM l225_c) AND b.id IS NOT NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_right_const AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a) s WHERE id IN (SELECT b.id FROM l225_b b WHERE b.w IN (SELECT 1 + 0));
+
+statement ok
+CREATE VIEW expected_l225_right_const AS
+    SELECT id, x FROM (SELECT id, x FROM l225_a) s WHERE id IN (SELECT b.id FROM l225_b b WHERE b.w IN (SELECT 1 + 0));
+
+statement ok
+CREATE MATERIALIZED VIEW l225_right_limit AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT id FROM l225_b ORDER BY id NULLS LAST, w LIMIT 3);
+
+statement ok
+CREATE VIEW expected_l225_right_limit AS
+    SELECT id, x FROM l225_a WHERE id IN (SELECT id FROM l225_b ORDER BY id NULLS LAST, w LIMIT 3);
+
+statement ok
+CREATE MATERIALIZED VIEW l225_right_view_distinct AS
+    SELECT id, x FROM l225_a WHERE id NOT IN (SELECT id FROM l225_vdist);
+
+statement ok
+CREATE VIEW expected_l225_right_view_distinct AS
+    SELECT id, x FROM l225_a WHERE id NOT IN (SELECT id FROM l225_vdist);
+
+# None of these is maintained by full refresh.
 query II
 SELECT view_sql_name, type FROM openivm_views
 WHERE view_sql_name IN ('l225_view_sub', 'l225_view_plain', 'l225_view_right', 'l225_mv_leaf', 'l225_distinct_join',
-    'l225_distinct_plain', 'l225_four')
+    'l225_distinct_plain', 'l225_four', 'l225_star_join', 'l225_union', 'l225_sub_distinct', 'l225_sub_limit',
+    'l225_left_join', 'l225_sub_left_join', 'l225_right_join', 'l225_right_nested', 'l225_right_const',
+    'l225_right_limit', 'l225_right_view_distinct')
 ORDER BY 1;
 ----
-l225_distinct_join	3
-l225_distinct_plain	3
+l225_distinct_join	9
+l225_distinct_plain	9
 l225_four	9
+l225_left_join	9
 l225_mv_leaf	9
-l225_view_plain	3
-l225_view_right	3
-l225_view_sub	3
+l225_right_const	9
+l225_right_join	9
+l225_right_limit	9
+l225_right_nested	9
+l225_right_view_distinct	9
+l225_star_join	9
+l225_sub_distinct	9
+l225_sub_left_join	9
+l225_sub_limit	9
+l225_union	9
+l225_view_plain	9
+l225_view_right	9
+l225_view_sub	9
+
+foreach mv l225_view_sub l225_view_plain l225_view_right l225_mv_leaf l225_distinct_join l225_distinct_plain l225_four l225_star_join l225_union l225_sub_distinct l225_sub_limit l225_left_join l225_sub_left_join l225_right_join l225_right_nested l225_right_const l225_right_limit l225_right_view_distinct
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
 
 # Rounds that change only the subquery table, only one left table, only the other, then every table,
 # each a conflicting batch before one refresh. The last round also reads every leaf's delta table
@@ -426,7 +562,7 @@ INSERT INTO l225_c SELECT 3, 333 WHERE {round} IN (2, 3);
 statement ok
 PRAGMA refresh('l225_parent');
 
-foreach mv l225_in_sub l225_notin_subjoin l225_exists_join l225_in_selfjoin l225_view_sub l225_view_plain l225_view_right l225_mv_leaf l225_distinct_join l225_distinct_plain l225_four
+foreach mv l225_in_sub l225_notin_subjoin l225_exists_join l225_in_selfjoin l225_view_sub l225_view_plain l225_view_right l225_mv_leaf l225_distinct_join l225_distinct_plain l225_four l225_star_join l225_union l225_sub_distinct l225_sub_limit l225_left_join l225_sub_left_join l225_right_join l225_right_nested l225_right_const l225_right_limit l225_right_view_distinct
 
 statement ok
 PRAGMA refresh('{mv}');
@@ -461,9 +597,20 @@ statement ok
 CREATE VIEW expected_l225_full_plain AS
     SELECT id, x FROM l225_a WHERE NOT EXISTS (SELECT 1 FROM l225_b b WHERE b.id = l225_a.id);
 
+statement ok
+CREATE MATERIALIZED VIEW l225_full_nonlinear AS
+    SELECT a.id, c.z FROM l225_a a LEFT JOIN l225_c c ON a.id = c.id
+    WHERE a.id IN (SELECT b.id FROM l225_b b JOIN l225_c d ON b.id = d.id);
+
+statement ok
+CREATE VIEW expected_l225_full_nonlinear AS
+    SELECT a.id, c.z FROM l225_a a LEFT JOIN l225_c c ON a.id = c.id
+    WHERE a.id IN (SELECT b.id FROM l225_b b JOIN l225_c d ON b.id = d.id);
+
 query II
 SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'l225_full_%' ORDER BY 1;
 ----
+l225_full_nonlinear	9
 l225_full_plain	9
 l225_full_sub	9
 
@@ -479,9 +626,12 @@ statement ok
 INSERT INTO l225_a VALUES (30 + {round}, 300), (31 + {round}, 310);
 
 statement ok
+INSERT INTO l225_c VALUES (30 + {round}, 3000), (2, 2000);
+
+statement ok
 DELETE FROM l225_a WHERE id = 2;
 
-foreach mv l225_full_sub l225_full_plain
+foreach mv l225_full_sub l225_full_plain l225_full_nonlinear
 
 statement ok
 PRAGMA refresh('{mv}');
@@ -506,7 +656,10 @@ INSERT INTO l225_a VALUES (2, 22);
 statement ok
 UPDATE l225_a SET x = x + 1 WHERE id = 31 + {round};
 
-foreach mv l225_full_sub l225_full_plain
+statement ok
+DELETE FROM l225_c WHERE id = 30 + {round} OR z = 2000;
+
+foreach mv l225_full_sub l225_full_plain l225_full_nonlinear
 
 statement ok
 PRAGMA refresh('{mv}');

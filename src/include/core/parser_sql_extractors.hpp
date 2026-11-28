@@ -15,8 +15,15 @@ struct SemiAntiExtract {
 	bool left_is_subquery = false;
 	string left_from;
 	string left_filter;
-	// The relations the left FROM tree reads, as written.
-	vector<string> left_sources;
+	// SELECT * over a derived left input, expanded per relation; the caller names its columns.
+	bool star_output = false;
+	// The query is SELECT DISTINCT: each visible output row appears once.
+	bool distinct_output = false;
+	// The right side is a derived input: meta.right_table is "(SELECT <right refs> FROM ...)" over the
+	// right subquery's relations, filtered by its uncorrelated conditions (right_filter).
+	bool right_is_subquery = false;
+	vector<pair<string, string>> right_refs;
+	vector<string> right_filter;
 	// Left-side columns the right subquery references, as (column, expression); the extracted
 	// predicate and right filter name them as openivm_left.<column>.
 	vector<pair<string, string>> left_refs;
@@ -58,8 +65,10 @@ bool ExtractCountDistinctAggregate(const string &original_sql, const vector<stri
 bool ExtractFilteredGroupCount(const string &original_sql, const vector<string> &output_names,
                                FilteredGroupCountExtract &out);
 // table_columns returns a source table's column names; it resolves bare IN-subquery columns (#206).
+// plain_view_sql returns the query of a plain (not materialized) view, which is inlined.
 bool ExtractSemiAntiQuery(const string &original_sql, SemiAntiExtract &out,
-                          const std::function<vector<string>(const string &table)> &table_columns = nullptr);
+                          const std::function<vector<string>(const string &table)> &table_columns = nullptr,
+                          const std::function<string(const string &relation)> &plain_view_sql = nullptr);
 
 } // namespace duckdb
 

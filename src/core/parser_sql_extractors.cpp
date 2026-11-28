@@ -16,6 +16,7 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 
 namespace duckdb {
 namespace {
@@ -133,39 +134,108 @@ static string RenameQualifier(ParsedExpression &expression, const string &table,
 	return copy->ToString();
 }
 
-// A left input whose delta is the inclusion-exclusion sum over its leaf tables: inner joins
-// of base tables and of SELECTs that only filter and project, without subqueries. Its leaf
-// relations are capped as for joins.
-static bool IsLinearLeftInput(TableRef &ref, vector<string> &leaves) {
-	if (ref.type == TableReferenceType::BASE_TABLE) {
+static bool ReadsRelations(QueryNode &node);
+
+// Whether an expression has a subquery that reads a relation (one that reads none is a constant).
+static bool ReadsRelations(ParsedExpression &expression) {
+	bool reads = false;
+	ParsedExpressionIterator::VisitExpressionClassMutable(
+	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
+		    reads = reads || ReadsRelations(*subquery.Cast<SubqueryExpression>().Subquery()->node);
+	    });
+	return reads;
+}
+
+static bool ReadsRelations(QueryNode &node) {
+	bool reads = false;
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node, [&](unique_ptr<ParsedExpression> &child) { reads = reads || ReadsRelations(*child); },
+	    [&](TableRef &ref) { reads = reads || ref.type == TableReferenceType::BASE_TABLE; });
+	return reads;
+}
+
+// Replaces each plain DuckDB view in a FROM tree with its query: refresh reads the deltas of the
+// tables under it, which a view does not have.
+static void InlinePlainViews(unique_ptr<TableRef> &ref, const std::function<string(const string &)> &view_sql,
+                             idx_t depth = 0);
+
+static void InlinePlainViews(QueryNode &node, const std::function<string(const string &)> &view_sql, idx_t depth) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			InlinePlainViews(*child, view_sql, depth);
+		}
+	} else if (node.type == QueryNodeType::SELECT_NODE) {
+		InlinePlainViews(node.Cast<SelectNode>().from_table, view_sql, depth);
+	}
+}
+
+static void InlinePlainViews(unique_ptr<TableRef> &ref, const std::function<string(const string &)> &view_sql,
+                             idx_t depth) {
+	if (ref->type == TableReferenceType::JOIN) {
+		auto &join = ref->Cast<JoinRef>();
+		InlinePlainViews(join.left, view_sql, depth);
+		InlinePlainViews(join.right, view_sql, depth);
+	} else if (ref->type == TableReferenceType::SUBQUERY) {
+		InlinePlainViews(*ref->Cast<SubqueryRef>().subquery->node, view_sql, depth);
+	} else if (ref->type == TableReferenceType::BASE_TABLE && view_sql && depth < 16) {
 		string table;
 		string alias;
-		if (!ReadSource(ref, table, alias)) {
-			return false;
+		if (!ReadSource(*ref, table, alias)) {
+			return;
 		}
-		leaves.push_back(table);
-		return leaves.size() <= openivm::MAX_JOIN_TABLES;
+		auto sql = view_sql(table);
+		auto query = sql.empty() ? nullptr : SqlUtils::TryParseSelect(sql);
+		if (!query) {
+			return;
+		}
+		InlinePlainViews(*query->node, view_sql, depth + 1);
+		ref = make_uniq<SubqueryRef>(std::move(query), Identifier(alias));
 	}
+}
+
+static void CollectAliases(TableRef &ref, case_insensitive_set_t &aliases) {
+	if (ref.type == TableReferenceType::JOIN) {
+		CollectAliases(*ref.Cast<JoinRef>().left, aliases);
+		CollectAliases(*ref.Cast<JoinRef>().right, aliases);
+	} else if (!ref.alias.empty()) {
+		aliases.insert(ref.alias.GetIdentifierName());
+	} else if (ref.type == TableReferenceType::BASE_TABLE) {
+		aliases.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+	}
+}
+
+// SELECT * over a FROM tree as qualified column references, so that same-named columns of
+// joined relations stay apart. USING columns appear once.
+static bool ExpandStar(TableRef &ref, const std::function<vector<string>(const string &)> &table_columns,
+                       vector<string> &exprs, vector<string> &names) {
 	if (ref.type == TableReferenceType::JOIN) {
 		auto &join = ref.Cast<JoinRef>();
-		return join.type == JoinType::INNER &&
-		       (join.ref_type == JoinRefType::REGULAR || join.ref_type == JoinRefType::CROSS) &&
-		       (!join.condition || !join.condition->HasSubquery()) && IsLinearLeftInput(*join.left, leaves) &&
-		       IsLinearLeftInput(*join.right, leaves);
+		vector<string> right_exprs;
+		vector<string> right_names;
+		if (join.ref_type == JoinRefType::NATURAL || !ExpandStar(*join.left, table_columns, exprs, names) ||
+		    !ExpandStar(*join.right, table_columns, right_exprs, right_names)) {
+			return false;
+		}
+		for (idx_t i = 0; i < right_names.size(); i++) {
+			if (std::none_of(join.using_columns.begin(), join.using_columns.end(), [&](const Identifier &column) {
+				    return StringUtil::CIEquals(column.GetIdentifierName(), right_names[i]);
+			    })) {
+				exprs.push_back(right_exprs[i]);
+				names.push_back(right_names[i]);
+			}
+		}
+		return true;
 	}
-	if (ref.type != TableReferenceType::SUBQUERY) {
+	case_insensitive_set_t aliases;
+	CollectAliases(ref, aliases);
+	if (aliases.size() != 1) {
 		return false;
 	}
-	auto select = AsSelect(*ref.Cast<SubqueryRef>().subquery->node);
-	if (!select || !select->cte_map.map.empty() || !select->modifiers.empty() ||
-	    !select->groups.group_expressions.empty() || select->having || select->qualify || select->sample ||
-	    (select->where_clause && select->where_clause->HasSubquery()) ||
-	    !IsLinearLeftInput(*select->from_table, leaves)) {
-		return false;
+	for (auto &name : table_columns(ref.ToString())) {
+		exprs.push_back(SqlUtils::QuoteIdentifier(*aliases.begin()) + "." + SqlUtils::QuoteIdentifier(name));
+		names.push_back(name);
 	}
-	return std::none_of(select->select_list.begin(), select->select_list.end(), [](const auto &expression) {
-		return expression->HasSubquery() || expression->IsWindow() || expression->IsAggregate();
-	});
+	return true;
 }
 
 } // namespace
@@ -384,7 +454,8 @@ bool ExtractFilteredGroupCount(const string &sql, const vector<string> &output_n
 }
 
 bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
-                          const std::function<vector<string>(const string &table)> &table_columns) {
+                          const std::function<vector<string>(const string &table)> &table_columns,
+                          const std::function<string(const string &relation)> &plain_view_sql) {
 	auto &meta = out.meta;
 	auto statement = SqlUtils::TryParseSelect(sql);
 	auto select = statement ? AsSelect(*statement->node) : nullptr;
@@ -419,23 +490,25 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	if (!select->where_clause) {
 		return false;
 	}
-	// The aux state keeps one row per left tuple with its count; it does not deduplicate.
 	for (auto &modifier : select->modifiers) {
 		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
-			return false;
+			if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
+				return false;
+			}
+			out.distinct_output = true;
 		}
 	}
 	vector<ParsedExpression *> conjuncts;
 	Conjuncts(*select->where_clause, conjuncts);
 	SubqueryExpression *subquery = nullptr;
 	bool anti = false;
-	bool filter_has_subquery = false;
+	bool filter_reads_relations = false;
 	vector<string> filters;
 	for (auto expression : conjuncts) {
 		bool negated = expression->GetExpressionType() == ExpressionType::OPERATOR_NOT;
 		auto candidate = negated ? expression->Cast<OperatorExpression>().GetChildren()[0].get() : expression;
 		if (candidate->GetExpressionClass() != ExpressionClass::SUBQUERY) {
-			filter_has_subquery = filter_has_subquery || expression->HasSubquery();
+			filter_reads_relations = filter_reads_relations || ReadsRelations(*expression);
 			filters.push_back("(" + expression->ToString() + ")");
 			continue;
 		}
@@ -451,29 +524,35 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 		return false;
 	}
 	auto right = AsSelect(*subquery->Subquery()->node);
-	if (!right || !ReadSource(*right->from_table, meta.right_table, meta.right_alias)) {
-		return false;
-	}
 	bool exists = subquery->GetSubqueryType() == SubqueryType::EXISTS;
-	if (!exists && (!subquery->GetChild() || right->select_list.size() != 1)) {
+	if (!right || (!exists && (!subquery->GetChild() || right->select_list.size() != 1))) {
 		return false;
 	}
 	meta.join_type = anti ? SemiAntiJoinType::ANTI : SemiAntiJoinType::SEMI;
 	meta.post_filter = StringUtil::Join(filters, " AND ");
-	auto &right_name = right->from_table->Cast<BaseTableRef>().Table();
+	InlinePlainViews(select->from_table, plain_view_sql);
+	InlinePlainViews(right->from_table, plain_view_sql);
+	bool right_limited = std::any_of(right->modifiers.begin(), right->modifiers.end(), [](const auto &modifier) {
+		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER;
+	});
+	// A relation that is not one tracked table, a subquery over relations or a LIMIT makes an input
+	// derived: refresh then maintains it from the deltas of the relations under it (#225).
+	bool simple_right = ReadSource(*right->from_table, meta.right_table, meta.right_alias) && !right_limited &&
+	                    !(right->where_clause && ReadsRelations(*right->where_clause)) &&
+	                    !(!exists && ReadsRelations(*right->select_list[0]));
+	bool simple_left = ReadSource(*select->from_table, meta.left_table, meta.left_alias) && !filter_reads_relations;
+	auto right_from = right->from_table->ToString();
+	Identifier right_name = simple_right ? right->from_table->Cast<BaseTableRef>().Table() : Identifier();
 	// A CTE named like the subquery table is not that catalog table; its columns are unknown here.
 	bool right_columns_known =
-	    table_columns && !select->cte_map.map.contains(right_name) && !right->cte_map.map.contains(right_name);
-	bool simple_left = ReadSource(*select->from_table, meta.left_table, meta.left_alias);
+	    table_columns &&
+	    (!simple_right || (!select->cte_map.map.contains(right_name) && !right->cte_map.map.contains(right_name)));
+	if ((!simple_left || !simple_right) &&
+	    (!right_columns_known || !select->cte_map.map.empty() || !right->cte_map.map.empty())) {
+		return false;
+	}
 	if (!simple_left) {
-		// Refresh substitutes deltas into the leaf tables of a derived left input (#225), so it
-		// must be linear; the right columns tell its correlated references apart.
-		bool right_has_subquery = (right->where_clause && right->where_clause->HasSubquery()) ||
-		                          (!exists && right->select_list[0]->HasSubquery());
-		if (!right_columns_known || !select->cte_map.map.empty() || filter_has_subquery || right_has_subquery ||
-		    !IsLinearLeftInput(*select->from_table, out.left_sources)) {
-			return false;
-		}
 		out.left_is_subquery = true;
 		out.left_from = select->from_table->ToString();
 		out.left_filter = meta.post_filter;
@@ -481,25 +560,41 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 		meta.left_table.clear();
 		meta.left_alias = "openivm_left";
 		if (out.output_exprs.empty()) {
-			for (auto &name : table_columns(out.left_from)) {
-				if (std::any_of(meta.output_cols.begin(), meta.output_cols.end(),
-				                [&](const string &col) { return StringUtil::CIEquals(col, name); })) {
-					return false;
-				}
-				meta.output_cols.push_back(name);
-				out.output_exprs.push_back(SqlUtils::QuoteIdentifier(name));
+			out.star_output = true;
+			if (!ExpandStar(*select->from_table, table_columns, out.output_exprs, meta.output_cols)) {
+				return false;
+			}
+			for (auto &name : meta.output_cols) {
 				out.output_refs.push_back({name});
 			}
 		}
 	}
 	auto original_right_alias = meta.right_alias;
-	// A bare subquery column binds to the right table when it has that column and is
-	// correlated otherwise; qualify it so the extracted predicate is not ambiguous. A
-	// derived left input exposes only its left columns, so its references become those.
-	auto right_columns = right_columns_known ? table_columns(meta.right_table) : vector<string>();
+	case_insensitive_set_t right_aliases;
+	CollectAliases(*right->from_table, right_aliases);
+	if (!simple_right) {
+		out.right_is_subquery = true;
+		meta.right_table.clear();
+		meta.right_alias = "openivm_right";
+	}
+	// A bare subquery column binds to the right side when it has that column and is correlated
+	// otherwise; qualify it so the extracted predicate is not ambiguous. A derived input exposes
+	// only the columns it projects, so references to its side become those.
+	auto right_columns =
+	    right_columns_known ? table_columns(simple_right ? meta.right_table : right_from) : vector<string>();
 	case_insensitive_set_t right_names(right_columns.begin(), right_columns.end());
-	std::function<void(ParsedExpression &, const case_insensitive_set_t &)> qualify;
-	qualify = [&](ParsedExpression &expression, const case_insensitive_set_t &lambda_params) {
+	auto lift = [&](vector<pair<string, string>> &refs, const string &prefix, const string &source) {
+		auto ref = std::find_if(refs.begin(), refs.end(),
+		                        [&](const pair<string, string> &entry) { return entry.second == source; });
+		if (ref == refs.end()) {
+			refs.emplace_back(prefix + std::to_string(refs.size()), source);
+			ref = refs.end() - 1;
+		}
+		return ref->first;
+	};
+	bool references_left = false;
+	std::function<void(ParsedExpression &, const case_insensitive_set_t &, bool)> qualify;
+	qualify = [&](ParsedExpression &expression, const case_insensitive_set_t &lambda_params, bool mutate) {
 		if (expression.GetExpressionClass() == ExpressionClass::LAMBDA) {
 			// Lambda parameters shadow columns inside the lambda body.
 			string error;
@@ -510,7 +605,7 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 				for (auto &param : params) {
 					inner.insert(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
 				}
-				return qualify(*lambda.RightMutable(), inner);
+				return qualify(*lambda.RightMutable(), inner, mutate);
 			}
 		} else if (expression.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 			auto &column = expression.Cast<ColumnRefExpression>();
@@ -520,52 +615,108 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 				return;
 			}
 			bool right_owned = names.size() == 1 ? right_names.count(name) > 0
-			                                     : StringUtil::CIEquals(names[names.size() - 2].GetIdentifierName(),
-			                                                            original_right_alias);
-			if (right_owned || simple_left) {
+			                                     : right_aliases.count(names[names.size() - 2].GetIdentifierName()) > 0;
+			references_left = references_left || !right_owned;
+			if (!mutate) {
+				return;
+			}
+			bool simple = right_owned ? simple_right : simple_left;
+			if (simple) {
 				if (names.size() == 1) {
 					column.ColumnNamesMutable() = {Identifier(right_owned ? original_right_alias : meta.left_alias),
 					                               column.GetColumnName()};
 				}
 				return;
 			}
-			auto source = column.ToString();
-			auto ref = std::find_if(out.left_refs.begin(), out.left_refs.end(),
-			                        [&](const pair<string, string> &entry) { return entry.second == source; });
-			if (ref == out.left_refs.end()) {
-				out.left_refs.emplace_back("openivm_saj_ref_" + std::to_string(out.left_refs.size()), source);
-				ref = out.left_refs.end() - 1;
-			}
-			column.ColumnNamesMutable() = {Identifier(meta.left_alias), Identifier(ref->first)};
+			auto col = right_owned ? lift(out.right_refs, "openivm_saj_rref_", column.ToString())
+			                       : lift(out.left_refs, "openivm_saj_ref_", column.ToString());
+			column.ColumnNamesMutable() = {Identifier(right_owned ? meta.right_alias : meta.left_alias),
+			                               Identifier(col)};
 			return;
 		}
-		ParsedExpressionIterator::EnumerateChildren(expression,
-		                                            [&](ParsedExpression &child) { qualify(child, lambda_params); });
+		ParsedExpressionIterator::EnumerateChildren(
+		    expression, [&](ParsedExpression &child) { qualify(child, lambda_params, mutate); });
+	};
+	// A derived right input holds its uncorrelated conditions; the correlated ones join it to the left.
+	vector<string> correlated;
+	if (right->where_clause) {
+		vector<ParsedExpression *> right_conjuncts;
+		Conjuncts(*right->where_clause, right_conjuncts);
+		for (auto conjunct : right_conjuncts) {
+			references_left = false;
+			if (right_columns_known) {
+				qualify(*conjunct, {}, false);
+			}
+			if (!simple_right && !references_left) {
+				out.right_filter.push_back("(" + conjunct->ToString() + ")");
+				continue;
+			}
+			if (!simple_right && (right_limited || ReadsRelations(*conjunct))) {
+				return false;
+			}
+			if (right_columns_known) {
+				qualify(*conjunct, {}, true);
+			}
+			correlated.push_back("(" + conjunct->ToString() + ")");
+		}
+	}
+	auto right_condition = StringUtil::Join(correlated, " AND ");
+	// The derived right input: the right subquery projecting the right-side columns the semi/anti
+	// condition uses, filtered by its uncorrelated conditions.
+	auto build_right_input = [&]() {
+		if (simple_right) {
+			return true;
+		}
+		auto input = unique_ptr_cast<QueryNode, SelectNode>(right->Copy());
+		input->select_list.clear();
+		input->where_clause.reset();
+		auto projection = SqlUtils::TryParseSelect("SELECT 1 AS openivm_saj_rone");
+		auto &projected = projection->node->Cast<SelectNode>().select_list;
+		for (auto &ref : out.right_refs) {
+			auto parsed =
+			    SqlUtils::TryParseSelect("SELECT " + ref.second + " AS " + SqlUtils::QuoteIdentifier(ref.first));
+			if (!parsed) {
+				return false;
+			}
+			projected.push_back(std::move(parsed->node->Cast<SelectNode>().select_list[0]));
+		}
+		input->select_list = std::move(projected);
+		if (!out.right_filter.empty()) {
+			auto filter = SqlUtils::TryParseSelect("SELECT 1 WHERE " + StringUtil::Join(out.right_filter, " AND "));
+			if (!filter) {
+				return false;
+			}
+			input->where_clause = std::move(filter->node->Cast<SelectNode>().where_clause);
+		}
+		meta.right_table = "(" + input->ToString() + ")";
+		return true;
 	};
 	if (exists) {
-		if (!simple_left && right->where_clause) {
-			qualify(*right->where_clause, {});
-		}
-		meta.predicate = right->where_clause ? right->where_clause->ToString() : "true";
-		return true;
+		meta.predicate = right_condition.empty() ? "true" : right_condition;
+		return build_right_input();
 	}
-	meta.right_alias = "openivm_right";
+	if (simple_right) {
+		meta.right_alias = "openivm_right";
+	}
 	if (right_columns_known) {
-		qualify(*right->select_list[0], {});
-		if (right->where_clause) {
-			qualify(*right->where_clause, {});
-		}
+		qualify(*right->select_list[0], {}, true);
 	}
 	out.left_key_col = "openivm_saj_key";
 	out.left_key_expr = simple_left
 	                        ? RenameQualifier(*subquery->GetChild(), meta.left_table, meta.left_alias, meta.left_alias)
 	                        : subquery->GetChild()->ToString();
 	out.right_key_expr =
-	    RenameQualifier(*right->select_list[0], meta.right_table, original_right_alias, meta.right_alias);
+	    simple_right ? RenameQualifier(*right->select_list[0], meta.right_table, original_right_alias, meta.right_alias)
+	                 : right->select_list[0]->ToString();
 	meta.predicate = out.left_key_expr + " = " + out.right_key_expr;
-	if (right->where_clause) {
-		meta.right_filter =
-		    RenameQualifier(*right->where_clause, meta.right_table, original_right_alias, meta.right_alias);
+	if (!right_condition.empty()) {
+		auto condition = SqlUtils::TryParseSelect("SELECT 1 WHERE " + right_condition);
+		meta.right_filter = simple_right ? RenameQualifier(*condition->node->Cast<SelectNode>().where_clause,
+		                                                   meta.right_table, original_right_alias, meta.right_alias)
+		                                 : right_condition;
+	}
+	if (!build_right_input()) {
+		return false;
 	}
 	if (anti) {
 		meta.null_aware = true;

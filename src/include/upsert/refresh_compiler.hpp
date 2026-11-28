@@ -172,31 +172,46 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
                                 const string &left_delta_source, const string &right_delta_source,
                                 const string &left_last_update, const string &right_last_update,
                                 const string &catalog_prefix = "", bool null_aware = false,
-                                const string &null_aware_left_col = "", const string &null_aware_right_expr = "");
+                                const string &null_aware_left_col = "", const string &null_aware_right_expr = "",
+                                bool distinct_output = false);
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
                                       const vector<string> &left_cols, const vector<string> &left_exprs, bool replace,
                                       bool null_aware = false, const string &null_aware_right_expr = "");
-// One leaf table of a derived semi/anti left input (SemiAntiAuxMeta::derived_left), resolved for
-// refresh. An empty last_update means it has no delta to apply.
-struct SemiAntiLeftSource {
+// A derived semi/anti input (SemiAntiAuxMeta::derived_left / derived_right) is stored as
+// "(SELECT <cols> FROM ... [WHERE ...])" over tracked relations, its leaves.
+enum class SemiAntiInputShape : uint8_t { UNSUPPORTED, NONLINEAR, LINEAR };
+// LINEAR: inner joins, filters, projections and UNION ALL, maintained by delta terms; NONLINEAR:
+// also DISTINCT, LIMIT, outer joins and subqueries over relations, maintained by diffing.
+SemiAntiInputShape ClassifySemiAntiInput(const string &input);
+// One leaf of a derived input, resolved for refresh. An empty last_update means no delta to apply.
+struct SemiAntiInputSource {
 	string table_sql;
 	string delta_sql;
 	string last_update;
 };
-// Leaf table names of a derived left input in FROM order, as written in the view.
-vector<string> SemiAntiLeftSourceNames(const string &left_table);
-// The derived left input reading each leaf from its resolved current table.
-string RenderSemiAntiLeftInput(const string &left_table, const vector<SemiAntiLeftSource> &sources);
-// The signed delta of a derived left input with columns left_cols, openivm_multiplicity and
-// openivm_timestamp (= last_update): one telescoping term per leaf with a delta.
-string BuildSemiAntiLeftInputDelta(const string &left_table, const vector<string> &left_cols,
-                                   const vector<SemiAntiLeftSource> &sources, const string &last_update,
-                                   const string &catalog_prefix = "");
+// Leaf relation names of a derived input in a fixed order, as written in the view.
+vector<string> SemiAntiInputSourceNames(const string &input);
+// The columns a derived input projects.
+vector<string> SemiAntiInputColumns(const string &input);
+// The derived input reading each leaf from its resolved current relation.
+string RenderSemiAntiInput(const string &input, const vector<SemiAntiInputSource> &sources);
+// The signed delta of a derived input with columns cols, openivm_multiplicity and openivm_timestamp
+// (= last_update); empty when no leaf changed. A linear input gets one telescoping term per changed
+// leaf; a non-linear one diffs its current rows against old_rows (SELECT <cols>, -<count>), or when
+// that is empty against the input over the leaves' states before their deltas.
+string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
+                               const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
+                               const string &old_rows = "", const string &catalog_prefix = "");
+// The data rows of the visible aux tuples (a full refresh recomputes them from the rebuilt aux state).
+string BuildSemiAntiDataRowsSQL(const string &aux_table, SemiAntiJoinType join_type, const vector<string> &output_cols,
+                                bool null_aware = false, const string &null_aware_left_col = "",
+                                bool distinct_output = false);
 string BuildSemiAntiInitialDataSQL(const string &data_table, const string &aux_table, SemiAntiJoinType join_type,
                                    const vector<string> &left_cols, const vector<string> &output_cols,
-                                   bool null_aware = false, const string &null_aware_left_col = "");
+                                   bool null_aware = false, const string &null_aware_left_col = "",
+                                   bool distinct_output = false);
 
 string CompileFilteredGroupCount(const string &view_name, const string &aux_table, const string &delta_source,
                                  const string &last_update, const string &group_col, const string &sum_col,

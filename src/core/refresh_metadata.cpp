@@ -2311,8 +2311,12 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::SemiAnti
 	io.Enum("join_type", m.join_type, SEMI_ANTI_JOIN_TYPE_NAMES);
 	io.Str("left_table", m.left_table);
 	io.Bool("derived_left", m.derived_left, Presence::OPTIONAL);
+	io.Bool("left_nonlinear", m.left_nonlinear, Presence::OPTIONAL);
 	io.Str("left_alias", m.left_alias);
 	io.Str("right_table", m.right_table);
+	io.Bool("derived_right", m.derived_right, Presence::OPTIONAL);
+	io.Bool("right_nonlinear", m.right_nonlinear, Presence::OPTIONAL);
+	io.Bool("distinct_output", m.distinct_output, Presence::OPTIONAL);
 	io.Str("right_alias", m.right_alias);
 	io.Str("predicate", m.predicate);
 	io.Str("post_filter", m.post_filter, Presence::OPTIONAL);
