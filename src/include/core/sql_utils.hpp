@@ -34,11 +34,8 @@ public:
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
-	// Strings a collation equates ('a' and 'A' under NOCASE) are still different rows. Statements that consolidate
-	// or match rows by identity also compare this key; empty when SQL equality already compares the bytes.
-	static string StringIdentitySQL(const string &value, const LogicalType &type, const string &default_collation) {
-		return type.id() == LogicalTypeId::VARCHAR ? ValueIdentitySQL(value, type, default_collation) : "";
-	}
+	// Whether `type` holds strings, at any nesting depth, that a collation compares (explicit or the default).
+	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
 	static EntryLookupInfo QualifyLookup(const EntryLookupInfo &lookup, const Identifier &catalog,
 	                                     const Identifier &schema) {
 		return EntryLookupInfo(lookup, QualifiedName(catalog, schema, lookup.GetEntryIdentifier()));
@@ -184,6 +181,23 @@ public:
 	static string EscapeValue(const string &val) {
 		return EscapeSingleQuotes(val);
 	}
+};
+
+// Strings a collation equates ('a' and 'A' under NOCASE), also inside STRUCT/LIST/MAP values, are still different
+// rows. Statements that consolidate or match whole rows (projection deltas, the published table, MV delta compaction)
+// add these keys. Grouping, partition, join and DISTINCT keys keep the view's collation.
+struct RowIdentity {
+	// The collation the program executes under; empty is binary.
+	string collation;
+	SqlDialect dialect = SqlDialect::DUCKDB;
+	// The byte-wise key of `value`, or empty when SQL equality already compares bytes (and in other dialects, whose
+	// string equality is byte-wise).
+	string KeySQL(const string &value, const LogicalType &type) const;
+	// ", key" per column that needs one, for GROUP BY and PARTITION BY lists; `prefix` qualifies the columns.
+	string GroupKeys(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "") const;
+	// " AND key(left.col) IS NOT DISTINCT FROM key(right.col)" per column that needs one.
+	string Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
+	             const string &right) const;
 };
 
 // A context's own default_collation: a session value, or none (it then follows the database default).

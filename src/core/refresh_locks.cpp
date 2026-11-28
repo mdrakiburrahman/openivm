@@ -759,15 +759,16 @@ void TransactionalMVLockState::DeferCollationRestore(idx_t id, SessionCollation 
 	collation_restores.emplace_back(id, std::move(caller));
 }
 
-void TransactionalMVLockState::RestoreCollation(idx_t id) {
+bool TransactionalMVLockState::RestoreCollation(idx_t id) {
 	lock_guard<mutex> guard(state_lock);
 	for (auto it = collation_restores.begin(); it != collation_restores.end(); ++it) {
 		if (it->first == id) {
 			it->second.Restore(owner);
 			collation_restores.erase(it);
-			return;
+			return true;
 		}
 	}
+	return false;
 }
 
 void TransactionalMVLockState::RestorePendingCollation() {

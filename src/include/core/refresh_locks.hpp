@@ -196,7 +196,8 @@ public:
 	//! program did not reach (it stopped in between) run when the transaction ends.
 	idx_t NextCollationRestore();
 	void DeferCollationRestore(idx_t id, SessionCollation caller);
-	void RestoreCollation(idx_t id);
+	//! False when no program registered `id` (or it already returned).
+	bool RestoreCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
 	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source);

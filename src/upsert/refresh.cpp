@@ -1454,8 +1454,9 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 }
 
 void RestoreCollationSetting(ClientContext &context, SetScope scope, Value &parameter) {
-	if (!parameter.IsNull()) {
-		TransactionalMVLockState::Get(context).RestoreCollation(parameter.GetValue<uint64_t>());
+	if (parameter.IsNull() ||
+	    !TransactionalMVLockState::Get(context).RestoreCollation(parameter.GetValue<uint64_t>())) {
+		throw InvalidInputException("%s is internal to OpenIVM refresh programs", RESTORE_COLLATION_SETTING);
 	}
 }
 

@@ -129,7 +129,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
                            const string &scope_rows, const vector<string> &delta_metadata_tables, bool consumers_absent,
-                           bool private_connection, const string &default_collation) {
+                           bool private_connection, const RowIdentity &identity) {
 	auto quote = [&](const string &name) {
 		return DialectQuoteIdent(name, dialect);
 	};
@@ -203,19 +203,16 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	// replacement below may match more rows than changed; it reinserts those from the new bag.
 	D_ASSERT(columns.size() == column_types.size());
 	string group_list = column_list;
-	idx_t identity_keys = 0;
+	idx_t zero_sign_keys = 0;
 	for (idx_t index = 0; index < columns.size(); index++) {
 		if (column_types[index].IsFloating()) {
 			group_list += ", " + SqlUtils::NegativeZeroSQL(quoted_columns[index], dialect);
-			identity_keys++;
-		}
-		auto identity = SqlUtils::StringIdentitySQL(quoted_columns[index], column_types[index], default_collation);
-		if (!identity.empty()) {
-			group_list += ", " + identity;
-			identity_keys++;
+			zero_sign_keys++;
 		}
 	}
-	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu identity grouping keys for %s\n", identity_keys, view_name.c_str());
+	group_list += identity.GroupKeys(columns, column_types);
+	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu zero-sign grouping keys (collation '%s') for %s\n", zero_sign_keys,
+	                    identity.collation.c_str(), view_name.c_str());
 	sql += create + changes + " AS SELECT " + column_list + ", SUM(" + weight + ") AS " + weight +
 	       " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
 	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +

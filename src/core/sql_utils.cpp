@@ -87,6 +87,49 @@ void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const 
 	}
 }
 
+bool SqlUtils::ContainsCollatedString(const LogicalType &type, const string &default_collation) {
+	return TypeVisitor::Contains(type, [&](const LogicalType &child) {
+		return child.id() == LogicalTypeId::VARCHAR &&
+		       (!default_collation.empty() || !StringType::GetCollation(child).empty());
+	});
+}
+
+string RowIdentity::KeySQL(const string &value, const LogicalType &type) const {
+	if (dialect != SqlDialect::DUCKDB || !SqlUtils::ContainsCollatedString(type, collation)) {
+		return "";
+	}
+	// A binary collation compares bytes at no extra cost; nested values compare their serialized form.
+	return type.id() == LogicalTypeId::VARCHAR ? value + " COLLATE \"binary\""
+	                                           : "openivm_internal_value_key(" + value + ")";
+}
+
+string RowIdentity::GroupKeys(const vector<string> &columns, const vector<LogicalType> &types,
+                              const string &prefix) const {
+	D_ASSERT(columns.size() == types.size());
+	string keys;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		auto key = KeySQL(prefix + SqlUtils::QuoteIdentifier(columns[i]), types[i]);
+		if (!key.empty()) {
+			keys += ", " + key;
+		}
+	}
+	return keys;
+}
+
+string RowIdentity::Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
+                          const string &right) const {
+	D_ASSERT(columns.size() == types.size());
+	string match;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		auto column = SqlUtils::QuoteIdentifier(columns[i]);
+		auto key = KeySQL(left + "." + column, types[i]);
+		if (!key.empty()) {
+			match += " AND " + key + " IS NOT DISTINCT FROM " + KeySQL(right + "." + column, types[i]);
+		}
+	}
+	return match;
+}
+
 SessionCollation SessionCollation::Capture(ClientContext &context) {
 	return {context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex),
 	        Settings::Get<DefaultCollationSetting>(context)};

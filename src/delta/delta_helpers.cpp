@@ -117,14 +117,17 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 	if (type.IsFloating()) {
 		return MakeNegativeZeroExpression(context, optimizer, std::move(value));
 	}
-	if (type.id() == LogicalTypeId::VARCHAR &&
-	    (!StringType::GetCollation(type).empty() || !Settings::Get<DefaultCollationSetting>(context).empty())) {
+	// Other dialects compare strings byte-wise and lack the serialized value key; they keep SQL equality.
+	if (openivm::CompileFactsContextSlot::Get(context).target_dialect != SqlDialect::DUCKDB) {
+		return nullptr;
+	}
+	bool collated = SqlUtils::ContainsCollatedString(type, Settings::Get<DefaultCollationSetting>(context));
+	if (type.id() == LogicalTypeId::VARCHAR && collated) {
 		return optimizer.BindScalarFunction(Identifier("unhex"),
 		                                    optimizer.BindScalarFunction(Identifier("hex"), std::move(value)));
 	}
-	// The serialized value key is a native DuckDB function; other dialects keep SQL equality.
-	if (SqlUtils::EqualityCanHideValueIdentity(type) &&
-	    openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::DUCKDB) {
+	// Strings nested in STRUCT/LIST/MAP values compare by their serialized form too.
+	if (SqlUtils::EqualityCanHideValueIdentity(type) || collated) {
 		return optimizer.BindScalarFunction(Identifier("openivm_internal_value_key"), std::move(value));
 	}
 	return nullptr;

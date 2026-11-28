@@ -3,6 +3,7 @@
 
 #include "core/derived_aggregate_output.hpp"
 #include "core/refresh_metadata.hpp"
+#include "core/sql_utils.hpp"
 #include "core/openivm_constants.hpp"
 #include "sql_dialect.hpp"
 #include "duckdb.hpp"
@@ -84,12 +85,11 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
                                  const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                                  const string &catalog_prefix = "", bool insert_only = false,
-                                 string *appended_rows = nullptr, const string &default_collation = "");
-// `default_collation` is the one the program executes under (the view's creation collation).
+                                 string *appended_rows = nullptr, const RowIdentity &identity = {});
 string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                               bool insert_only = false, string *appended_rows = nullptr,
-                              const string &default_collation = "");
+                              const RowIdentity &identity = {});
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",

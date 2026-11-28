@@ -265,9 +265,16 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
-	db_config.AddExtensionOption(RESTORE_COLLATION_SETTING,
-	                             "internal: a transactional refresh program returns to the caller's default_collation",
-	                             LogicalType::UBIGINT, Value(), RestoreCollationSetting);
+	{
+		// Internal: hidden from duckdb_settings() like debug options, session-only, and its callback rejects any
+		// value other than a restore the running refresh program registered.
+		ExtensionOption restore_collation("internal: a transactional refresh program returns to the caller's "
+		                                  "default_collation",
+		                                  LogicalType::UBIGINT, RestoreCollationSetting, Value(), SetScope::SESSION,
+		                                  /*is_debug=*/true, /*is_deprecated=*/false);
+		restore_collation.supports_global = false;
+		db_config.AddExtensionOption(Identifier(RESTORE_COLLATION_SETTING), std::move(restore_collation));
+	}
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.
 	try {

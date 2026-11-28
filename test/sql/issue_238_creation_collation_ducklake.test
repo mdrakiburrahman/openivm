@@ -1,0 +1,155 @@
+# name: test/sql/issue_238_creation_collation_ducklake.test
+# description: Issue #238: DuckLake NOCASE views keep case-only changes (projection, LEFT JOIN hybrid) under any session
+# group: [sql]
+
+require openivm
+
+require parquet
+
+statement ok
+INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
+
+statement ok
+LOAD ducklake;
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+ATTACH '__TEST_DIR__/issue_238_collation_ducklake.db' AS dl (TYPE ducklake);
+
+# Bag equality in both directions, under the session's collation at the call.
+statement ok
+CREATE MACRO chk(a, b) AS TABLE SELECT count(*) AS c FROM ((FROM query_table(a) EXCEPT ALL FROM query_table(b))
+    UNION ALL (FROM query_table(b) EXCEPT ALL FROM query_table(a)));
+
+statement ok
+CREATE TABLE dl.t (id INT, g VARCHAR, v INT, l VARCHAR[]);
+
+statement ok
+CREATE TABLE dl.d (k VARCHAR, w INT);
+
+statement ok
+INSERT INTO dl.t VALUES (1, 'A', 1, ['A']), (2, 'a', 2, ['a']), (3, 'b', 3, ['b']), (4, 'B', 4, ['B']), (5, 'c', 5, ['c']);
+
+statement ok
+INSERT INTO dl.d VALUES ('A', 10), ('b', 30), ('x', 2), ('y', 2);
+
+# The definitions as plain views; none of them compares strings, so they evaluate alike under either collation.
+statement ok
+CREATE VIEW q_proj AS SELECT id, g, v, l FROM dl.t WHERE v > 0;
+
+statement ok
+CREATE VIEW q_lj AS SELECT t.g, t.l, d.w, d.k FROM dl.t t LEFT JOIN dl.d d ON t.id = d.w;
+
+# Created under NOCASE: their rows still differ by case, which every refresh must keep byte for byte.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_proj AS SELECT id, g, v, l FROM dl.t WHERE v > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_lj AS SELECT t.g, t.l, d.w, d.k FROM dl.t t LEFT JOIN dl.d d ON t.id = d.w;
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
+
+# Round 1, refreshed under the binary default: case-only updates of the preserved side only, with value updates,
+# inserts and deletes in the same batch.
+statement ok
+UPDATE dl.t SET g = 'a', l = ['a'] WHERE id = 1;
+
+statement ok
+UPDATE dl.t SET g = 'A' WHERE id = 2;
+
+statement ok
+UPDATE dl.t SET g = 'b', v = v + 10 WHERE id = 4;
+
+statement ok
+UPDATE dl.t SET l = ['C'] WHERE id = 5;
+
+statement ok
+INSERT INTO dl.t VALUES (6, 'D', 6, ['d']), (7, 'e', 7, ['E']);
+
+statement ok
+UPDATE dl.t SET g = 'd' WHERE id = 6;
+
+statement ok
+DELETE FROM dl.t WHERE id = 7;
+
+statement ok
+PRAGMA refresh('dl.n_proj');
+
+statement ok
+PRAGMA refresh('dl.n_lj');
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
+
+# Round 2, refreshed under NOCASE: case-only updates on both sides of the join.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+UPDATE dl.t SET g = 'A', l = ['A'] WHERE id = 1;
+
+statement ok
+UPDATE dl.t SET g = 'B' WHERE id = 3;
+
+statement ok
+UPDATE dl.d SET k = 'X' WHERE k = 'x';
+
+statement ok
+UPDATE dl.d SET k = 'a' WHERE w = 10;
+
+statement ok
+INSERT INTO dl.d VALUES ('C', 5), ('z', 6);
+
+statement ok
+UPDATE dl.d SET k = 'Z' WHERE w = 6;
+
+statement ok
+PRAGMA refresh('dl.n_proj');
+
+statement ok
+PRAGMA refresh('dl.n_lj');
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
+
+# Round 3, under the binary default again: deletes and a case-only update on the nullable side.
+statement ok
+UPDATE dl.d SET k = 'y' WHERE k = 'Y';
+
+statement ok
+UPDATE dl.d SET k = 'c' WHERE w = 5;
+
+statement ok
+DELETE FROM dl.d WHERE k = 'X';
+
+statement ok
+UPDATE dl.t SET g = 'c' WHERE id = 5;
+
+statement ok
+PRAGMA refresh('dl.n_proj');
+
+statement ok
+PRAGMA refresh('dl.n_lj');
+
+query II
+SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
+----
+0	0
