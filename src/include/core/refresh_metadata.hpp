@@ -598,6 +598,10 @@ public:
 	// NOT IN; empty when the view has none. Aux tuples keep those counts as of their last zero
 	// crossing, which is all their visibility depends on.
 	static string SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta);
+	// Where a full refresh moves aux state it leaves behind, until the next rebuild drops it.
+	static string StaleAuxTableName(const string &aux_table) {
+		return aux_table + "_stale";
+	}
 	bool AuxStateNeedsRepair(const string &view_name, const string &catalog_name, const string &schema_name);
 	vector<string> GetAuxiliaryTables(const string &view_name);
 };

@@ -837,15 +837,23 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (semi_anti_aux_stale) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] Rebuilding semi/anti aux state for %s\n", view_name.c_str());
 			query += build_semi_anti_aux(semi_anti) + ";\n";
+			for (auto &table : {semi_anti.aux_table, RefreshMetadata::SemiAntiRightStatsTable(semi_anti)}) {
+				if (!table.empty()) {
+					query += "DROP TABLE IF EXISTS " + aux_table_sql(RefreshMetadata::StaleAuxTableName(table)) + ";\n";
+				}
+			}
 			// The data table holds exactly the visible aux rows.
 			source_sql = BuildSemiAntiDataRowsSQL(aux_table_sql(semi_anti.aux_table), semi_anti.join_type,
 			                                      semi_anti.output_cols, semi_anti.null_aware,
 			                                      semi_anti.null_aware_left_col, semi_anti.distinct_output);
 			return query;
 		}
+		// Renaming is constant-time; the next rebuild drops the renamed state.
 		for (auto &table : {semi_anti.aux_table, RefreshMetadata::SemiAntiRightStatsTable(semi_anti)}) {
 			if (!table.empty()) {
-				query += "DROP TABLE IF EXISTS " + aux_table_sql(table) + ";\n";
+				auto stale = RefreshMetadata::StaleAuxTableName(table);
+				query += "DROP TABLE IF EXISTS " + aux_table_sql(stale) + ";\nALTER TABLE IF EXISTS " +
+				         aux_table_sql(table) + " RENAME TO " + SqlUtils::QuoteIdentifier(stale) + ";\n";
 			}
 		}
 		// The stored query can carry hidden columns the semi/anti data table does not have.

@@ -2782,9 +2782,11 @@ vector<string> RefreshMetadata::GetAuxiliaryTables(const string &view_name) {
 	SemiAntiAuxMeta semi;
 	if (GetSemiAntiAuxMeta(view_name, semi)) {
 		tables.push_back(semi.aux_table);
+		tables.push_back(StaleAuxTableName(semi.aux_table));
 		auto stats = SemiAntiRightStatsTable(semi);
 		if (!stats.empty()) {
 			tables.push_back(stats);
+			tables.push_back(StaleAuxTableName(stats));
 		}
 	}
 	return tables;
