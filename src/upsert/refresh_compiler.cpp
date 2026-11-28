@@ -152,6 +152,16 @@ static bool IsPositiveJoinSelect(const SelectNode &select) {
 	       !select.qualify && !select.sample && (!select.where_clause || !select.where_clause->HasSubquery());
 }
 
+// Every function call in the expression tree, including those nested in other calls.
+static void CollectFunctions(const ParsedExpression &expression,
+                             vector<reference<const FunctionExpression>> &functions) {
+	if (expression.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		functions.emplace_back(expression.Cast<FunctionExpression>());
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expression, [&](const ParsedExpression &child) { CollectFunctions(child, functions); });
+}
+
 // Whether every function is a consistent scalar function (no aggregate or volatile function).
 static bool AreConsistentScalarFunctions(ClientContext &context,
                                          const vector<reference<const FunctionExpression>> &functions) {
@@ -216,8 +226,7 @@ static bool CanIncludeDeletedJoinRows(ClientContext &context, const string &sql,
 			if (expr->IsWindow() || expr->HasSubquery() || expr->GetExpressionClass() == ExpressionClass::STAR) {
 				return false;
 			}
-			ParsedExpressionIterator::VisitExpression<FunctionExpression>(
-			    *expr, [&](const FunctionExpression &function) { functions.emplace_back(function); });
+			CollectFunctions(*expr, functions);
 		}
 	}
 	return AreConsistentScalarFunctions(context, functions);
@@ -353,8 +362,7 @@ private:
 		vector<reference<const FunctionExpression>> functions;
 		ForEachExpression(select, [&](ParsedExpression &expression) {
 			window = window || expression.IsWindow();
-			ParsedExpressionIterator::VisitExpression<FunctionExpression>(
-			    expression, [&](const FunctionExpression &function) { functions.emplace_back(function); });
+			CollectFunctions(expression, functions);
 		});
 		return !window && AreConsistentScalarFunctions(context, functions);
 	}
@@ -1878,6 +1886,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		vector<bool> widen_deleted;
 		for (auto &variant : filtered_variants) {
 			FilteringJoinVariant filtering;
+			// Decided per refresh: only sources with pending deltas get a variant, so the stored
+			// group_recompute_affected_mode stays source_delta.
 			if (!RewriteFilteringJoinsForAffectedGroups(context, variant, filtering)) {
 				OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; no affected-row "
 				                    "superset through a SEMI/ANTI/MARK join\n");
