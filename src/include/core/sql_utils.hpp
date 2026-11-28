@@ -181,6 +181,26 @@ public:
 	}
 };
 
+// Plans or runs a materialized view's maintenance under the default_collation the view was created with
+// (openivm_views.default_collation), so a later SET default_collation cannot change its grouping, DISTINCT,
+// partitioning or key matching. Session scope: neither the database default nor other connections change.
+// A NULL collation (a view created before it was recorded) keeps the context's current collation. The
+// context's own session value returns on destruction, unless something else changed it meanwhile.
+class ScopedDefaultCollation {
+public:
+	ScopedDefaultCollation(ClientContext &context, const Value &collation);
+	~ScopedDefaultCollation();
+	ScopedDefaultCollation(const ScopedDefaultCollation &) = delete;
+	ScopedDefaultCollation &operator=(const ScopedDefaultCollation &) = delete;
+
+private:
+	ClientContext &context;
+	bool applied = false;
+	string collation;
+	bool had_session_value = false;
+	string previous;
+};
+
 } // namespace duckdb
 
 #endif // SQL_UTILS_HPP

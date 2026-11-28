@@ -233,6 +233,20 @@ other dialects.
   - Materialized views cannot be created inside a PostgreSQL metadata catalog.
   - The view-matching signature columns are not stored in remote metadata catalogs.
 
+- **Collation.** A view keeps the `default_collation` in effect when it was created
+  (`openivm_views.default_collation`). Every refresh, incremental or full, plans and runs
+  under that collation, whatever the refreshing session, the daemon or a cascade has set,
+  so `SET default_collation` never regroups, re-partitions or re-matches the keys of an
+  existing view. `openivm_compile_with_facts` plans under it too, so an external executor
+  must run the compiled program under the same collation. To change a view's collation,
+  recreate it (`CREATE OR REPLACE`). A refresh
+  inside an explicit transaction runs each view's statements in the caller's connection
+  under the view's collation and then restores the caller's; it is also restored if the
+  transaction ends early. Views created by a release that did not record the collation
+  (NULL) keep refreshing under the session's current collation. Parts of the user-facing
+  view evaluated at read time (a HAVING predicate, an `ORDER BY ... LIMIT` wrapper) follow
+  the reading session's collation, like any DuckDB view.
+
 - **Refresh in a multi-statement query string.** `PRAGMA refresh` resolves view metadata
   when DuckDB expands the pragma, before earlier statements in the same query string have
   run. A single `duckdb -c "CREATE MATERIALIZED VIEW ...; PRAGMA refresh(...)"` call

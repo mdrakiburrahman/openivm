@@ -752,19 +752,23 @@ bool RefreshMetadata::RecordValues(const string &view_name, const string &table_
 	return true;
 }
 
-Value RefreshMetadata::GetPublishedQuery(const string &view_name) {
+Value RefreshMetadata::ReadOptionalViewValue(const string &view_name, const string &column) {
 	if (auto record = Record(view_name)) {
-		auto entry = record->view.find("published_query");
+		auto entry = record->view.find(column);
 		if (entry != record->view.end()) {
 			return entry->second;
 		}
 	}
-	auto result = con.Query("SELECT published_query FROM " + string(openivm::VIEWS_TABLE) +
+	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
 	                        " WHERE view_name = " + Value(view_name).ToSQLString());
 	if (result->HasError() || result->RowCount() == 0) {
 		return Value();
 	}
 	return result->Collection().GetValue(0, 0);
+}
+
+Value RefreshMetadata::GetPublishedQuery(const string &view_name) {
+	return ReadOptionalViewValue(view_name, "published_query");
 }
 
 Value RefreshMetadata::ReadViewValue(const string &view_name, const string &column) {
@@ -1390,6 +1394,10 @@ RefreshMetadata::SourceLocation RefreshMetadata::GetSourceLocation(const string 
 
 string RefreshMetadata::GetInternalSchema(const string &view_name) {
 	return ReadViewString(view_name, "internal_schema");
+}
+
+Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
+	return ReadOptionalViewValue(view_name, "default_collation");
 }
 
 RefreshMetadata::StoredViewLocation RefreshMetadata::GetInternalLocation(const string &view_name,

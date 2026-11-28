@@ -50,6 +50,8 @@ private:
 	                  vector<Value> &values) const;
 	static RefreshType ParseViewType(const string &view_name, const Value &type_value);
 	Value ReadViewValue(const string &view_name, const string &column);
+	// Like ReadViewValue, but NULL when the column cannot be read (metadata from an older release).
+	Value ReadOptionalViewValue(const string &view_name, const string &column);
 	string ReadViewString(const string &view_name, const string &column);
 	bool ReadViewBool(const string &view_name, const string &column);
 	// One column of a view's openivm_delta_tables row for `table_name`; NULL when missing.
@@ -223,6 +225,9 @@ public:
 	// Schema of a view's backing, publication, auxiliary-state and MV delta tables when
 	// openivm_internal_schema placed them apart from the view; empty means the view's schema.
 	string GetInternalSchema(const string &view_name);
+	// The default_collation the view was created under, which its refreshes use (ScopedDefaultCollation);
+	// NULL for a view created before it was recorded, which keeps the refreshing session's collation.
+	Value GetDefaultCollation(const string &view_name);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
 	// MV companions remain owned without consumers, across metadata locations and replay.

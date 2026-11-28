@@ -568,6 +568,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	if (owned_connection) {
 		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
 	}
+	// Plan (and run any repair or probe queries) under the collation the view was created with. Without
+	// a helper connection the planning context is the caller's, whose own setting the scope restores.
+	auto creation_collation = metadata.GetDefaultCollation(view_name);
+	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
+	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
 	auto delta_metadata_tables = active_facts.target_dialect == SqlDialect::DUCKDB
 	                                 ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)
 	                                 : vector<string>();

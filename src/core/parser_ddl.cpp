@@ -403,6 +403,9 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	auto conn = make_uniq<Connection>(db);
 	SqlUtils::CopySessionSetting(context, *conn->context, "TimeZone");
 	SqlUtils::CopySessionSetting(context, *conn->context, "openivm_spark_expression_markers");
+	// The population query runs under the collation the view metadata records: the caller's, even when
+	// only its session (not the database default this fresh connection inherits) sets it.
+	ScopedDefaultCollation creation_collation(*conn->context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	TransactionalMVLockState::ShareMutationOwner(context, *conn->context);
 	MutationLockGuard mutation_guard(context);
 	StagedSourceDeltaCleanup source_delta_cleanup(context);

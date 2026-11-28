@@ -262,6 +262,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
 	Connection exec_con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
+	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
+	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetDefaultCollation(vn));
 	TransactionalMVLockState::ShareMutationOwner(context, *exec_con.context);
 	RefreshMetadata::UseCatalog(context, exec_con, view_catalog_name);
 	bool tx_open = false;
@@ -1181,8 +1183,11 @@ void UpsertDeltaQueriesLocked(ClientContext &context, const FunctionParameters &
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
                                                const string &view_catalog_name, const string &view_schema_name,
                                                const string &view_name, const string &attached_db_catalog_name,
-                                               const string &attached_db_schema_name) {
+                                               const string &attached_db_schema_name, Value &creation_collation) {
 	RefreshMetadata metadata(metadata_con, &context);
+	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
+	auto view_record = metadata.LoadView(view_name);
+	creation_collation = metadata.GetDefaultCollation(view_name);
 	auto sources = metadata.GetDeltaSources(view_name);
 	DeltaActivityResult conservative_activity;
 	conservative_activity.has_join = metadata.HasJoin(view_name) || sources.size() > 1;
@@ -1225,7 +1230,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	auto program =
 	    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, view_name, false, attached_db_catalog_name,
 	                       attached_db_schema_name, nullptr, nullptr, nullptr, &conservative_activity, nullptr, &facts,
-	                       &metadata_con, nullptr, true, &deferred_cleanup);
+	                       &metadata_con, nullptr, true, &deferred_cleanup, view_record);
 	TransactionalMVLockState::Get(context).DeferDeltaCleanup(std::move(deferred_cleanup));
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
@@ -1383,6 +1388,13 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		refresh_order = metadata.CascadeOrder(target.view_name, cascade_mode);
 	}
 
+	// Each view's statements run under the collation it was created with, then under the caller's again.
+	auto caller_collation = Settings::Get<DefaultCollationSetting>(context);
+	bool caller_session_collation = context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex);
+	string restore_collation_sql = caller_session_collation
+	                                   ? "SET SESSION default_collation = " + Value(caller_collation).ToSQLString()
+	                                   : string("RESET SESSION default_collation");
+	unordered_set<string> program_collations;
 	string program;
 	unordered_set<string> seen;
 	vector<pair<string, ViewLocation>> ordered_nodes;
@@ -1409,14 +1421,28 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			program += hook_sql + ";\n";
 		}
 		if (hook_mode != "replace") {
-			program +=
-			    BuildTransactionalRefreshViewSQL(context, metadata_con, location.catalog_name, location.schema_name,
-			                                     node, target.attached_db_catalog_name, target.attached_db_schema_name);
+			Value creation_collation;
+			auto node_program = BuildTransactionalRefreshViewSQL(
+			    context, metadata_con, location.catalog_name, location.schema_name, node,
+			    target.attached_db_catalog_name, target.attached_db_schema_name, creation_collation);
+			bool switch_collation = !creation_collation.IsNull() && creation_collation.ToString() != caller_collation;
+			if (switch_collation) {
+				program_collations.insert(creation_collation.ToString());
+				program += "SET SESSION default_collation = " + creation_collation.ToSQLString() + ";\n";
+			}
+			program += node_program;
 			program += '\n';
+			if (switch_collation) {
+				program += restore_collation_sql + ";\n";
+			}
 		}
 		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
 			program += hook_sql + ";\n";
 		}
+	}
+	if (!program_collations.empty()) {
+		TransactionalMVLockState::Get(context).RestoreCollationAtEnd(caller_session_collation, caller_collation,
+		                                                             std::move(program_collations));
 	}
 	program += "SELECT true AS Success";
 	return program;

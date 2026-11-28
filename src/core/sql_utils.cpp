@@ -1,6 +1,7 @@
 #include "core/sql_utils.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/openivm_debug.hpp"
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -10,6 +11,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -82,6 +84,35 @@ void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const 
 		to.config.user_settings.SetUserSetting(option.setting_index.GetIndex(), value);
 	} else {
 		to.config.user_settings.ClearSetting(option.setting_index.GetIndex());
+	}
+}
+
+ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Value &collation_p) : context(context) {
+	if (collation_p.IsNull()) {
+		return;
+	}
+	collation = collation_p.ToString();
+	auto current = Settings::Get<DefaultCollationSetting>(context);
+	if (current == collation) {
+		return;
+	}
+	had_session_value = context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex);
+	previous = std::move(current);
+	Settings::Set<DefaultCollationSetting>(context, SetScope::SESSION, Value(collation));
+	applied = true;
+	OPENIVM_DEBUG_PRINT("[COLLATION] Using creation-time default_collation '%s' instead of '%s'\n", collation.c_str(),
+	                    previous.c_str());
+}
+
+ScopedDefaultCollation::~ScopedDefaultCollation() {
+	if (!applied || Settings::Get<DefaultCollationSetting>(context) != collation) {
+		return;
+	}
+	auto &settings = context.config.user_settings;
+	if (had_session_value) {
+		settings.SetUserSetting(DefaultCollationSetting::SettingIndex, Value(previous));
+	} else {
+		settings.ClearSetting(DefaultCollationSetting::SettingIndex);
 	}
 }
 

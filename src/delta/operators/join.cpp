@@ -11,6 +11,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -1360,6 +1361,9 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	uint64_t empty_mask = skip_empty_enabled ? known_empty_mask : 0;
 
 	Connection key_probe_con(*context.db);
+	// Probes match keys like the plan does: under the planning context's (the view's creation) collation.
+	ScopedDefaultCollation probe_collation(*key_probe_con.context,
+	                                       Value(Settings::Get<DefaultCollationSetting>(context)));
 	// Key-domain pruning can erase the last remaining term when exactly one input
 	// changed and its delta keys cannot match the unchanged side. That is the
 	// important performance case covered by mv_inner_join. When multiple leaves

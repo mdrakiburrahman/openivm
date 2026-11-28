@@ -12,6 +12,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
@@ -625,6 +626,7 @@ void TransactionalMVLockState::TransactionCommit(MetaTransaction &transaction, C
 		allocated_source_deltas.clear();
 	}
 	CleanupUnusedSourceDeltas(context, source_cleanup, std::move(cleanup));
+	RestoreCollation();
 	Release();
 }
 
@@ -727,6 +729,7 @@ void TransactionalMVLockState::TransactionRollback(MetaTransaction &transaction,
 	// Existing deltas scheduled for final-consumer cleanup belong to the restored
 	// owners after rollback. Only newly helper-committed allocations need checking.
 	CleanupUnusedSourceDeltas(context, allocations, {});
+	RestoreCollation();
 	Release();
 }
 
@@ -744,6 +747,37 @@ void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context) 
 	lock_guard<mutex> guard(state_lock);
 	// Replace a held scope rather than keep it: a new scope re-adds overrides a user SET removed.
 	refresh_optimizers = make_uniq<ScopedDisabledOptimizers>(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+}
+
+void TransactionalMVLockState::RestoreCollationAtEnd(bool had_session_value, string previous,
+                                                     unordered_set<string> collations) {
+	lock_guard<mutex> guard(state_lock);
+	if (!restore_collation) {
+		restore_collation = true;
+		collation_had_session_value = had_session_value;
+		caller_collation = std::move(previous);
+	}
+	program_collations.insert(collations.begin(), collations.end());
+}
+
+void TransactionalMVLockState::RestoreCollation() {
+	lock_guard<mutex> guard(state_lock);
+	if (!restore_collation) {
+		return;
+	}
+	auto &settings = owner.config.user_settings;
+	auto index = DefaultCollationSetting::SettingIndex;
+	// Only a collation a refresh program switched to and did not switch back from; a later SET stays.
+	if (settings.IsSet(index) && program_collations.count(Settings::Get<DefaultCollationSetting>(owner))) {
+		OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");
+		if (collation_had_session_value) {
+			settings.SetUserSetting(index, Value(caller_collation));
+		} else {
+			settings.ClearSetting(index);
+		}
+	}
+	restore_collation = false;
+	program_collations.clear();
 }
 
 void TransactionalMVLockState::Release() {
