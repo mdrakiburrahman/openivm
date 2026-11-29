@@ -65,10 +65,12 @@ bool ExtractCountDistinctAggregate(const string &original_sql, const vector<stri
 bool ExtractFilteredGroupCount(const string &original_sql, const vector<string> &output_names,
                                FilteredGroupCountExtract &out);
 // table_columns returns a source table's column names; it resolves bare IN-subquery columns (#206).
-// plain_view_sql returns the query of a plain (not materialized) view, which is inlined.
-bool ExtractSemiAntiQuery(const string &original_sql, SemiAntiExtract &out,
-                          const std::function<vector<string>(const string &table)> &table_columns = nullptr,
-                          const std::function<string(const string &relation)> &plain_view_sql = nullptr);
+// plain_view_sql returns the query of a plain (not materialized) view, which is inlined, and sets
+// view_name to its qualified name; it returns empty for any other relation.
+bool ExtractSemiAntiQuery(
+    const string &original_sql, SemiAntiExtract &out,
+    const std::function<vector<string>(const string &table)> &table_columns = nullptr,
+    const std::function<string(const string &relation, string &view_name)> &plain_view_sql = nullptr);
 
 } // namespace duckdb
 

@@ -173,7 +173,8 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
                                 const string &left_last_update, const string &right_last_update,
                                 const string &catalog_prefix = "", bool null_aware = false,
                                 const string &null_aware_left_col = "", const string &null_aware_right_expr = "",
-                                bool distinct_output = false, const string &right_stats_table = "");
+                                bool distinct_output = false, const string &right_stats_table = "",
+                                bool single_action_merge = false, bool has_right_delta = true);
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
@@ -197,13 +198,24 @@ vector<string> SemiAntiInputSourceNames(const string &input);
 vector<string> SemiAntiInputColumns(const string &input);
 // The derived input reading each leaf from its resolved current relation.
 string RenderSemiAntiInput(const string &input, const vector<SemiAntiInputSource> &sources);
+// Restricts a non-linear input to the rows whose key is among values (a SQL list), and NULL keys
+// when with_null: each leaf with a column equated to the key keeps only rows with that column in it.
+struct SemiAntiInputScope {
+	vector<string> leaf_cols;
+	string values;
+	bool with_null = false;
+};
+// Per leaf, the column equated with the input's column key_col, or empty; all empty when the input's
+// rows can change across keys (see SemiAntiScopeAnalysis).
+vector<string> SemiAntiInputScopeColumns(const string &input, const string &key_col);
 // The signed delta of a derived input with columns cols, openivm_multiplicity and openivm_timestamp
 // (= last_update); empty when no leaf changed. A linear input gets one telescoping term per changed
 // leaf; a non-linear one diffs its current rows against old_rows (SELECT <cols>, -<count>), or when
 // that is empty against the input over the leaves' states before their deltas.
 string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
                                const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
-                               const string &old_rows = "", const string &catalog_prefix = "");
+                               const string &old_rows = "", const string &catalog_prefix = "",
+                               const SemiAntiInputScope *scope = nullptr);
 // The right side's row and NULL-key counts of an uncorrelated NOT IN (SemiAntiRightStatsTable).
 string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
                                         const string &right_alias, const string &right_filter,

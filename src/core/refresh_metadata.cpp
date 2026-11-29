@@ -1564,36 +1564,44 @@ RefreshMetadata::DeltaChangeStats RefreshMetadata::GetStandardDeltaChangeStats(c
 vector<RefreshMetadata::DeltaChangeStats>
 RefreshMetadata::GetStandardDeltaChangeStats(const vector<pair<string, string>> &deltas_and_watermarks) {
 	vector<DeltaChangeStats> stats(deltas_and_watermarks.size());
-	vector<string> counts;
-	for (auto &delta : deltas_and_watermarks) {
-		if (delta.second.empty()) {
-			continue;
-		}
-		counts.push_back("(SELECT [COUNT(*), COALESCE(SUM(CASE WHEN " + string(openivm::MULTIPLICITY_COL) +
-		                 " < 0 THEN 1 ELSE 0 END), 0)] FROM " + delta.first + " WHERE " +
-		                 string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(delta.second) +
-		                 "'::TIMESTAMP)");
-	}
-	unique_ptr<QueryResult> result;
-	if (counts.size() > 1) {
-		result = con.Query("SELECT " + StringUtil::Join(counts, ", "));
-	}
-	idx_t column = 0;
+	// One aggregate over the UNION ALL of the pending rows, keyed by position: it plans far faster than
+	// a scalar subquery per delta, which matters for views over many sources.
+	vector<string> pending;
 	for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
 		auto &delta = deltas_and_watermarks[i];
 		if (delta.second.empty()) {
 			continue;
 		}
-		if (!result || result->HasError() || result->RowCount() != 1) {
+		pending.push_back("SELECT " + std::to_string(i) + "::BIGINT AS i, " + string(openivm::MULTIPLICITY_COL) +
+		                  " AS m FROM " + delta.first + " WHERE " + string(openivm::TIMESTAMP_COL) + " >= '" +
+		                  SqlUtils::EscapeValue(delta.second) + "'::TIMESTAMP");
+	}
+	auto result = pending.size() > 1
+	                  ? con.Query("SELECT i, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE m < 0)::BIGINT FROM (" +
+	                              StringUtil::Join(pending, "\nUNION ALL\n") + ") GROUP BY i")
+	                  : nullptr;
+	vector<bool> answered(deltas_and_watermarks.size(), false);
+	if (result && !result->HasError()) {
+		// A delta without pending rows has no group.
+		for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
+			if (!deltas_and_watermarks[i].second.empty()) {
+				stats[i].ok = true;
+				answered[i] = true;
+			}
+		}
+		auto &collection = result->Collection();
+		for (idx_t row = 0; row < collection.Count(); row++) {
+			auto index = collection.GetValue(0, row).GetValue<int64_t>();
+			stats[index].total = collection.GetValue(1, row).GetValue<int64_t>();
+			stats[index].deletes = collection.GetValue(2, row).GetValue<int64_t>();
+		}
+	}
+	for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
+		auto &delta = deltas_and_watermarks[i];
+		if (!delta.second.empty() && !answered[i]) {
 			// One unreadable delta must not make the others unverified.
 			stats[i] = GetStandardDeltaChangeStats(delta.first, delta.second);
-			continue;
 		}
-		auto pair = result->Collection().GetValue(column++, 0);
-		auto &values = ListValue::GetChildren(pair);
-		stats[i].ok = true;
-		stats[i].total = values[0].GetValue<int64_t>();
-		stats[i].deletes = values[1].GetValue<int64_t>();
 	}
 	return stats;
 }
@@ -1613,6 +1621,31 @@ static string InformationSchemaRelationFilter(const string &catalog_name, const 
 vector<string> RefreshMetadata::GetTableColumns(const string &catalog_name, const string &schema_name,
                                                 const string &table_name) {
 	vector<string> columns;
+	// The catalog answers directly; information_schema.columns lists every column of every table first.
+	bool resolved = false;
+	try {
+		con.context->RunFunctionInTransaction([&]() {
+			QueryErrorContext error_context;
+			auto entry = Catalog::GetEntry(
+			    *con.context,
+			    SqlUtils::QualifyLookup(
+			        EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name)), error_context),
+			        Identifier(catalog_name.empty() ? INVALID_CATALOG : catalog_name),
+			        Identifier(schema_name.empty() ? INVALID_SCHEMA : schema_name)),
+			    OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+				for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+					columns.push_back(column.GetName().GetIdentifierName());
+				}
+				resolved = true;
+			}
+		});
+	} catch (std::exception &) {
+		columns.clear();
+	}
+	if (resolved) {
+		return columns;
+	}
 	auto result = con.Query("SELECT column_name FROM information_schema.columns WHERE " +
 	                        InformationSchemaRelationFilter(catalog_name, schema_name, table_name) +
 	                        " ORDER BY ordinal_position");
@@ -2315,6 +2348,8 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::SemiAnti
 	io.Str("left_table", m.left_table);
 	io.Bool("derived_left", m.derived_left, Presence::OPTIONAL);
 	io.Bool("left_nonlinear", m.left_nonlinear, Presence::OPTIONAL);
+	io.Str("left_scope_col", m.left_scope_col, Presence::OPTIONAL);
+	io.Arr("left_scope_cols", m.left_scope_cols, Presence::OPTIONAL);
 	io.Str("left_alias", m.left_alias);
 	io.Str("right_table", m.right_table);
 	io.Bool("derived_right", m.derived_right, Presence::OPTIONAL);

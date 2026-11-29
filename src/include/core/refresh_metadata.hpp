@@ -457,6 +457,10 @@ public:
 		string left_table;
 		bool derived_left = false;
 		bool left_nonlinear = false;
+		// A non-linear left input whose rows change only per value of left column left_scope_col:
+		// per leaf, the column equated with it (SemiAntiInputScopeColumns), or empty.
+		string left_scope_col;
+		vector<string> left_scope_cols;
 		string left_alias;
 		string right_table;
 		bool derived_right = false;

@@ -748,7 +748,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Refresh reads each semi/anti relation through its own delta. A plain view's changes are
 	// tracked on its base tables instead, so it is inlined as its query; a materialized view has
 	// its own delta.
-	auto plain_view_sql = [&](const string &relation) -> string {
+	auto plain_view_sql = [&](const string &relation, string &view_name) -> string {
 		vector<string> parts;
 		try {
 			parts = SqlUtils::ParseQualifiedIdentifier(qualify_source(relation));
@@ -775,6 +775,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    })) {
 			return "";
 		}
+		view_name = SqlUtils::FullName(parts[0], parts[1], parts[2]);
 		auto &view = entry->Cast<ViewCatalogEntry>();
 		auto sql = view.query->ToString();
 		if (!view.aliases.empty()) {
@@ -794,7 +795,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		for (auto *relation : {&semi_anti.left_table, &semi_anti.right_table}) {
 			bool derived = relation == &semi_anti.left_table ? semi_anti_extract.left_is_subquery
 			                                                 : semi_anti_extract.right_is_subquery;
-			semi_anti_extracted = semi_anti_extracted && (derived || plain_view_sql(*relation).empty());
+			string view_name;
+			semi_anti_extracted = semi_anti_extracted && (derived || plain_view_sql(*relation, view_name).empty());
 		}
 	}
 	if (semi_anti_extracted && semi_anti_extract.star_output) {
@@ -914,6 +916,15 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		auto right_shape =
 		    semi_anti.derived_right ? ClassifySemiAntiInput(semi_anti.right_table) : SemiAntiInputShape::LINEAR;
 		semi_anti.left_nonlinear = left_shape == SemiAntiInputShape::NONLINEAR;
+		// Prefer the semi/anti key; any left column whose value bounds where rows change will do.
+		for (idx_t i = 0; semi_anti.left_nonlinear && semi_anti.left_scope_col.empty() && i <= left_cols.size(); i++) {
+			auto &col = i == 0 ? semi_anti_extract.left_key_col : left_cols[i - 1].first;
+			auto columns = col.empty() ? vector<string>() : SemiAntiInputScopeColumns(semi_anti.left_table, col);
+			if (!columns.empty()) {
+				semi_anti.left_scope_col = col;
+				semi_anti.left_scope_cols = columns;
+			}
+		}
 		semi_anti.right_nonlinear = right_shape == SemiAntiInputShape::NONLINEAR;
 		if (!left_cols.empty() && left_shape != SemiAntiInputShape::UNSUPPORTED &&
 		    right_shape != SemiAntiInputShape::UNSUPPORTED) {

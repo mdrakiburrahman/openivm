@@ -154,65 +154,99 @@ static bool ReadsRelations(QueryNode &node) {
 	return reads;
 }
 
+// Every expression of a query node that can hold a subquery, modifiers included.
+static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+	    node, [&](unique_ptr<ParsedExpression> &expression) { callback(*expression); });
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	for (auto &expression : select.select_list) {
+		callback(*expression);
+	}
+	for (auto &expression : select.groups.group_expressions) {
+		callback(*expression);
+	}
+	for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+		if (*clause) {
+			callback(**clause);
+		}
+	}
+}
+
 // Replaces each plain DuckDB view a query reads, also in its expression subqueries, with the view's
-// query: refresh reads the deltas of the tables under it, which a view does not have.
-static void InlinePlainViews(unique_ptr<TableRef> &ref, const std::function<string(const string &)> &view_sql,
-                             idx_t depth);
+// query: refresh reads the deltas of the tables under it, which a view does not have. A chain of
+// views is inlined to its end; `expanding` holds the views on the current chain.
+struct PlainViewInliner {
+	const std::function<string(const string &relation, string &view_name)> &view_sql;
+	case_insensitive_set_t expanding;
 
-static void InlinePlainViews(QueryNode &node, const std::function<string(const string &)> &view_sql, idx_t depth = 0);
+	void Inline(ParsedExpression &expression) {
+		ParsedExpressionIterator::VisitExpressionClassMutable(
+		    expression, ExpressionClass::SUBQUERY,
+		    [&](ParsedExpression &subquery) { Inline(*subquery.Cast<SubqueryExpression>().Subquery()->node); });
+	}
 
-static void InlinePlainViews(ParsedExpression &expression, const std::function<string(const string &)> &view_sql,
-                             idx_t depth) {
-	ParsedExpressionIterator::VisitExpressionClassMutable(
-	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
-		    InlinePlainViews(*subquery.Cast<SubqueryExpression>().Subquery()->node, view_sql, depth);
-	    });
-}
-
-static void InlinePlainViews(QueryNode &node, const std::function<string(const string &)> &view_sql, idx_t depth) {
-	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-		for (auto &child : node.Cast<SetOperationNode>().children) {
-			InlinePlainViews(*child, view_sql, depth);
-		}
-	} else if (node.type == QueryNodeType::SELECT_NODE) {
-		auto &select = node.Cast<SelectNode>();
-		InlinePlainViews(select.from_table, view_sql, depth);
-		for (auto &expression : select.select_list) {
-			InlinePlainViews(*expression, view_sql, depth);
-		}
-		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
-			if (*clause) {
-				InlinePlainViews(**clause, view_sql, depth);
+	void Inline(QueryNode &node) {
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				Inline(*child);
 			}
+		} else if (node.type == QueryNodeType::SELECT_NODE) {
+			Inline(node.Cast<SelectNode>().from_table);
 		}
+		ForEachNodeExpression(node, [&](ParsedExpression &expression) { Inline(expression); });
 	}
-}
 
-static void InlinePlainViews(unique_ptr<TableRef> &ref, const std::function<string(const string &)> &view_sql,
-                             idx_t depth) {
-	if (ref->type == TableReferenceType::JOIN) {
-		auto &join = ref->Cast<JoinRef>();
-		InlinePlainViews(join.left, view_sql, depth);
-		InlinePlainViews(join.right, view_sql, depth);
-		if (join.condition) {
-			InlinePlainViews(*join.condition, view_sql, depth);
-		}
-	} else if (ref->type == TableReferenceType::SUBQUERY) {
-		InlinePlainViews(*ref->Cast<SubqueryRef>().subquery->node, view_sql, depth);
-	} else if (ref->type == TableReferenceType::BASE_TABLE && view_sql && depth < 16) {
-		string table;
-		string alias;
-		if (!ReadSource(*ref, table, alias)) {
+	void Inline(unique_ptr<TableRef> &ref) {
+		if (ref->type == TableReferenceType::JOIN) {
+			auto &join = ref->Cast<JoinRef>();
+			Inline(join.left);
+			Inline(join.right);
+			if (join.condition) {
+				Inline(*join.condition);
+			}
 			return;
 		}
-		auto sql = view_sql(table);
-		auto query = sql.empty() ? nullptr : SqlUtils::TryParseSelect(sql);
-		if (!query) {
+		if (ref->type == TableReferenceType::SUBQUERY) {
+			Inline(*ref->Cast<SubqueryRef>().subquery->node);
 			return;
 		}
-		InlinePlainViews(*query->node, view_sql, depth + 1);
-		ref = make_uniq<SubqueryRef>(std::move(query), Identifier(alias));
+		if (ref->type != TableReferenceType::BASE_TABLE || !view_sql) {
+			return;
+		}
+		auto &base = ref->Cast<BaseTableRef>();
+		auto relation = base.Copy();
+		relation->alias = Identifier();
+		relation->column_name_alias.clear();
+		string view_name;
+		auto sql = view_sql(relation->ToString(), view_name);
+		if (sql.empty()) {
+			return;
+		}
+		auto query = SqlUtils::TryParseSelect(sql);
+		if (!query || base.at_clause) {
+			throw BinderException("Cannot read plain view '%s' as a semi/anti input of a materialized view",
+			                      relation->ToString());
+		}
+		if (!expanding.insert(view_name).second) {
+			throw BinderException("Plain view '%s' reads itself", view_name);
+		}
+		Inline(*query->node);
+		expanding.erase(view_name);
+		auto alias = base.alias.empty() ? base.Table() : base.alias;
+		auto inlined = make_uniq<SubqueryRef>(std::move(query), alias);
+		inlined->column_name_alias = base.column_name_alias;
+		ref = std::move(inlined);
 	}
+};
+
+// Whether any expression of a SELECT (not its FROM tree) reads a relation through a subquery.
+static bool ExpressionsReadRelations(SelectNode &select) {
+	bool reads = false;
+	ForEachNodeExpression(select, [&](ParsedExpression &expression) { reads = reads || ReadsRelations(expression); });
+	return reads;
 }
 
 static void CollectAliases(TableRef &ref, case_insensitive_set_t &aliases) {
@@ -477,7 +511,7 @@ bool ExtractFilteredGroupCount(const string &sql, const vector<string> &output_n
 
 bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
                           const std::function<vector<string>(const string &table)> &table_columns,
-                          const std::function<string(const string &relation)> &plain_view_sql) {
+                          const std::function<string(const string &relation, string &view_name)> &plain_view_sql) {
 	auto &meta = out.meta;
 	auto statement = SqlUtils::TryParseSelect(sql);
 	auto select = statement ? AsSelect(*statement->node) : nullptr;
@@ -552,7 +586,7 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	}
 	meta.join_type = anti ? SemiAntiJoinType::ANTI : SemiAntiJoinType::SEMI;
 	meta.post_filter = StringUtil::Join(filters, " AND ");
-	InlinePlainViews(*select, plain_view_sql);
+	PlainViewInliner {plain_view_sql, {}}.Inline(*select);
 	bool right_limited = std::any_of(right->modifiers.begin(), right->modifiers.end(), [](const auto &modifier) {
 		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
 		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER;
@@ -560,8 +594,7 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	// A relation that is not one tracked table, a subquery over relations or a LIMIT makes an input
 	// derived: refresh then maintains it from the deltas of the relations under it (#225).
 	bool simple_right = ReadSource(*right->from_table, meta.right_table, meta.right_alias) && !right_limited &&
-	                    !(right->where_clause && ReadsRelations(*right->where_clause)) &&
-	                    !(!exists && ReadsRelations(*right->select_list[0]));
+	                    !ExpressionsReadRelations(*right);
 	bool simple_left = ReadSource(*select->from_table, meta.left_table, meta.left_alias) && !filter_reads_relations;
 	auto right_from = right->from_table->ToString();
 	Identifier right_name = simple_right ? right->from_table->Cast<BaseTableRef>().Table() : Identifier();

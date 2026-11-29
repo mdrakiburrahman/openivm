@@ -523,6 +523,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	};
 	auto context_start = profile_now();
+
 	QueryErrorContext error_context = QueryErrorContext();
 	unique_ptr<Connection> owned_connection;
 	if (!metadata_connection) {
@@ -1051,8 +1052,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	bool full_recompute_needs_cascade_delta = has_downstream || active_facts.force_view_delta_cascade;
 	bool use_full_recompute = refresh_plan.RequiresFullRecompute();
 	RefreshMetadata::SemiAntiAuxMeta semi_anti_meta;
+	// A precomputed delta activity comes from the empty-refresh probe, which found the aux state current.
 	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE && !active_facts.compile_only &&
-	    metadata.GetSemiAntiAuxMeta(view_name, semi_anti_meta) &&
+	    !precomputed_delta_activity && metadata.GetSemiAntiAuxMeta(view_name, semi_anti_meta) &&
 	    metadata.AuxStateNeedsRepair(view_name, internal_catalog_name, internal_schema_name)) {
 		semi_anti_aux_stale = true;
 		use_full_recompute = true;
@@ -1142,9 +1144,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	OPENIVM_DEBUG_PRINT("[UPSERT] has_left_join=%d has_full_outer=%d\n", has_left_join, has_full_outer);
 
 	auto fast_path_start = profile_now();
-	auto fast_paths = ResolveDeltaFastPathFlags(context, metadata, con, view_name, delta_table_names, view_catalog_name,
-	                                            view_schema_name, attached_db_catalog_name, attached_db_schema_name,
-	                                            refresh_delta_activity, &active_facts);
+	// The semi/anti upsert has no insert-only fast path; skip classifying the batch.
+	DeltaFastPathFlags fast_paths;
+	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE) {
+		fast_paths.active_delta_table_names = refresh_delta_activity && !active_facts.compile_only
+		                                          ? refresh_delta_activity->active_delta_table_names
+		                                          : delta_table_names;
+	} else {
+		fast_paths = ResolveDeltaFastPathFlags(context, metadata, con, view_name, delta_table_names, view_catalog_name,
+		                                       view_schema_name, attached_db_catalog_name, attached_db_schema_name,
+		                                       refresh_delta_activity, &active_facts);
+	}
 	add_profile_step("generate_refresh_sql.delta_fast_paths", fast_path_start,
 	                 "insert_only=" + string(fast_paths.insert_only ? "true" : "false") +
 	                     "; skip_agg_delete=" + string(fast_paths.skip_agg_delete ? "true" : "false") +
@@ -1612,20 +1622,23 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			RequireMaintainableSemiAntiLeft(metadata, aux_meta, view_name);
 			bool skip_empty = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
 			// Whether a leaf has rows to apply, from the delta activity this refresh already read.
+			// A compile-only program runs later, possibly in another transaction: every leaf may change.
 			auto leaf_changed = [&](const string &key) {
+				if (active_facts.compile_only) {
+					return true;
+				}
 				if (refresh_delta_activity) {
-					for (auto &source : refresh_delta_activity->sources) {
-						if (source.delta_table_name == key) {
-							return !source.ok || source.has_changes || source.requires_full_refresh;
-						}
-					}
+					auto &active = refresh_delta_activity->active_delta_table_names;
+					return refresh_delta_activity->requires_full_refresh ||
+					       std::find(active.begin(), active.end(), key) != active.end();
 				}
 				return HasPendingDeltaRows(metadata, con, view_name, key, view_catalog_name, view_schema_name);
 			};
 			// A derived input reads the deltas of its leaf relations; a leaf without pending rows
 			// contributes nothing. The aux state is known to be current (semi_anti_aux_stale).
 			auto resolve_input = [&](const string &input, bool derived, bool nonlinear, const vector<string> &cols,
-			                         const string &old_rows) {
+			                         string old_rows, const vector<string> &scope_cols = {},
+			                         const string &scope_col = "") {
 				if (!derived) {
 					return resolve(input);
 				}
@@ -1645,17 +1658,63 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					result.last_update = result.last_update.empty() ? leaf_input.last_update : result.last_update;
 				}
 				result.table_sql = RenderSemiAntiInput(input, leaves);
-				result.delta_sql = BuildSemiAntiInputDelta(input, cols, leaves, result.last_update, !nonlinear,
-				                                           old_rows, internal_catalog_prefix);
+				// A key-scoped non-linear input is diffed only over the keys its changed leaves carry.
+				SemiAntiInputScope scope;
+				bool scoped = nonlinear && !active_facts.compile_only && scope_cols.size() == leaves.size() &&
+				              !result.last_update.empty();
+				vector<string> key_reads;
+				for (idx_t i = 0; scoped && i < leaves.size(); i++) {
+					if (leaves[i].last_update.empty()) {
+						continue;
+					}
+					scoped = !scope_cols[i].empty();
+					key_reads.push_back("SELECT " + SqlUtils::QuoteIdentifier(scope_cols[i]) + " AS k FROM " +
+					                    leaves[i].delta_sql + " WHERE " + string(openivm::TIMESTAMP_COL) + " >= '" +
+					                    SqlUtils::EscapeValue(leaves[i].last_update) + "'::TIMESTAMP");
+				}
+				static constexpr idx_t MAX_SCOPED_KEYS = 1000;
+				auto keys = scoped ? con.Query("SELECT DISTINCT k FROM (" + StringUtil::Join(key_reads, " UNION ALL ") +
+				                               ") LIMIT " + std::to_string(MAX_SCOPED_KEYS + 1))
+				                   : nullptr;
+				if (keys && !keys->HasError() && keys->RowCount() <= MAX_SCOPED_KEYS) {
+					vector<string> values;
+					for (idx_t row = 0; row < keys->RowCount(); row++) {
+						auto value = keys->Collection().GetValue(0, row);
+						if (value.IsNull()) {
+							scope.with_null = true;
+						} else {
+							values.push_back(value.ToSQLString());
+						}
+					}
+					scope.leaf_cols = scope_cols;
+					scope.values = values.empty() ? "NULL" : StringUtil::Join(values, ", ");
+					auto key = SqlUtils::QuoteIdentifier(scope_col);
+					old_rows += " WHERE " + key + " IN (" + scope.values + ")" +
+					            (scope.with_null ? " OR " + key + " IS NULL" : "");
+					OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Left input scoped to %zu keys\n", values.size());
+				}
+				result.delta_sql =
+				    BuildSemiAntiInputDelta(input, cols, leaves, result.last_update, !nonlinear, old_rows,
+				                            internal_catalog_prefix, scope.leaf_cols.empty() ? nullptr : &scope);
 				return result;
 			};
 			auto left_input =
 			    resolve_input(aux_meta.left_table, aux_meta.derived_left, aux_meta.left_nonlinear, aux_meta.left_cols,
 			                  "SELECT " + SqlUtils::JoinQuotedColumns(aux_meta.left_cols) + ", -_left_count FROM " +
-			                      aux_table_sql(aux_meta.aux_table));
+			                      aux_table_sql(aux_meta.aux_table),
+			                  aux_meta.left_scope_cols, aux_meta.left_scope_col);
 			auto right_cols = aux_meta.derived_right ? SemiAntiInputColumns(aux_meta.right_table) : vector<string>();
 			auto right_input =
 			    resolve_input(aux_meta.right_table, aux_meta.derived_right, aux_meta.right_nonlinear, right_cols, "");
+			// A plain source's delta is skipped like a derived input's leaf when it has no pending rows.
+			auto plain_changed = [&](const string &table, bool derived) {
+				return derived || !skip_empty || leaf_changed(aux_source_key(table));
+			};
+			bool has_right_delta =
+			    !right_input.delta_sql.empty() && plain_changed(aux_meta.right_table, aux_meta.derived_right);
+			if (!plain_changed(aux_meta.left_table, aux_meta.derived_left)) {
+				left_input.last_update.clear();
+			}
 			if (right_input.delta_sql.empty()) {
 				// No right leaf changed: an empty delta over the input's columns.
 				right_input.last_update = "epoch";
@@ -1675,7 +1734,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    aux_meta.right_filter, aux_meta.left_cols, aux_meta.left_exprs, aux_meta.output_cols, left_delta,
 			    right_input.delta_sql, left_ts, right_input.last_update, internal_catalog_prefix, aux_meta.null_aware,
 			    aux_meta.null_aware_left_col, aux_meta.null_aware_right_expr, aux_meta.distinct_output,
-			    RefreshMetadata::SemiAntiRightStatsTable(aux_meta));
+			    RefreshMetadata::SemiAntiRightStatsTable(aux_meta), target_is_ducklake, has_right_delta);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: SEMI_ANTI_RECOMPUTE (%s, %zu left cols)\n",
 			                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(aux_meta.join_type)],
 			                    aux_meta.left_cols.size());
@@ -2013,6 +2072,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string delete_from_delta_table_query;
 	string update_timestamp_query;
 	string snapshot_update_query;
+	// A native refresh advances every source's watermark in one statement: one statement per source
+	// costs as much as a small refresh when a view reads many sources.
+	bool batch_watermarks = !cross_system && !active_facts.compile_only &&
+	                        active_facts.target_dialect == SqlDialect::DUCKDB &&
+	                        StringUtil::CIEquals(metadata_location.catalog_type, "duckdb");
+	vector<string> watermark_rows;
 	OPENIVM_DEBUG_PRINT("[UPSERT] Building refresh metadata for %zu sources from one metadata snapshot\n",
 	                    delta_sources.size());
 	for (auto &source : delta_sources) {
@@ -2040,14 +2105,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		string delta_schema_name = source.delta_schema_name.empty() ? schema_name : source.delta_schema_name;
 		string resolved = catalog_name.empty() ? SqlUtils::QuoteIdentifier(physical_name)
 		                                       : SqlUtils::FullName(catalog_name, delta_schema_name, physical_name);
-		update_timestamp_query += "UPDATE " + delta_metadata_table +
-		                          " SET last_update = COALESCE("
-		                          "(SELECT MAX(" +
-		                          string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' FROM " + resolved +
-		                          "), " + string(openivm::UTC_NOW_SQL) +
-		                          "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE view_name = '" +
-		                          SqlUtils::EscapeValue(view_name) + "' AND table_name = '" +
-		                          SqlUtils::EscapeValue(dt) + "';\n";
+		if (batch_watermarks) {
+			// Each row names its source, so UNION keeps them all.
+			watermark_rows.push_back("SELECT '" + SqlUtils::EscapeValue(dt) + "' AS table_name, MAX(" +
+			                         string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' AS next FROM " +
+			                         resolved);
+		} else {
+			update_timestamp_query += "UPDATE " + delta_metadata_table +
+			                          " SET last_update = COALESCE("
+			                          "(SELECT MAX(" +
+			                          string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' FROM " + resolved +
+			                          "), " + string(openivm::UTC_NOW_SQL) +
+			                          "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE view_name = '" +
+			                          SqlUtils::EscapeValue(view_name) + "' AND table_name = '" +
+			                          SqlUtils::EscapeValue(dt) + "';\n";
+		}
 		// Native inputs to a transactional DuckLake refresh need cleanup too;
 		// the helper defers those writes until the data and watermarks commit.
 		if (!cross_system || split_native_metadata || deferred_cleanup) {
@@ -2055,6 +2127,13 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    resolved, dt, delta_metadata_table, deferred_cleanup, delta_metadata_tables, catalog_name, schema_name,
 			    cleanup_data_catalog, active_facts.target_dialect == SqlDialect::DUCKDB);
 		}
+	}
+	if (!watermark_rows.empty()) {
+		update_timestamp_query =
+		    "UPDATE " + delta_metadata_table + " AS openivm_m SET last_update = COALESCE(w.next, " +
+		    string(openivm::UTC_NOW_SQL) + "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " FROM (" +
+		    StringUtil::Join(watermark_rows, " UNION ") + ") w WHERE openivm_m.view_name = '" +
+		    SqlUtils::EscapeValue(view_name) + "' AND openivm_m.table_name = w.table_name;\n" + update_timestamp_query;
 	}
 	if (!publication_query.empty()) {
 		vector<string> scope_columns = window_publication_keys;
