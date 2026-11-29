@@ -517,34 +517,70 @@ struct FilteringJoinVariant {
 	bool row_local_view = false;
 };
 
-// Rewrites the variant for one delta occurrence, with DELTA_PROBE still in place.
-// False when no superset can be derived, so the caller diffs the current view.
+// Whether the view may contain a SEMI/ANTI/MARK join; a false positive only costs a parse.
+static bool MayHaveFilteringJoin(const string &sql) {
+	auto lower = StringUtil::Lower(sql);
+	return StringUtil::Contains(lower, "semi join") || StringUtil::Contains(lower, "anti join") ||
+	       StringUtil::Contains(lower, "(type mark)");
+}
+
+// Makes every `(SELECT * FROM DELTA_PROBE)` read the delta rows instead.
+static void ReplaceDeltaProbe(QueryNode &node, TableRef &delta) {
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node,
+	    [&](unique_ptr<ParsedExpression> &expression) {
+		    ParsedExpressionIterator::VisitExpressionClassMutable(
+		        *expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
+			        ReplaceDeltaProbe(*subquery.Cast<SubqueryExpression>().Subquery()->node, delta);
+		        });
+	    },
+	    [&](TableRef &ref) {
+		    if (ref.type != TableReferenceType::SUBQUERY) {
+			    return;
+		    }
+		    auto &probe = *ref.Cast<SubqueryRef>().subquery->node;
+		    if (probe.type != QueryNodeType::SELECT_NODE) {
+			    return;
+		    }
+		    auto &from = probe.Cast<SelectNode>().from_table;
+		    if (from && from->type == TableReferenceType::BASE_TABLE &&
+		        from->Cast<BaseTableRef>().GetQualifiedName().Schema().GetIdentifierName().empty() &&
+		        from->Cast<BaseTableRef>().Table().GetIdentifierName() == DELTA_PROBE) {
+			    from = delta.Copy();
+		    }
+	    });
+}
+
+// Rewrites the variant for one delta occurrence, given with DELTA_PROBE in place of the delta, and
+// substitutes the delta rows in the parsed query. False when no superset can be derived, so the
+// caller diffs the current view.
 static bool RewriteFilteringJoinsForAffectedGroups(ClientContext &context, string &variant_sql,
-                                                   FilteringJoinVariant &result) {
-	auto lower = StringUtil::Lower(variant_sql);
-	if (!StringUtil::Contains(lower, "semi join") && !StringUtil::Contains(lower, "anti join") &&
-	    !StringUtil::Contains(lower, "(type mark)")) {
-		return true;
-	}
+                                                   const string &delta_rows_sql, FilteringJoinVariant &result) {
 	auto parser = Parser::GetBuiltinParser();
+	auto delta_parser = Parser::GetBuiltinParser();
 	try {
 		parser.ParseQuery(variant_sql);
+		delta_parser.ParseQuery("SELECT * FROM " + delta_rows_sql);
 	} catch (const std::exception &) {
 		return false;
 	}
-	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT ||
+	    delta_parser.statements.size() != 1) {
 		return false;
 	}
+	auto &root = *parser.statements[0]->Cast<SelectStatement>().node;
 	FilteringJoinAffectedRewriter rewriter(context);
-	if (!rewriter.Rewrite(*parser.statements[0]->Cast<SelectStatement>().node, true)) {
+	if (!rewriter.Rewrite(root, true)) {
 		return false;
 	}
 	result.has_filtering_join = rewriter.has_filtering_join;
 	result.row_local_view = rewriter.row_local_view;
 	if (rewriter.changed) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote SEMI/ANTI/MARK joins over a delta for affected groups\n");
-		variant_sql = parser.statements[0]->ToString();
 	}
+	auto &delta_select = delta_parser.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>();
+	ReplaceDeltaProbe(root, *delta_select.from_table);
+	variant_sql = parser.statements[0]->ToString();
 	return true;
 }
 
@@ -1879,22 +1915,29 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 
 		// Replace one scan at a time, including each arm of a self-join. Source
 		// references have already been catalog-qualified, including legacy SQL.
-		string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
-		auto filtered_variants = SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, probe);
+		vector<string> filtered_variants;
 		// Old tuples through SEMI/ANTI/MARK joins can need deleted rows of the other sources, as
 		// for inner joins; widening is sound only when every input below the root is row-local.
 		vector<bool> widen_deleted;
-		for (auto &variant : filtered_variants) {
+		if (!MayHaveFilteringJoin(affected_view_query_sql)) {
+			filtered_variants =
+			    SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, delta_subselect);
+			widen_deleted.assign(filtered_variants.size(), include_deleted_join_rows);
+		} else {
+			string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
+			filtered_variants = SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, probe);
+		}
+		for (idx_t occurrence = widen_deleted.size(); occurrence < filtered_variants.size(); occurrence++) {
 			FilteringJoinVariant filtering;
 			// Decided per refresh: only sources with pending deltas get a variant, so the stored
 			// group_recompute_affected_mode stays source_delta.
-			if (!RewriteFilteringJoinsForAffectedGroups(context, variant, filtering)) {
+			if (!RewriteFilteringJoinsForAffectedGroups(context, filtered_variants[occurrence], delta_subselect,
+			                                            filtering)) {
 				OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; no affected-row "
 				                    "superset through a SEMI/ANTI/MARK join\n");
 				return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns,
 				                                         catalog_prefix, emit_cascade_delta);
 			}
-			variant = StringUtil::Replace(variant, DELTA_PROBE, delta_subselect);
 			widen_deleted.push_back(include_deleted_join_rows ||
 			                        (has_source_deletes && filtering.has_filtering_join && filtering.row_local_view &&
 			                         EstimateGroupRecomputeAffectedVariants(delta_table_specs) > 1));
