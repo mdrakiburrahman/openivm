@@ -2251,3 +2251,43 @@ WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'recovered_window_mv');
 ----
 true
+
+# The recovered proof also follows an IN subquery whose marker reaches its filter through
+# the projections of the stored query.
+statement ok
+CREATE VIEW recovered_in_expected AS
+    SELECT s.id, s.k, s.v, row_number() OVER (PARTITION BY s.k ORDER BY s.v, s.id) AS rn
+    FROM recovered_window_src s WHERE s.k IN (SELECT k FROM recovered_window_dim WHERE w > 1);
+CREATE MATERIALIZED VIEW recovered_in_mv AS SELECT * FROM recovered_in_expected;
+UPDATE openivm_views SET group_columns = 'k=k', lineage_json = NULL WHERE view_sql_name = 'recovered_in_mv';
+
+statement ok
+INSERT INTO recovered_window_src VALUES (300, 4, 1), (301, 2, 9);
+DELETE FROM recovered_window_src WHERE id = 301;
+UPDATE recovered_window_dim SET w = 0 WHERE k = 3;
+INSERT INTO recovered_window_dim VALUES (NULL, 50);
+
+statement ok
+PRAGMA refresh('recovered_in_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM recovered_in_mv EXCEPT ALL FROM recovered_in_expected)
+    UNION ALL
+    (FROM recovered_in_expected EXCEPT ALL FROM recovered_in_mv)
+);
+----
+0
+
+query I
+SELECT lineage_json LIKE '%"proven_columns":["k"]%' AND contains(group_columns, '"recovered":"true"')
+FROM openivm_views WHERE view_sql_name = 'recovered_in_mv';
+----
+true
+
+query I
+SELECT bool_or(contains(sql, 'openivm_changed_partitions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
+FROM openivm_compile_with_facts('recovered_in_mv', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true

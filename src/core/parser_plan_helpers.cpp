@@ -2896,19 +2896,33 @@ static bool MarkFilteredDirectlyAbove(const LogicalComparisonJoin &join, const C
 			return std::any_of(children.begin(), children.end(),
 			                   [&](const unique_ptr<Expression> &child) { return requires_mark(*child); });
 		}
-		return expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-		       expr.Cast<BoundColumnRefExpression>().Depth() == 0 &&
-		       expr.Cast<BoundColumnRefExpression>().Binding() == mark;
-	};
-	for (const auto &node : facts.plan_nodes_post_order) {
-		auto &op = *node.plan_node;
-		if (op.type == LogicalOperatorType::LOGICAL_FILTER && op.children.size() == 1 &&
-		    op.children[0].get() == &join) {
-			return std::any_of(op.expressions.begin(), op.expressions.end(),
-			                   [&](const unique_ptr<Expression> &expr) { return requires_mark(*expr); });
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    expr.Cast<BoundColumnRefExpression>().Depth() != 0) {
+			return false;
 		}
+		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		return ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) && binding == mark;
+	};
+	auto parent_of = [&](const LogicalOperator &child) -> LogicalOperator * {
+		for (const auto &node : facts.plan_nodes_post_order) {
+			for (auto &candidate : node.plan_node->children) {
+				if (candidate.get() == &child) {
+					return node.plan_node;
+				}
+			}
+		}
+		return nullptr;
+	};
+	// Projections can carry the marker to the filter; no other operator may see it first.
+	const LogicalOperator *current = &join;
+	auto *parent = parent_of(*current);
+	while (parent && parent->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		current = parent;
+		parent = parent_of(*current);
 	}
-	return false;
+	return parent && parent->type == LogicalOperatorType::LOGICAL_FILTER &&
+	       std::any_of(parent->expressions.begin(), parent->expressions.end(),
+	                   [&](const unique_ptr<Expression> &expr) { return requires_mark(*expr); });
 }
 
 static void CollectWindowJoinEdges(LogicalComparisonJoin &join, const CreateMVPlanFacts &facts,
