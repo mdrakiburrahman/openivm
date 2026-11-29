@@ -1041,7 +1041,7 @@ INSERT INTO wc_${key}_last VALUES (7,1,4),(8,1,2);
 statement error
 CREATE MATERIALIZED VIEW wc_${key}_last_star_mv AS SELECT *,SUM(x) OVER (PARTITION BY ${key} ORDER BY d NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) s FROM wc_${key}_last;
 ----
-reserved OpenIVM column '${key}'
+Materialized-view output uses reserved OpenIVM column 'openivm_
 
 # Aliased, the internal-looking source key still partitions the window like any other column.
 statement ok
