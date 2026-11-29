@@ -3497,6 +3497,265 @@ SELECT COUNT(*) FROM ((SELECT ca.v, s.sj, COUNT(*) AS n FROM ca LEFT JOIN (SELEC
 ----
 0
 
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins)
+
+statement ok
+CREATE TABLE sa(id INT, k INT);
+
+statement ok
+CREATE TABLE sb(k INT, x INT);
+
+statement ok
+CREATE TABLE sc(id INT, v INT);
+
+statement ok
+INSERT INTO sa VALUES (1, 1), (2, 2), (3, 3);
+
+statement ok
+INSERT INTO sb VALUES (2, 20);
+
+statement ok
+INSERT INTO sc VALUES (1, 5), (2, 6), (3, 7);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scalar_distinct AS SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scalar_distinct2 AS SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_in_key AS SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_scalar_key AS SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_scalar_distinct', 'mv_scalar_distinct2', 'mv_in_key', 'mv_scalar_key') ORDER BY 1;
+----
+mv_in_key	6
+mv_scalar_distinct	6
+mv_scalar_distinct2	6
+mv_scalar_key	6
+
+statement ok
+INSERT INTO sb VALUES (1, 10), (3, 30);
+
+statement ok
+INSERT INTO sc VALUES (3, 9), (4, 1);
+
+statement ok
+UPDATE sa SET k = 1 WHERE id = 2;
+
+statement ok
+DELETE FROM sb WHERE k = 2;
+
+statement ok
+INSERT INTO sa VALUES (4, 3);
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct');
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct2');
+
+statement ok
+PRAGMA refresh('mv_in_key');
+
+statement ok
+PRAGMA refresh('mv_scalar_key');
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_scalar_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct EXCEPT ALL (SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_scalar_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_scalar_distinct2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct2 EXCEPT ALL (SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_scalar_distinct2
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct2);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_in_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_in_key EXCEPT ALL (SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_in_key
+query I
+SELECT COUNT(*) FROM ((SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_in_key);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: mv_scalar_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_key EXCEPT ALL (SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), first matches gained while another is lost: query minus mv_scalar_key
+query I
+SELECT COUNT(*) FROM ((SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_scalar_key);
+----
+0
+
+statement ok
+DELETE FROM sb WHERE k IN (1, 3);
+
+statement ok
+UPDATE sc SET v = v + 1 WHERE id = 1;
+
+statement ok
+INSERT INTO sb VALUES (4, 40);
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct');
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct2');
+
+statement ok
+PRAGMA refresh('mv_in_key');
+
+statement ok
+PRAGMA refresh('mv_scalar_key');
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_scalar_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct EXCEPT ALL (SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_scalar_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_scalar_distinct2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct2 EXCEPT ALL (SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_scalar_distinct2
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct2);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_in_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_in_key EXCEPT ALL (SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_in_key
+query I
+SELECT COUNT(*) FROM ((SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_in_key);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: mv_scalar_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_key EXCEPT ALL (SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), last matches lost: query minus mv_scalar_key
+query I
+SELECT COUNT(*) FROM ((SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_scalar_key);
+----
+0
+
+statement ok
+INSERT INTO sb VALUES (3, 31), (NULL, 1);
+
+statement ok
+UPDATE sa SET k = NULL WHERE id = 1;
+
+statement ok
+DELETE FROM sc WHERE id = 4;
+
+statement ok
+INSERT INTO sc VALUES (5, 1);
+
+statement ok
+INSERT INTO sa VALUES (5, 3);
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct');
+
+statement ok
+PRAGMA refresh('mv_scalar_distinct2');
+
+statement ok
+PRAGMA refresh('mv_in_key');
+
+statement ok
+PRAGMA refresh('mv_scalar_key');
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_scalar_distinct minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct EXCEPT ALL (SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_scalar_distinct
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_scalar_distinct2 minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_distinct2 EXCEPT ALL (SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_scalar_distinct2
+query I
+SELECT COUNT(*) FROM ((SELECT DISTINCT sc.v, (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g FROM sc) EXCEPT ALL SELECT * FROM mv_scalar_distinct2);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_in_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_in_key EXCEPT ALL (SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_in_key
+query I
+SELECT COUNT(*) FROM ((SELECT sc.id IN (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_in_key);
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: mv_scalar_key minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_scalar_key EXCEPT ALL (SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1));
+----
+0
+
+# A scalar or IN subquery over a LEFT JOIN in the group key (LPTS decorrelates it into joins), mixed batch: query minus mv_scalar_key
+query I
+SELECT COUNT(*) FROM ((SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k WHERE sa.id = sc.id) AS g, COUNT(*) AS n FROM sc GROUP BY 1) EXCEPT ALL SELECT * FROM mv_scalar_key);
+----
+0
+
 # DuckLake sources: the issue repro and a star chain.
 statement ok
 INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
