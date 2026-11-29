@@ -159,8 +159,6 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to);
 string SparkPortableRefreshSQL(string sql);
 string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col);
 bool IsEmptyDeltaPlan(LogicalOperator *op);
-// Scan count per scanned relation (catalog-qualified table, or table function name) in a logical plan.
-case_insensitive_map_t<idx_t> CountPlanScans(LogicalOperator &op);
 string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &column_names,
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,

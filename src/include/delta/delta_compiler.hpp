@@ -15,6 +15,9 @@ struct DeltaCompileContext {
 	Connection &metadata_con;
 	const string &view;
 	const DeltaViewModel &model;
+	// Sources whose FK declarations were read and found empty during this compile, so nested join compiles skip
+	// re-reading them.
+	case_insensitive_set_t sources_without_fk_declarations;
 };
 
 class DeltaCompiler {
