@@ -2822,9 +2822,9 @@ static bool IsLosslessIntegerJoinKey(const Expression &key, const CreateMVPlanFa
 
 // Edges of one comparison between the two inputs of a join. comparison_join is false for an
 // equality filtered over a cross product, which behaves like an INNER comparison join.
-static void CollectWindowConditionEdges(const Expression &left_expr, const Expression &right_expr,
-                                        ExpressionType comparison, JoinType join_type, bool comparison_join,
-                                        idx_t join_id, const CreateMVPlanFacts &facts,
+static void CollectWindowConditionEdges(Expression &left_expr, Expression &right_expr, ExpressionType comparison,
+                                        JoinType join_type, bool comparison_join, idx_t join_id,
+                                        const CreateMVPlanFacts &facts,
                                         const unordered_set<string> &null_extended_sources,
                                         vector<WindowEquivalenceEdge> &equivalence_edges,
                                         vector<WindowLookupEdge> &lookup_edges, bool allow_seed_normalization) {
@@ -2841,8 +2841,8 @@ static void CollectWindowConditionEdges(const Expression &left_expr, const Expre
 	}
 	string left_cast;
 	string right_cast;
-	auto *left = GetColumnRefThroughCasts(const_cast<Expression *>(&left_expr), &left_cast);
-	auto *right = GetColumnRefThroughCasts(const_cast<Expression *>(&right_expr), &right_cast);
+	auto *left = GetColumnRefThroughCasts(&left_expr, &left_cast);
+	auto *right = GetColumnRefThroughCasts(&right_expr, &right_cast);
 	if (!left || !right) {
 		return;
 	}
@@ -2943,10 +2943,10 @@ static void CollectCrossProductFilterEdges(const CreateMVPlanFacts &facts,
                                            const unordered_set<string> &null_extended_sources,
                                            vector<WindowEquivalenceEdge> &equivalence_edges,
                                            vector<WindowLookupEdge> &lookup_edges) {
-	std::function<void(const Expression &, idx_t)> add_conjunct = [&](const Expression &expr, idx_t filter_id) {
+	std::function<void(Expression &, idx_t)> add_conjunct = [&](Expression &expr, idx_t filter_id) {
 		if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND &&
 		    expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
-			for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildrenMutable()) {
 				add_conjunct(*child, filter_id);
 			}
 			return;
@@ -2955,8 +2955,8 @@ static void CollectCrossProductFilterEdges(const CreateMVPlanFacts &facts,
 			return;
 		}
 		auto &comparison = expr.Cast<BoundFunctionExpression>();
-		CollectWindowConditionEdges(BoundComparisonExpression::Left(comparison),
-		                            BoundComparisonExpression::Right(comparison), expr.GetExpressionType(),
+		CollectWindowConditionEdges(*BoundComparisonExpression::LeftMutable(comparison),
+		                            *BoundComparisonExpression::RightMutable(comparison), expr.GetExpressionType(),
 		                            JoinType::INNER, false, filter_id, facts, null_extended_sources, equivalence_edges,
 		                            lookup_edges, false);
 	};
