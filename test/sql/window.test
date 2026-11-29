@@ -2291,3 +2291,80 @@ FROM openivm_compile_with_facts('recovered_in_mv', '{"target_dialect":"duckdb","
 WHERE stmt_kind = 'data';
 ----
 true
+
+# An exact integer cast of the window key, here narrowing, still proves the key.
+statement ok
+CREATE TABLE narrow_key_t (id INT, g INT, v INT);
+CREATE TABLE narrow_key_d (g INT, w INT);
+INSERT INTO narrow_key_t SELECT i, i % 9, i % 5 FROM range(90) r(i);
+INSERT INTO narrow_key_d SELECT i, i FROM range(8) r(i);
+CREATE VIEW narrow_key_expected AS
+    SELECT t.id, t.g::TINYINT AS g8, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM narrow_key_t t JOIN narrow_key_d d ON t.g = d.g;
+CREATE MATERIALIZED VIEW narrow_key_mv AS
+    SELECT t.id, t.g::TINYINT AS g8, d.w, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM narrow_key_t t JOIN narrow_key_d d ON t.g = d.g;
+
+query II
+SELECT type, lineage_json LIKE '%"proven_columns":["g8"]%' FROM openivm_views WHERE view_sql_name = 'narrow_key_mv';
+----
+5	true
+
+statement ok
+INSERT INTO narrow_key_t VALUES (100, 3, 0), (101, 8, 1), (102, 2, 4);
+DELETE FROM narrow_key_t WHERE id IN (4, 102);
+UPDATE narrow_key_t SET g = 6 WHERE id = 10;
+UPDATE narrow_key_d SET w = 70 WHERE g = 7;
+INSERT INTO narrow_key_d VALUES (8, 80);
+DELETE FROM narrow_key_d WHERE g = 1;
+
+query I
+SELECT bool_or(contains(sql, 'openivm_changed_partitions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
+FROM openivm_compile_with_facts('narrow_key_mv', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('narrow_key_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM narrow_key_mv EXCEPT ALL FROM narrow_key_expected)
+    UNION ALL
+    (FROM narrow_key_expected EXCEPT ALL FROM narrow_key_mv)
+);
+----
+0
+
+# A correlated EXISTS whose subquery table has an unrelated column named like the window
+# key. Scoping by that delta column (as main did) misses the partitions the subquery admits
+# or drops; the result diff keeps the view exact.
+statement ok
+CREATE TABLE exists_key_t (id INT, g INT, v INT);
+CREATE TABLE exists_key_d (k INT, g INT, w INT);
+INSERT INTO exists_key_t SELECT i, i % 7, (i * 13) % 101 FROM range(200) r(i);
+INSERT INTO exists_key_d VALUES (1, 100, 1), (2, 101, 2), (3, 102, 3);
+CREATE VIEW exists_key_expected AS
+    SELECT t.id, t.g, t.v, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM exists_key_t t WHERE EXISTS (SELECT 1 FROM exists_key_d d WHERE d.k = t.g);
+CREATE MATERIALIZED VIEW exists_key_mv AS SELECT * FROM exists_key_expected;
+
+statement ok
+INSERT INTO exists_key_d VALUES (5, 3, 9), (6, 200, 1);
+DELETE FROM exists_key_d WHERE k = 2;
+UPDATE exists_key_d SET k = 4 WHERE k = 3;
+INSERT INTO exists_key_t VALUES (1000, 5, 1), (1001, 1, 0);
+DELETE FROM exists_key_t WHERE id = 8;
+
+statement ok
+PRAGMA refresh('exists_key_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM exists_key_mv EXCEPT ALL FROM exists_key_expected)
+    UNION ALL
+    (FROM exists_key_expected EXCEPT ALL FROM exists_key_mv)
+);
+----
+0

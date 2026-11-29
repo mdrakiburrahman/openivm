@@ -3038,14 +3038,20 @@ static bool IsInjectiveTextCast(const LogicalType &from, const LogicalType &to) 
 	}
 }
 
-// The window key under an injective text cast of a stored output, or nullptr.
-static const Expression *InjectiveTextCastChild(const Expression &key, const CreateMVPlanFacts &facts) {
+// An integer cast either keeps the value exactly or fails, so every stored result names one input value.
+static bool IsExactIntegerCast(const LogicalType &from, const LogicalType &to) {
+	return from.IsIntegral() && to.IsIntegral() && !from.HasAlias() && !to.HasAlias();
+}
+
+// The window key under an injective cast of a stored output, or nullptr.
+static const Expression *InjectiveKeyCastChild(const Expression &key, const CreateMVPlanFacts &facts) {
 	if (!BoundCastExpression::IsCast(key)) {
 		return nullptr;
 	}
 	const auto &child = BoundCastExpression::Child(key.Cast<BoundFunctionExpression>());
-	return IsInjectiveTextCast(child.GetReturnType(), key.GetReturnType()) ? &WindowKeyExpression(child, facts)
-	                                                                       : nullptr;
+	const auto &from = child.GetReturnType();
+	const auto &to = key.GetReturnType();
+	return IsInjectiveTextCast(from, to) || IsExactIntegerCast(from, to) ? &WindowKeyExpression(child, facts) : nullptr;
 }
 
 static bool IsDirectWindowKey(const Expression &key, const CreateMVPlanFacts &facts, bool integral_only) {
@@ -3228,7 +3234,7 @@ static void CollectWindowPartitionRefs(LogicalWindow &window, const CreateMVPlan
 					auto entry = window_keys.find(output);
 					if (entry != window_keys.end() && entry->second && !equal_keys(*entry->second, key, input)) {
 						// A text form of the key still identifies the same partitions.
-						auto *window_key = InjectiveTextCastChild(*entry->second, facts);
+						auto *window_key = InjectiveKeyCastChild(*entry->second, facts);
 						if (!window_key || !equal_keys(*window_key, key, input)) {
 							entry->second = nullptr;
 						}
@@ -3933,14 +3939,18 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 		// A computed namesake may have produced no lineage. Check the projected
 		// key against every window, using the equalities at that window's input.
 		string output_cast;
+		bool cast_key = false;
 		if (!IsCommonWindowKey(facts, *key, equal_keys)) {
-			auto *window_key = InjectiveTextCastChild(*key, facts);
+			auto *window_key = InjectiveKeyCastChild(*key, facts);
 			if (!window_key || !IsCommonWindowKey(facts, *window_key, equal_keys)) {
 				continue;
 			}
-			// The output stores a text form of the window key, so changed keys are reported in that form.
-			output_cast = key->GetReturnType().ToString();
+			// Changed keys are reported in the stored text form. Integer keys compare exactly as they are.
+			if (key->GetReturnType().id() == LogicalTypeId::VARCHAR) {
+				output_cast = key->GetReturnType().ToString();
+			}
 			key = window_key;
+			cast_key = true;
 		}
 		const auto nullable_operand = [&](const WindowLineageOp &op) {
 			return StringUtil::CIEquals(op.output_col, entry.first) &&
@@ -3953,7 +3963,7 @@ bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector
 			}
 			continue;
 		}
-		if (!output_cast.empty() || !coalesce_candidates.count(entry.first) || preserved_source.empty()) {
+		if (cast_key || !coalesce_candidates.count(entry.first) || preserved_source.empty()) {
 			continue;
 		}
 		// For one preserved input, every alternative must be discoverable
