@@ -225,9 +225,11 @@ public:
 	// Schema of a view's backing, publication, auxiliary-state and MV delta tables when
 	// openivm_internal_schema placed them apart from the view; empty means the view's schema.
 	string GetInternalSchema(const string &view_name);
-	// The default_collation the view was created under, which its refreshes use (ScopedDefaultCollation);
-	// NULL for a view created before it was recorded, which keeps the refreshing session's collation.
+	// The default_collation the view was created under; NULL for a view created before it was recorded.
 	Value GetDefaultCollation(const string &view_name);
+	// The collation a refresh of the view plans and runs under (ScopedDefaultCollation): its creation collation, or
+	// for a view created before that was recorded, the refreshing session's (`caller`), even a session-only one.
+	Value GetRefreshCollation(const string &view_name, ClientContext &caller);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
 	// MV companions remain owned without consumers, across metadata locations and replay.

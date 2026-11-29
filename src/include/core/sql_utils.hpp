@@ -195,6 +195,8 @@ struct RowIdentity {
 	string KeySQL(const string &value, const LogicalType &type) const;
 	// ", key" per column that needs one, for GROUP BY and PARTITION BY lists; `prefix` qualifies the columns.
 	string GroupKeys(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "") const;
+	// ", key AS openivm_identity_<i>" per column that needs one, for set operations (EXCEPT ALL) over whole rows.
+	string SelectKeys(const vector<string> &columns, const vector<LogicalType> &types) const;
 	// " AND key(left.col) IS NOT DISTINCT FROM key(right.col)" per column that needs one.
 	string Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
 	             const string &right) const;

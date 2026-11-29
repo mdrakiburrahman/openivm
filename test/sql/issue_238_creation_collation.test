@@ -1703,3 +1703,151 @@ query I
 SELECT (FROM chk('b6', 'q6'));
 ----
 0
+
+# A legacy view also follows a caller's session-only collation: helper connections inherit the database
+# default (binary), but the refresh plans and runs under the refreshing session's NOCASE.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW l6 AS SELECT DISTINCT g FROM t;
+
+statement ok
+CREATE MATERIALIZED VIEW l1 AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM t GROUP BY g;
+
+statement ok
+RESET default_collation;
+
+statement ok
+UPDATE openivm_views SET default_collation = NULL WHERE view_sql_name IN ('l6', 'l1');
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+INSERT INTO t (id, g, v) VALUES (42, 'e', 42), (43, 'E', 43), (44, 'f', 44), (45, 'x', 45), (46, 'y', 46);
+
+statement ok
+UPDATE t SET g = 'F' WHERE id = 45;
+
+statement ok
+DELETE FROM t WHERE id = 46;
+
+statement ok
+PRAGMA refresh('l6');
+
+statement ok
+PRAGMA refresh('l1');
+
+query II
+SELECT (FROM chk('l6', 'q6')), (FROM chk('l1', 'q1'));
+----
+0	0
+
+statement ok
+RESET SESSION default_collation;
+
+# A full refresh emits the view's signed delta for consumers of its raw delta (compiled cascades) from a
+# whole-row diff of the old and new contents. The diff is byte-exact, so a case-only update of a NOCASE view
+# is emitted. The consumer rows below stand in for such a consumer and keep the delta rows readable.
+statement ok
+CREATE TABLE fr (id INT, g VARCHAR, v INT);
+
+statement ok
+INSERT INTO fr VALUES (1, 'A', 1), (2, 'a', 2), (3, 'b', 3);
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW fr_proj AS SELECT id, g, v FROM fr;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_full AS WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 1)
+    SELECT fr.id, fr.g, fr.v FROM fr, r;
+
+statement ok
+RESET default_collation;
+
+statement ok
+CREATE MATERIALIZED VIEW fr_down AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM fr_proj GROUP BY g;
+
+statement ok
+CREATE VIEW fr_down_q AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM fr GROUP BY g;
+
+statement ok
+INSERT INTO openivm_delta_tables (view_name, table_name, last_update)
+SELECT 'external_' || view_sql_name, 'openivm_delta_' || view_name, TIMESTAMP '2000-01-01' FROM openivm_views
+WHERE view_sql_name IN ('fr_proj', 'fr_full');
+
+statement ok
+UPDATE fr SET g = 'A' WHERE id = 2;
+
+statement ok
+UPDATE fr SET g = 'B', v = 30 WHERE id = 3;
+
+statement ok
+INSERT INTO fr VALUES (4, 'c', 4);
+
+statement ok
+UPDATE fr SET g = 'C' WHERE id = 4;
+
+statement ok
+DELETE FROM fr WHERE id = 1;
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+statement ok
+SET openivm_cascade_refresh = 'off';
+
+statement ok
+PRAGMA refresh('fr_proj');
+
+statement ok
+PRAGMA refresh('fr_full');
+
+statement ok
+RESET openivm_cascade_refresh;
+
+statement ok
+RESET openivm_refresh_mode;
+
+statement ok
+PRAGMA refresh('fr_down');
+
+statement ok
+SET default_collation = '';
+
+query TTIII
+SELECT d.g COLLATE c, hex(d.g), d.id, d.v, d.openivm_multiplicity FROM openivm_delta___openivm_mv_6d656d6f7279_6d61696e_66725f70726f6a_ d
+ORDER BY d.id, d.openivm_multiplicity, d.g COLLATE c;
+----
+A	41	1	1	-1
+a	61	2	2	-1
+A	41	2	2	1
+b	62	3	3	-1
+B	42	3	30	1
+C	43	4	4	1
+
+query TTIII
+SELECT d.g COLLATE c, hex(d.g), d.id, d.v, d.openivm_multiplicity FROM openivm_delta___openivm_mv_6d656d6f7279_6d61696e_66725f66756c6c_ d
+ORDER BY d.id, d.openivm_multiplicity, d.g COLLATE c;
+----
+A	41	1	1	-1
+a	61	2	2	-1
+A	41	2	2	1
+b	62	3	3	-1
+B	42	3	30	1
+C	43	4	4	1
+
+statement ok
+CREATE OR REPLACE TABLE fr_e AS FROM fr;
+
+query III
+SELECT (FROM chk('fr_proj', 'fr_e')), (FROM chk('fr_full', 'fr_e')), (FROM chk('fr_down', 'fr_down_q'));
+----
+0	0	0

@@ -116,6 +116,18 @@ string RowIdentity::GroupKeys(const vector<string> &columns, const vector<Logica
 	return keys;
 }
 
+string RowIdentity::SelectKeys(const vector<string> &columns, const vector<LogicalType> &types) const {
+	D_ASSERT(columns.size() == types.size());
+	string keys;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		auto key = KeySQL(SqlUtils::QuoteIdentifier(columns[i]), types[i]);
+		if (!key.empty()) {
+			keys += ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+		}
+	}
+	return keys;
+}
+
 string RowIdentity::Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
                           const string &right) const {
 	D_ASSERT(columns.size() == types.size());

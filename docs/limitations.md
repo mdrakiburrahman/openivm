@@ -250,7 +250,8 @@ other dialects.
   under the view's collation and then restores the caller's (through the internal, hidden
   session option `openivm_internal_restore_collation`, which rejects any other use); it is also
   restored if the transaction ends early. Views created by a release that did not record the collation
-  (NULL) keep refreshing under the session's current collation. Parts of the user-facing
+  (NULL) keep refreshing under the refreshing session's current collation, including one only
+  its session sets (`SET SESSION`). Parts of the user-facing
   view evaluated at read time (a HAVING predicate, an `ORDER BY ... LIMIT` wrapper) follow
   the reading session's collation, like any DuckDB view.
 

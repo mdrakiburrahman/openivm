@@ -263,7 +263,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	Connection exec_con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
 	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
-	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetDefaultCollation(vn));
+	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
 	TransactionalMVLockState::ShareMutationOwner(context, *exec_con.context);
 	RefreshMetadata::UseCatalog(context, exec_con, view_catalog_name);
 	bool tx_open = false;

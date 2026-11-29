@@ -570,7 +570,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	// Plan (and run any repair or probe queries) under the collation the view was created with. Without
 	// a helper connection the planning context is the caller's, whose own setting the scope restores.
-	auto creation_collation = metadata.GetDefaultCollation(view_name);
+	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
 	// The collation the program executes under; row-identity statements compare strings byte-wise beyond it.
@@ -1667,7 +1667,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto build_snapshot_companion = [&]() {
 		auto rows = BuildSignedRowLists(column_names);
 		string snapshot = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
-		string user_cols = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names));
+		// The diff compares whole rows: a case-only change under the view's collation is still a change.
+		string user_cols = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names)) +
+		                   row_identity.SelectKeys(column_names, column_types);
 		pre_companion = "CREATE OR REPLACE TEMP TABLE " + snapshot + " AS SELECT * FROM " + data_table + ";\n";
 		post_companion = BuildDeltaResetSQL(delta_view_name, delta_ts_filter) + "INSERT INTO " + delta_view_name +
 		                 " (" + rows.columns + ") SELECT " + rows.old_rows + " FROM (SELECT " + user_cols + " FROM " +

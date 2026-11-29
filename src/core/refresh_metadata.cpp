@@ -12,6 +12,7 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -1398,6 +1399,11 @@ string RefreshMetadata::GetInternalSchema(const string &view_name) {
 
 Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
 	return ReadOptionalViewValue(view_name, "default_collation");
+}
+
+Value RefreshMetadata::GetRefreshCollation(const string &view_name, ClientContext &caller) {
+	auto collation = GetDefaultCollation(view_name);
+	return collation.IsNull() ? Value(Settings::Get<DefaultCollationSetting>(caller)) : collation;
 }
 
 RefreshMetadata::StoredViewLocation RefreshMetadata::GetInternalLocation(const string &view_name,
