@@ -315,9 +315,10 @@ public:
 	static pair<string, string> ParseWindowColumn(const string &spec);
 	// recovered marks metadata a refresh rebuilt for a view created before it existed.
 	static string SerializeWindowColumns(const vector<string> &columns, optional<bool> requires_result_diff = {},
-	                                     bool recovered = false);
+	                                     bool recovered = false, const Value &creation_collation = Value());
 	vector<string> GetWindowPartitionColumns(const string &view_name, optional<bool> *requires_result_diff = nullptr,
 	                                         bool *recovered = nullptr);
+	Value GetWindowCreationCollation(const string &view_name);
 
 	// Get common window ORDER BY output/source mappings. Empty means the view
 	// predates this metadata or its window specifications do not share a simple key.

@@ -145,6 +145,10 @@ inline vector<string> ExtractJsonObjectsFromArray(const string &json, const stri
 	size_t object_start = string::npos;
 	for (pos++; pos < json.size(); pos++) {
 		char c = json[pos];
+		// Callers requesting a complete object array must reject scalar elements.
+		if (parsed_complete && depth == 0 && c != '{' && c != ']' && c != ',' && !StringUtil::CharacterIsSpace(c)) {
+			return objects;
+		}
 		if (in_string) {
 			if (escaped) {
 				escaped = false;

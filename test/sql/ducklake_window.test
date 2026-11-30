@@ -44,7 +44,7 @@ WHERE H_AMOUNT > 0;
 query I
 SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f686973746f72795f77696e646f77_';
 ----
-json:{"window_columns":["H_W_ID=H_W_ID"],"requires_result_diff":"false"}
+json:{"window_columns":["H_W_ID=H_W_ID"],"requires_result_diff":"false","creation_collation":""}
 
 query I
 SELECT (lineage_json LIKE '{"v":1,"items":[{"k":"window_partition"%')::INT FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f686973746f72795f77696e646f77_';
@@ -118,7 +118,7 @@ query I
 SELECT group_columns FROM openivm_views
 WHERE view_sql_name = 'mv_window_multi_scope' AND view_catalog = 'dl';
 ----
-json:{"window_columns":["w=w"],"requires_result_diff":"false"}
+json:{"window_columns":["w=w"],"requires_result_diff":"false","creation_collation":""}
 
 # Batch conflicting operations before a single refresh. The inserted GC row is
 # updated before refresh, while another GC row is updated and then deleted.
@@ -216,7 +216,7 @@ LEFT JOIN dl.window_join_codes c
 query I
 SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f77696e646f775f6a6f696e_';
 ----
-json:{"window_columns":["acct_id=acct_id"],"requires_result_diff":"false"}
+json:{"window_columns":["acct_id=acct_id"],"requires_result_diff":"false","creation_collation":""}
 
 statement ok
 SET openivm_files_path='__TEST_DIR__';
@@ -513,7 +513,7 @@ FROM dl.window_composite_src;
 query I
 SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f636f6d706f736974655f77696e646f77_';
 ----
-json:{"window_columns":["w_id=w_id","d_id=d_id"],"requires_result_diff":"false"}
+json:{"window_columns":["w_id=w_id","d_id=d_id"],"requires_result_diff":"false","creation_collation":""}
 
 statement ok
 INSERT INTO dl.window_composite_src VALUES
@@ -1039,7 +1039,7 @@ WHERE c.ca_id IS NOT NULL;
 query I
 SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f6163636f756e74735f6c696b65_';
 ----
-json:{"window_columns":["account_id=ca_id"],"requires_result_diff":"false"}
+json:{"window_columns":["account_id=ca_id"],"requires_result_diff":"false","creation_collation":""}
 
 statement ok
 INSERT INTO dl.accounts_tax_src VALUES
@@ -1402,7 +1402,7 @@ FROM dl.window_upstream_base;
 query I
 SELECT group_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f77696e646f775f757073747265616d_';
 ----
-json:{"window_columns":["acct_id=acct_id"],"requires_result_diff":"false"}
+json:{"window_columns":["acct_id=acct_id"],"requires_result_diff":"false","creation_collation":""}
 
 statement ok
 INSERT INTO dl.window_upstream_src VALUES
@@ -2319,3 +2319,62 @@ WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_scope_mv');
 ----
 true
+
+# A cast that merges source keys cannot scope a refresh by the raw change-feed value.
+statement ok
+CREATE TABLE dl.rounded_scope_src (id INT, k DECIMAL(6,1), v INT);
+INSERT INTO dl.rounded_scope_src VALUES (1,1.6,7),(2,1.6,8),(3,2.4,9);
+CREATE VIEW rounded_scope_expected AS
+    SELECT id, CAST(k AS INT) AS "rounded,key", v, sum(v) OVER (PARTITION BY k ORDER BY id) AS total
+    FROM dl.rounded_scope_src;
+CREATE MATERIALIZED VIEW dl.rounded_scope_mv AS
+    SELECT id, CAST(k AS INT) AS "rounded,key", v, sum(v) OVER (PARTITION BY k ORDER BY id) AS total
+    FROM dl.rounded_scope_src;
+
+statement ok
+INSERT INTO dl.rounded_scope_src VALUES (4,1.6,12),(5,2.4,13);
+UPDATE dl.rounded_scope_src SET v=20 WHERE id IN (1,4);
+DELETE FROM dl.rounded_scope_src WHERE id=4;
+
+statement ok
+PRAGMA refresh('dl.rounded_scope_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.rounded_scope_mv EXCEPT ALL FROM rounded_scope_expected)
+    UNION ALL
+    (FROM rounded_scope_expected EXCEPT ALL FROM dl.rounded_scope_mv)
+);
+----
+0
+
+# DuckLake binds the saved original SQL under the same collation as CREATE.
+statement ok
+SET SESSION default_collation = '';
+CREATE TABLE dl.creation_collation_src (id INT, k VARCHAR, v INT);
+INSERT INTO dl.creation_collation_src VALUES (1,'A',7),(2,'a',8),(3,'B',9),(4,'b',10);
+CREATE VIEW creation_collation_expected AS
+    SELECT id, k, v, count(*) OVER (PARTITION BY k) AS n FROM dl.creation_collation_src;
+CREATE MATERIALIZED VIEW dl.creation_collation_mv AS
+    SELECT id, k, v, count(*) OVER (PARTITION BY k) AS n FROM dl.creation_collation_src;
+
+statement ok
+INSERT INTO dl.creation_collation_src VALUES (5,'A',12);
+UPDATE dl.creation_collation_src SET v=20 WHERE id IN (1,5);
+DELETE FROM dl.creation_collation_src WHERE id=5;
+SET SESSION default_collation = 'nocase';
+
+statement ok
+PRAGMA refresh('dl.creation_collation_mv');
+
+statement ok
+SET SESSION default_collation = '';
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.creation_collation_mv EXCEPT ALL FROM creation_collation_expected)
+    UNION ALL
+    (FROM creation_collation_expected EXCEPT ALL FROM dl.creation_collation_mv)
+);
+----
+0

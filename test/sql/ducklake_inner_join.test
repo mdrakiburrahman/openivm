@@ -1998,3 +1998,33 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# A malformed suffix invalidates the path, even when its first lookup is valid.
+statement ok
+UPDATE openivm_views
+SET lineage_json = replace(lineage_json,
+    '{"table":"quoted_lineage_bridge","occ":"0","lookup_col":"other_key","lookup_out":"k"},{"table":"quoted_lineage_dim","occ":"0","lookup_col":"join|key","lookup_out":"id"}',
+    '{"table":"quoted_lineage_bridge","occ":"0","lookup_col":"other_key","lookup_out":"k"},null')
+WHERE view_sql_name = 'quoted_lineage_mv';
+
+query I
+SELECT contains(lineage_json, '},null]') FROM openivm_views WHERE view_sql_name = 'quoted_lineage_mv';
+----
+true
+
+statement ok
+INSERT INTO dl.quoted_lineage_fact VALUES (20,13),(10,14);
+UPDATE dl.quoted_lineage_fact SET k = 20 WHERE amount IN (5,14);
+DELETE FROM dl.quoted_lineage_fact WHERE amount IN (8,14);
+
+statement ok
+PRAGMA refresh('dl.quoted_lineage_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.quoted_lineage_mv EXCEPT ALL FROM quoted_lineage_expected)
+    UNION ALL
+    (FROM quoted_lineage_expected EXCEPT ALL FROM dl.quoted_lineage_mv)
+);
+----
+0

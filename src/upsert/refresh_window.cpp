@@ -971,13 +971,13 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			// Narrowing a composite scope needs the same proof as a join:
 			// the selected output must represent the source key at every window.
 			bool require_proof = require_lineage || partition_cols.size() > 1;
-			RefreshMetadata::WindowPartitionLineage lineage;
-			if (require_proof) {
-				lineage = read_lineage(require_proof);
-			}
-			if (delta_table_names.size() == 1 &&
-			    (!require_proof || (lineage.IsProven(RefreshMetadata::ParseWindowColumn(ducklake_scope[0]).first) &&
-			                        HasDirectDuckLakeWindowPartitionOps(lineage, ducklake_scope[0])))) {
+			auto lineage = read_lineage(require_proof);
+			// Single-column metadata can record the prepared alias while DuckLake
+			// stores the original output name. Read the proof under the saved alias.
+			auto &proof_key = partition_cols.size() == 1 ? partition_cols[0] : ducklake_scope[0];
+			bool direct_key = lineage.IsProven(RefreshMetadata::ParseWindowColumn(proof_key).first) &&
+			                  HasDirectDuckLakeWindowPartitionOps(lineage, proof_key);
+			if (delta_table_names.size() == 1 && (direct_key || (!require_proof && !lineage.proven_columns))) {
 				return BuildSingleSourceDuckLakeWindowRefresh(
 				    metadata, con, view_name, view_query_sql, ducklake_scope, order_cols, data_table, view_catalog_name,
 				    view_schema_name, attached_db_catalog_name, attached_db_schema_name, delta_table_names[0], output,

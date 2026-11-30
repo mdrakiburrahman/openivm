@@ -31,6 +31,7 @@
 #include "core/scoped_optimizer_settings.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
@@ -1237,6 +1238,13 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		window_requires_result_diff = view_model.window_requires_result_diff;
 	}
 	string group_cols_val = ViewListSqlLiteralOrNull(cols_to_store, analysis.found_window, window_requires_result_diff);
+	if (ducklake_window_partition) {
+		// The stored original SQL binds partition equality under the creation collation.
+		auto creation_collation = Value(Settings::Get<DefaultCollationSetting>(context));
+		group_cols_val = Value(RefreshMetadata::SerializeWindowColumns(cols_to_store, window_requires_result_diff,
+		                                                               false, creation_collation))
+		                     .ToSQLString();
+	}
 	string window_order_cols_val = ViewListSqlLiteralOrNull(window_order_columns, true);
 	string agg_types_val = ViewListSqlLiteralOrNull(aggregate_types);
 	string having_val = (having_predicate.empty() || stored_query_retains_having)

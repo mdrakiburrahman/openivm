@@ -1910,10 +1910,17 @@ pair<string, string> RefreshMetadata::ParseWindowColumn(const string &spec) {
 }
 
 string RefreshMetadata::SerializeWindowColumns(const vector<string> &columns, optional<bool> requires_result_diff,
-                                               bool recovered) {
+                                               bool recovered, const Value &creation_collation) {
 	if (requires_result_diff) {
-		return WINDOW_COLUMN_LIST_PREFIX + SqlUtils::JsonArray(columns) + ",\"requires_result_diff\":\"" +
-		       (*requires_result_diff ? "true" : "false") + "\"" + (recovered ? ",\"recovered\":\"true\"" : "") + "}";
+		auto result = WINDOW_COLUMN_LIST_PREFIX + SqlUtils::JsonArray(columns) + ",\"requires_result_diff\":\"" +
+		              (*requires_result_diff ? "true" : "false") + "\"";
+		if (recovered) {
+			result += ",\"recovered\":\"true\"";
+		}
+		if (!creation_collation.IsNull()) {
+			result += ",\"creation_collation\":" + SqlUtils::JsonQuote(creation_collation.ToString());
+		}
+		return result + "}";
 	}
 	for (const auto &spec : columns) {
 		if (StringUtil::StartsWith(spec, VIEW_LIST_JSON_PREFIX)) {
@@ -1962,6 +1969,16 @@ vector<string> RefreshMetadata::ReadWindowColumns(const string &view_name, const
 vector<string> RefreshMetadata::GetWindowPartitionColumns(const string &view_name, optional<bool> *requires_result_diff,
                                                           bool *recovered) {
 	return ReadWindowColumns(view_name, "group_columns", requires_result_diff, recovered);
+}
+
+Value RefreshMetadata::GetWindowCreationCollation(const string &view_name) {
+	auto text = ReadViewString(view_name, "group_columns");
+	string collation;
+	if (StringUtil::StartsWith(text, WINDOW_COLUMN_LIST_PREFIX) &&
+	    MetadataJson::ExtractJsonString(text, "creation_collation", collation)) {
+		return Value(std::move(collation));
+	}
+	return Value();
 }
 
 vector<string> RefreshMetadata::GetWindowOrderColumns(const string &view_name) {

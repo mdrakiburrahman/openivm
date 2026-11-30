@@ -253,10 +253,17 @@ void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to) {
 
 void PropagateRefreshCollation(ClientContext &from, ClientContext &to, RefreshMetadata &metadata,
                                const string &view_name) {
-	// Window refreshes use the caller's collation to reconstruct changed partitions.
-	// Other refresh strategies still compile uncollated keys using the helper's default.
-	if (Settings::Get<DefaultCollationSetting>(from) == Settings::Get<DefaultCollationSetting>(to) ||
-	    metadata.GetViewType(view_name) != RefreshType::WINDOW_PARTITION) {
+	if (metadata.GetViewType(view_name) != RefreshType::WINDOW_PARTITION) {
+		return;
+	}
+	auto creation_collation = metadata.GetWindowCreationCollation(view_name);
+	if (!creation_collation.IsNull()) {
+		if (Settings::Get<DefaultCollationSetting>(to) != creation_collation.ToString()) {
+			Settings::Set<DefaultCollationSetting>(to, SetScope::SESSION, std::move(creation_collation));
+		}
+		return;
+	}
+	if (Settings::Get<DefaultCollationSetting>(from) == Settings::Get<DefaultCollationSetting>(to)) {
 		return;
 	}
 	optional<bool> requires_result_diff;
