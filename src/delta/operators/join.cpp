@@ -1579,12 +1579,11 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	uint64_t total_terms = (1ULL << N) - 1;
 	bool compile_only = compile_facts.compile_only;
 	// Compile-only output depends only on the view and the caller's facts (#242): a leaf is known empty when it is a
-	// constant relation or, for Spark, a declared UNCHANGED source. Otherwise it uses the deltas pending now.
-	uint64_t known_empty_mask = compile_only ? delta_status.constant_mask : delta_status.empty_mask;
-	if (SharesUnchangedInputs(compile_facts)) {
-		// A declared UNCHANGED source has an empty delta, exactly like a constant leaf.
-		known_empty_mask |= ComputeFactsUnchangedMask(compile_facts, leaves);
-	}
+	// constant relation or a declared UNCHANGED source (an empty delta, exactly like a constant leaf). Otherwise it
+	// uses the deltas pending now.
+	uint64_t known_empty_mask = compile_only
+	                                ? delta_status.constant_mask | ComputeFactsUnchangedMask(compile_facts, leaves)
+	                                : delta_status.empty_mask;
 	uint64_t non_empty_mask = total_terms & ~known_empty_mask & ~delta_status.constant_mask;
 	idx_t non_empty_leaf_count = std::bitset<64>(non_empty_mask).count();
 

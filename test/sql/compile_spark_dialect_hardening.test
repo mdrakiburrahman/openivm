@@ -821,7 +821,7 @@ WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openiv
 ----
 AGGREGATE_GROUP	1	0	1	2	1	2
 
-# The native DuckDB program does not use the declared shapes this way: it keeps every term.
+# Declared shapes are facts for every compile-only target: the DuckDB program drops those terms too.
 query I
 SELECT len(regexp_extract_all(sql, '"openivm_delta_sph_steady_dim"|openivm_delta_sph_steady_dim'))
 FROM openivm_compile_with_facts(
@@ -830,7 +830,7 @@ FROM openivm_compile_with_facts(
 )
 WHERE stmt_kind = 'data' AND contains(sql, 'openivm_delta_sph_changing_fact') AND contains(sql, 'sph_steady_dim');
 ----
-4
+0
 
 # The steady dimension joined first: inner joins are reassociated so it sits above the join of the two
 # changing inputs, and it is scanned once (main: twice). Every other relation keeps main's count.
