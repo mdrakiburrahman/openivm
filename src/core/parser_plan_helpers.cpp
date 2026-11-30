@@ -2032,7 +2032,8 @@ static bool IsKeyReference(const Expression &expr, const vector<ColumnBinding> &
 }
 
 static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const CreateMVPlanFacts &facts,
-                                                     const string &key, TableCatalogEntry *&source, idx_t depth = 0) {
+                                                     const string &key, TableCatalogEntry *&source, idx_t depth = 0,
+                                                     bool grouped_distinct = false) {
 	if (depth > 64) {
 		return {};
 	}
@@ -2059,7 +2060,7 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 		if (def == facts.cte_defs_by_index.end()) {
 			return {};
 		}
-		auto keys = DirectSourceKeyBindings(*def->second, facts, key, source, depth + 1);
+		auto keys = DirectSourceKeyBindings(*def->second, facts, key, source, depth + 1, grouped_distinct);
 		auto outputs = def->second->GetColumnBindings();
 		for (idx_t i = 0; i < bindings.size() && i < outputs.size(); i++) {
 			if (HasKeyBinding(keys, outputs[i])) {
@@ -2069,16 +2070,35 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 		return result;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op.children.size() == 2) {
-		return DirectSourceKeyBindings(*op.children[1], facts, key, source, depth + 1);
+		return DirectSourceKeyBindings(*op.children[1], facts, key, source, depth + 1, grouped_distinct);
 	}
 	if (op.children.empty()) {
 		return {};
 	}
-	auto left = DirectSourceKeyBindings(*op.children[0], facts, key, source, depth + 1);
+	auto left = DirectSourceKeyBindings(*op.children[0], facts, key, source, depth + 1, grouped_distinct);
 	if (left.empty()) {
 		return {};
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.children.size() == 2) {
+	if (grouped_distinct && op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all) {
+		auto outputs = op.children[0]->GetColumnBindings();
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			if (HasKeyBinding(left, outputs[i])) {
+				result.push_back(bindings[i]);
+			}
+		}
+		for (idx_t arm = 1; arm < op.children.size() && !result.empty(); arm++) {
+			TableCatalogEntry *arm_source = nullptr;
+			auto keys = DirectSourceKeyBindings(*op.children[arm], facts, key, arm_source, depth + 1, true);
+			auto arm_outputs = op.children[arm]->GetColumnBindings();
+			result.erase(std::remove_if(result.begin(), result.end(),
+			                            [&](const ColumnBinding &binding) {
+				                            return !HasKeyBinding(keys, arm_outputs[binding.column_index]);
+			                            }),
+			             result.end());
+		}
+		return result;
+	}
+	if (!grouped_distinct && op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.children.size() == 2) {
 		auto &join = op.Cast<LogicalComparisonJoin>();
 		if (join.join_type != JoinType::INNER) {
 			return {};
@@ -2106,6 +2126,13 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		return left;
 	}
+	if (grouped_distinct && op.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+		auto &distinct = op.Cast<LogicalDistinct>();
+		if (distinct.distinct_type == DistinctType::DISTINCT && !distinct.order_by) {
+			// Plain DISTINCT groups by its whole input row, including the partition key.
+			return left;
+		}
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < projection.expressions.size(); i++) {
@@ -2126,6 +2153,38 @@ static vector<ColumnBinding> DirectSourceKeyBindings(LogicalOperator &op, const 
 		}
 	}
 	return result;
+}
+
+pair<string, string> DeriveGroupedDistinctPartition(const CreateMVPlanFacts &facts,
+                                                    const vector<string> &output_names) {
+	if (!facts.root || facts.source_occurrences.empty()) {
+		return {};
+	}
+
+	auto *root = facts.root;
+	if (root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {
+		root = root->children[0].get();
+	}
+	auto outputs = root->GetColumnBindings();
+	auto &scan = *facts.gets_by_index.at(facts.source_occurrences.front().table_index);
+	idx_t first_output = MinValue<idx_t>(outputs.size(), output_names.size());
+	pair<string, string> partition;
+	for (auto &binding : scan.GetColumnBindings()) {
+		string column;
+		if (!GetLogicalGetColumnName(scan, binding.column_index, column)) {
+			continue;
+		}
+		TableCatalogEntry *source = nullptr;
+		auto keys = DirectSourceKeyBindings(*root, facts, column, source, 0, true);
+		for (idx_t i = 0; i < first_output; i++) {
+			if (!IncrementalTableNames::IsInternalColumn(output_names[i]) && HasKeyBinding(keys, outputs[i])) {
+				first_output = i;
+				partition = {output_names[i], column};
+				break;
+			}
+		}
+	}
+	return partition;
 }
 
 string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<string> &output_names) {
@@ -4180,48 +4239,19 @@ static bool IsReservedMaterializedViewOutputName(const string &name) {
 	       StringUtil::CIStartsWith(name, openivm::RUNNING_INPUT_PREFIX);
 }
 
-// Explicit output aliases the column hider would drop (#193). Source columns passed
-// through unaliased (e.g. SELECT *) stay hidden but stored, as before.
-static void ValidateExplicitOutputAliases(const QueryNode &query) {
-	auto check = [](const Identifier &alias) {
-		if (IncrementalTableNames::IsInternalColumn(alias.GetIdentifierName())) {
-			throw BinderException("Materialized-view output uses reserved OpenIVM column '%s'",
-			                      alias.GetIdentifierName());
-		}
-	};
-	if (query.type == QueryNodeType::SET_OPERATION_NODE) {
-		// The first branch names the outputs; UNION BY NAME takes names from every branch.
-		auto &setop = query.Cast<SetOperationNode>();
-		for (idx_t i = 0; i < setop.children.size(); i++) {
-			if (i == 0 || setop.setop_type == SetOperationType::UNION_BY_NAME) {
-				ValidateExplicitOutputAliases(*setop.children[i]);
-			}
-		}
-	} else if (query.type == QueryNodeType::SELECT_NODE) {
-		for (auto &expression : query.Cast<SelectNode>().select_list) {
-			check(expression->GetAlias());
-			if (expression->GetExpressionClass() == ExpressionClass::STAR) {
-				for (auto &rename : expression->Cast<StarExpression>().RenameList()) {
-					check(rename.second);
-				}
-			}
-		}
-	}
-}
-
-void ValidateMaterializedViewOutputNames(const QueryNode &query, const vector<string> &original_names,
-                                         const vector<string> &output_names, idx_t visible_count) {
-	ValidateExplicitOutputAliases(query);
+void ValidateMaterializedViewOutputNames(const vector<string> &original_names, const vector<string> &output_names,
+                                         idx_t visible_count) {
 	case_insensitive_set_t helper_names;
 	for (idx_t i = visible_count; i < output_names.size(); i++) {
 		helper_names.insert(output_names[i]);
 	}
 	for (idx_t i = 0; i < visible_count; i++) {
-		// Sanitization can turn a visible alias such as "openivm.multiplicity" into a helper name.
+		// Sanitization can turn a visible alias such as "openivm.multiplicity" into a helper name. The
+		// published view drops every output the column hider matches, however it got its name (#193).
 		auto &original = original_names[i];
 		auto &output = output_names[i];
 		if (IsReservedMaterializedViewOutputName(original) || IsReservedMaterializedViewOutputName(output) ||
-		    helper_names.count(output)) {
+		    IncrementalTableNames::IsInternalColumn(output) || helper_names.count(output)) {
 			throw BinderException("Materialized-view output uses reserved OpenIVM column '%s'", original);
 		}
 	}
