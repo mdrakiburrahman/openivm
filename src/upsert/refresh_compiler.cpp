@@ -15,6 +15,7 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -313,6 +314,26 @@ public:
 		return RewriteNullExtension(select);
 	}
 
+	//! Whether a variant of this query can need a rewrite: a SEMI/ANTI/MARK join, or an outer join whose
+	//! null-supplying side reads a source with pending changes (each variant's delta is one of them).
+	bool NeedsRewrite(QueryNode &node) {
+		for (auto &cte : node.cte_map.map) {
+			changed_ctes[StringUtil::Lower(cte.first.GetIdentifierName())] = ReadsChanges(*cte.second->query_node);
+			if (NeedsRewrite(*cte.second->query_node)) {
+				return true;
+			}
+		}
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			auto &children = node.Cast<SetOperationNode>().children;
+			return std::any_of(children.begin(), children.end(), [&](auto &child) { return NeedsRewrite(*child); });
+		}
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return true;
+		}
+		auto &select = node.Cast<SelectNode>();
+		return select.from_table && NeedsRewrite(*select.from_table);
+	}
+
 	bool changed = false;
 	bool has_filtering_join = false;
 	bool has_outer_join = false;
@@ -509,6 +530,20 @@ private:
 		} else if (ref.type == TableReferenceType::SUBQUERY) {
 			MarkNullSideCtes(*ref.Cast<SubqueryRef>().subquery->node, inside);
 		}
+	}
+
+	bool NeedsRewrite(TableRef &ref) {
+		if (ref.type == TableReferenceType::SUBQUERY) {
+			return NeedsRewrite(*ref.Cast<SubqueryRef>().subquery->node);
+		}
+		if (ref.type != TableReferenceType::JOIN) {
+			return false;
+		}
+		auto &join = ref.Cast<JoinRef>();
+		bool filtering = join.type == JoinType::SEMI || join.type == JoinType::ANTI || join.type == JoinType::MARK;
+		return filtering || (IsRightOuterJoin(join.type) && ReadsChanges(*join.left)) ||
+		       (IsLeftOuterJoin(join.type) && ReadsChanges(*join.right)) || NeedsRewrite(*join.left) ||
+		       NeedsRewrite(*join.right);
 	}
 
 	// Whether a subtree reads the delta or another source with pending changes.
@@ -859,28 +894,15 @@ static void ReplaceDeltaProbe(QueryNode &node, TableRef &delta) {
 	    });
 }
 
-// Rewrites the variant for one delta occurrence, given with DELTA_PROBE in place of the delta, and
-// substitutes the delta rows in the parsed query. False when no superset can be derived, so the
+// Rewrites a variant given with DELTA_PROBE in place of one source occurrence, then substitutes the
+// delta rows on the parsed query. `variant_sql` is set only when the rewriter changed the variant;
+// otherwise the caller keeps the textual substitution. False when no superset can be derived, so the
 // caller diffs the current view.
-static bool RewriteFilteringJoinsForAffectedGroups(ClientContext &context, string &variant_sql,
-                                                   const string &delta_rows_sql,
-                                                   const unordered_set<string> &changed_sources,
-                                                   FilteringJoinVariant &result) {
-	auto parser = Parser::GetBuiltinParser();
-	auto delta_parser = Parser::GetBuiltinParser();
-	try {
-		parser.ParseQuery(variant_sql);
-		delta_parser.ParseQuery("SELECT * FROM " + delta_rows_sql);
-	} catch (const std::exception &) {
-		return false;
-	}
-	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT ||
-	    delta_parser.statements.size() != 1) {
-		return false;
-	}
-	auto &root = *parser.statements[0]->Cast<SelectStatement>().node;
+static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &variant, TableRef &delta,
+                                   const unordered_set<string> &changed_sources, FilteringJoinVariant &result,
+                                   string &variant_sql) {
 	FilteringJoinAffectedRewriter rewriter(context, changed_sources);
-	if (!rewriter.Rewrite(root, true)) {
+	if (!rewriter.Rewrite(*variant.node, true)) {
 		return false;
 	}
 	result.has_join = rewriter.has_filtering_join || rewriter.has_outer_join;
@@ -888,11 +910,58 @@ static bool RewriteFilteringJoinsForAffectedGroups(ClientContext &context, strin
 	if (rewriter.changed) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote SEMI/ANTI/MARK or outer joins over a delta for affected "
 		                    "groups\n");
+		ReplaceDeltaProbe(*variant.node, delta);
+		variant_sql = variant.ToString();
 	}
-	auto &delta_select = delta_parser.statements[0]->Cast<SelectStatement>().node->Cast<SelectNode>();
-	ReplaceDeltaProbe(root, *delta_select.from_table);
-	variant_sql = parser.statements[0]->ToString();
 	return true;
+}
+
+static bool HasExpressionSubquery(QueryNode &node) {
+	bool found = false;
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node, [&](unique_ptr<ParsedExpression> &expression) { found = found || expression->HasSubquery(); },
+	    [](TableRef &) {});
+	return found;
+}
+
+// The references to a source, in the order SqlUtils::ReplaceEachTableReference numbers them: the
+// text order, which the source-reference visit follows when no expression holds a subquery.
+// `time_travel` is set when one has an AT clause, which the textual substitution keeps beside its
+// replacement, so the caller then parses each textual variant instead.
+static vector<reference<unique_ptr<TableRef>>>
+CollectSourceOccurrences(SelectStatement &statement, const vector<string> &source_parts, bool &time_travel) {
+	vector<reference<unique_ptr<TableRef>>> occurrences;
+	SqlUtils::RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) {
+		auto &table = ref->Cast<BaseTableRef>();
+		auto &path = table.GetQualifiedName().Path();
+		if (path.size() < source_parts.size()) {
+			return;
+		}
+		for (idx_t part = 0; part < source_parts.size(); part++) {
+			if (!StringUtil::CIEquals(path[path.size() - source_parts.size() + part].GetIdentifierName(),
+			                          source_parts[part])) {
+				return;
+			}
+		}
+		time_travel = time_travel || table.at_clause != nullptr;
+		occurrences.emplace_back(ref);
+	});
+	return occurrences;
+}
+
+// `(SELECT * FROM DELTA_PROBE) AS <alias>`, keeping the reference's alias or implicit alias.
+static void ReplaceWithDeltaProbe(unique_ptr<TableRef> &ref) {
+	auto probe = make_uniq<SelectNode>();
+	probe->select_list.push_back(make_uniq<StarExpression>());
+	auto probe_table = make_uniq<BaseTableRef>();
+	probe_table->SetTable(Identifier(DELTA_PROBE));
+	probe->from_table = std::move(probe_table);
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(probe);
+	auto alias = ref->alias.empty() ? ref->Cast<BaseTableRef>().Table() : ref->alias;
+	auto subquery = make_uniq<SubqueryRef>(std::move(statement), alias);
+	subquery->column_name_alias = std::move(ref->column_name_alias);
+	ref = std::move(subquery);
 }
 
 static string AffectedGroupFilter(const string &affected_temp, const vector<string> &group_columns) {
@@ -2199,6 +2268,44 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	// For each source table T_i, build a "view query restricted to T_i's delta" variant by
 	// substituting the qualified `cat.schema.<base>` reference with a delta-filtered subquery,
 	// then project DISTINCT group_columns. Union across sources gives the affected-keys set.
+	auto current_diff = [&](const char *reason) {
+		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys: %s\n", reason);
+		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, catalog_prefix,
+		                                         emit_cascade_delta);
+	};
+	bool needs_deleted_rows = has_source_deletes && EstimateGroupRecomputeAffectedVariants(delta_table_specs) > 1;
+	// With a SEMI/ANTI/MARK or outer join, the view is parsed once per refresh. When no variant can need
+	// the affected-row rewriter (no filtering join, and no outer join with a changed null-supplying
+	// side), every variant keeps the textual substitution; otherwise each is a copy of this tree.
+	unique_ptr<SelectStatement> view_tree;
+	bool rewrite_variants = false;
+	bool parse_each_variant = false;
+	FilteringJoinVariant view_joins;
+	if (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
+	    MayHaveRewrittenJoin(affected_view_query_sql)) {
+		view_tree = SqlUtils::TryParseSelect(affected_view_query_sql);
+		if (!view_tree) {
+			return current_diff("the view does not parse");
+		}
+		// A subquery expression's references precede the FROM clause in the text but not in the
+		// structural visit, so its numbering could differ, and NeedsRewrite does not look into it:
+		// such views (LPTS decorrelates subqueries, so only original-SQL views) parse each variant.
+		parse_each_variant = HasExpressionSubquery(*view_tree->node);
+		FilteringJoinAffectedRewriter analysis(context, changed_sources);
+		rewrite_variants = parse_each_variant || analysis.NeedsRewrite(*view_tree->node);
+		if (!rewrite_variants) {
+			// Nothing changes, so the plain view gives the join flags for widening.
+			FilteringJoinAffectedRewriter flags(context, changed_sources);
+			if (!flags.Rewrite(*view_tree->node, true)) {
+				return current_diff("no affected-row superset through a SEMI/ANTI/MARK or outer join");
+			}
+			view_joins.has_join = flags.has_filtering_join || flags.has_outer_join;
+			view_joins.row_local_view = flags.row_local_view;
+			if (needs_deleted_rows && view_joins.has_join && !view_joins.row_local_view && !include_deleted_join_rows) {
+				return current_diff("deleted rows through a join over a non-row-local input");
+			}
+		}
+	}
 	string affected_subquery;
 	for (size_t i = 0; i < delta_table_specs.size(); i++) {
 		const auto &spec = delta_table_specs[i];
@@ -2241,33 +2348,62 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 
 		// Replace one scan at a time, including each arm of a self-join. Source
 		// references have already been catalog-qualified, including legacy SQL.
-		vector<string> filtered_variants;
+		auto filtered_variants =
+		    SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, delta_subselect);
 		// Old tuples through SEMI/ANTI/MARK or outer joins can need deleted rows of the other sources,
 		// as for inner joins; widening is sound only when every input below the root is row-local.
 		vector<bool> widen_deleted;
-		bool needs_deleted_rows = has_source_deletes && EstimateGroupRecomputeAffectedVariants(delta_table_specs) > 1;
-		if (!MayHaveRewrittenJoin(affected_view_query_sql)) {
-			filtered_variants =
-			    SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, delta_subselect);
-			widen_deleted.assign(filtered_variants.size(), include_deleted_join_rows);
+		auto widen = [&](const FilteringJoinVariant &joins) {
+			return include_deleted_join_rows || (needs_deleted_rows && joins.has_join && joins.row_local_view);
+		};
+		if (!view_tree || !rewrite_variants) {
+			// No variant needs the rewriter: keep the textual substitution.
+			widen_deleted.assign(filtered_variants.size(), widen(view_joins));
 		} else {
-			string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
-			filtered_variants = SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, probe);
-		}
-		for (idx_t occurrence = widen_deleted.size(); occurrence < filtered_variants.size(); occurrence++) {
-			FilteringJoinVariant filtering;
-			// Decided per refresh: only sources with pending deltas get a variant, so the stored
-			// group_recompute_affected_mode stays source_delta.
-			if (!RewriteFilteringJoinsForAffectedGroups(context, filtered_variants[occurrence], delta_subselect,
-			                                            changed_sources, filtering) ||
-			    (needs_deleted_rows && filtering.has_join && !filtering.row_local_view && !include_deleted_join_rows)) {
-				OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; no affected-row "
-				                    "superset through a SEMI/ANTI/MARK or outer join\n");
-				return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns,
-				                                         catalog_prefix, emit_cascade_delta);
+			auto delta_statement = SqlUtils::TryParseSelect("SELECT * FROM " + delta_subselect);
+			if (!delta_statement) {
+				return current_diff("the delta rows do not parse");
 			}
-			widen_deleted.push_back(include_deleted_join_rows ||
-			                        (needs_deleted_rows && filtering.has_join && filtering.row_local_view));
+			auto &delta = *delta_statement->node->Cast<SelectNode>().from_table;
+			auto source_parts = SqlUtils::ParseQualifiedIdentifier(spec.source_sql);
+			string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
+			bool time_travel = false;
+			bool structural =
+			    !parse_each_variant &&
+			    CollectSourceOccurrences(*view_tree, source_parts, time_travel).size() == filtered_variants.size() &&
+			    !time_travel;
+			vector<string> probe_variants;
+			if (!structural) {
+				probe_variants = SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, probe);
+			}
+			for (idx_t occurrence = 0; occurrence < filtered_variants.size(); occurrence++) {
+				unique_ptr<SelectStatement> variant;
+				if (structural) {
+					// A copy of the view parsed once, with this occurrence as the delta probe.
+					variant = unique_ptr_cast<SQLStatement, SelectStatement>(view_tree->Copy());
+					auto occurrences = CollectSourceOccurrences(*variant, source_parts, time_travel);
+					ReplaceWithDeltaProbe(occurrences[occurrence].get());
+#ifdef DEBUG
+					auto text_variant = SqlUtils::TryParseSelect(SqlUtils::ReplaceEachTableReference(
+					    affected_view_query_sql, spec.source_sql, probe)[occurrence]);
+					D_ASSERT(text_variant && text_variant->ToString() == variant->ToString());
+#endif
+				} else {
+					variant = SqlUtils::TryParseSelect(probe_variants[occurrence]);
+					if (!variant) {
+						return current_diff("a variant does not parse");
+					}
+				}
+				FilteringJoinVariant joins;
+				// Decided per refresh: only sources with pending deltas get a variant, so the stored
+				// group_recompute_affected_mode stays source_delta.
+				if (!RewriteAffectedVariant(context, *variant, delta, changed_sources, joins,
+				                            filtered_variants[occurrence]) ||
+				    (needs_deleted_rows && joins.has_join && !joins.row_local_view && !include_deleted_join_rows)) {
+					return current_diff("no affected-row superset through a SEMI/ANTI/MARK or outer join");
+				}
+				widen_deleted.push_back(widen(joins));
+			}
 		}
 		if (filtered_variants.empty()) {
 			filtered_variants.push_back(affected_view_query_sql);

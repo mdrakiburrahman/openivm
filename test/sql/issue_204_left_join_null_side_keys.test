@@ -3756,6 +3756,308 @@ SELECT COUNT(*) FROM ((SELECT (SELECT sb.x FROM sa LEFT JOIN sb ON sa.k = sb.k W
 ----
 0
 
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN
+
+statement ok
+CREATE TABLE nt(id INT, a INT, w INT);
+
+statement ok
+CREATE TABLE nu(a INT, x INT);
+
+statement ok
+INSERT INTO nt VALUES (1, 1, 10), (2, 2, 20), (3, 3, 10), (4, NULL, 30);
+
+statement ok
+INSERT INTO nu VALUES (2, 20), (3, 3), (3, 4), (NULL, 9);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_alias AS SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_cte AS WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_not_exists AS SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_not_in AS SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_occ_self AS SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_occ_alias', 'mv_occ_cte', 'mv_occ_not_exists', 'mv_occ_not_in', 'mv_occ_self') ORDER BY 1;
+----
+mv_occ_alias	6
+mv_occ_cte	6
+mv_occ_not_exists	6
+mv_occ_not_in	6
+mv_occ_self	6
+
+statement ok
+INSERT INTO nu VALUES (1, 1), (4, 2);
+
+statement ok
+DELETE FROM nu WHERE a = 2;
+
+statement ok
+UPDATE nt SET a = 2 WHERE id = 3;
+
+statement ok
+INSERT INTO nt VALUES (5, 3, 20);
+
+statement ok
+PRAGMA refresh('mv_occ_alias');
+
+statement ok
+PRAGMA refresh('mv_occ_cte');
+
+statement ok
+PRAGMA refresh('mv_occ_not_exists');
+
+statement ok
+PRAGMA refresh('mv_occ_not_in');
+
+statement ok
+PRAGMA refresh('mv_occ_self');
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_alias minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_alias EXCEPT ALL (SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_alias
+query I
+SELECT COUNT(*) FROM ((SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x) EXCEPT ALL SELECT * FROM mv_occ_alias);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_cte minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_cte EXCEPT ALL (WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_cte
+query I
+SELECT COUNT(*) FROM ((WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x) EXCEPT ALL SELECT * FROM mv_occ_cte);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_not_exists minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_exists EXCEPT ALL (SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_not_exists
+query I
+SELECT COUNT(*) FROM ((SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_exists);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_not_in minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_in EXCEPT ALL (SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_not_in
+query I
+SELECT COUNT(*) FROM ((SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_in);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: mv_occ_self minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_self EXCEPT ALL (SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, first matches gained and last matches lost: query minus mv_occ_self
+query I
+SELECT COUNT(*) FROM ((SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x) EXCEPT ALL SELECT * FROM mv_occ_self);
+----
+0
+
+statement ok
+UPDATE nu SET a = a + 1 WHERE x < 5;
+
+statement ok
+DELETE FROM nt WHERE id = 1;
+
+statement ok
+INSERT INTO nt VALUES (1, 4, 40), (6, 1, 10);
+
+statement ok
+UPDATE nu SET x = NULL WHERE a = 3;
+
+statement ok
+DELETE FROM nu WHERE x = 9;
+
+statement ok
+PRAGMA refresh('mv_occ_alias');
+
+statement ok
+PRAGMA refresh('mv_occ_cte');
+
+statement ok
+PRAGMA refresh('mv_occ_not_exists');
+
+statement ok
+PRAGMA refresh('mv_occ_not_in');
+
+statement ok
+PRAGMA refresh('mv_occ_self');
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_alias minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_alias EXCEPT ALL (SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_alias
+query I
+SELECT COUNT(*) FROM ((SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x) EXCEPT ALL SELECT * FROM mv_occ_alias);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_cte minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_cte EXCEPT ALL (WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_cte
+query I
+SELECT COUNT(*) FROM ((WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x) EXCEPT ALL SELECT * FROM mv_occ_cte);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_not_exists minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_exists EXCEPT ALL (SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_not_exists
+query I
+SELECT COUNT(*) FROM ((SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_exists);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_not_in minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_in EXCEPT ALL (SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_not_in
+query I
+SELECT COUNT(*) FROM ((SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_in);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: mv_occ_self minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_self EXCEPT ALL (SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, both sides of each self-join change: query minus mv_occ_self
+query I
+SELECT COUNT(*) FROM ((SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x) EXCEPT ALL SELECT * FROM mv_occ_self);
+----
+0
+
+statement ok
+DELETE FROM nu;
+
+statement ok
+INSERT INTO nu VALUES (1, 1), (2, 2), (5, 3);
+
+statement ok
+UPDATE nt SET a = NULL WHERE id = 2;
+
+statement ok
+DELETE FROM nt WHERE id = 6;
+
+statement ok
+PRAGMA refresh('mv_occ_alias');
+
+statement ok
+PRAGMA refresh('mv_occ_cte');
+
+statement ok
+PRAGMA refresh('mv_occ_not_exists');
+
+statement ok
+PRAGMA refresh('mv_occ_not_in');
+
+statement ok
+PRAGMA refresh('mv_occ_self');
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_alias minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_alias EXCEPT ALL (SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_alias
+query I
+SELECT COUNT(*) FROM ((SELECT x.w, y.x, z.x AS x2, COUNT(*) AS n FROM nt AS x LEFT JOIN (SELECT a, x FROM nu AS x) AS y ON x.a = y.a LEFT JOIN nu AS z ON x.id = z.a GROUP BY x.w, y.x, z.x) EXCEPT ALL SELECT * FROM mv_occ_alias);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_cte minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_cte EXCEPT ALL (WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_cte
+query I
+SELECT COUNT(*) FROM ((WITH s AS (SELECT a, x FROM nu WHERE x IS NOT NULL) SELECT nt.a, s.x, s2.x AS x2, COUNT(*) AS n FROM nt LEFT JOIN s ON nt.a = s.a LEFT JOIN s AS s2 ON nt.id = s2.a GROUP BY nt.a, s.x, s2.x) EXCEPT ALL SELECT * FROM mv_occ_cte);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_not_exists minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_exists EXCEPT ALL (SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_not_exists
+query I
+SELECT COUNT(*) FROM ((SELECT nt.w, nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE NOT EXISTS (SELECT 1 FROM nu AS u2 WHERE u2.a = nt.id) GROUP BY nt.w, nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_exists);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_not_in minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_not_in EXCEPT ALL (SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_not_in
+query I
+SELECT COUNT(*) FROM ((SELECT nu.x, COUNT(*) AS n FROM nt LEFT JOIN nu ON nt.a = nu.a WHERE nt.id NOT IN (SELECT a FROM nt AS t2 WHERE a IS NOT NULL) GROUP BY nu.x) EXCEPT ALL SELECT * FROM mv_occ_not_in);
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: mv_occ_self minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_occ_self EXCEPT ALL (SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x));
+----
+0
+
+# Source occurrence numbering: self-joins, an alias repeated in a subquery, a CTE read twice, and filtering joins beside a LEFT JOIN, refill and empty: query minus mv_occ_self
+query I
+SELECT COUNT(*) FROM ((SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN nu AS b ON a.a = b.a LEFT JOIN nt AS c ON b.x = c.id GROUP BY a.w, b.x) EXCEPT ALL SELECT * FROM mv_occ_self);
+----
+0
+
 # DuckLake sources: the issue repro and a star chain.
 statement ok
 INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
