@@ -1042,12 +1042,26 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	bool full_recompute_needs_cascade_delta = has_downstream || active_facts.force_view_delta_cascade;
 	bool use_full_recompute = refresh_plan.RequiresFullRecompute();
 	RefreshMetadata::SemiAntiAuxMeta semi_anti_meta;
-	// The empty-refresh probe already found the aux state current for a direct refresh; a compiled
-	// program (transaction, pipeline) checks it here, as it runs against the committed state.
+	// The empty-refresh probe already found the aux state current for a direct refresh. A compiled
+	// program (transaction, pipeline) runs in the caller's transaction, where an earlier full refresh
+	// may have renamed the aux state aside: it looks for the state in the caller's own catalog.
+	auto missing_in_caller = [&](const string &table) {
+		QueryErrorContext lookup_context;
+		return !table.empty() &&
+		       !Catalog::GetEntry(
+		           context,
+		           SqlUtils::QualifyLookup(
+		               EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table)), lookup_context),
+		               Identifier(internal_catalog_name), Identifier(internal_schema_name)),
+		           OnEntryNotFound::RETURN_NULL);
+	};
 	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE &&
 	    (active_facts.compile_only ? active_facts.target_dialect == SqlDialect::DUCKDB : !precomputed_delta_activity) &&
 	    metadata.GetSemiAntiAuxMeta(view_name, semi_anti_meta) &&
-	    metadata.AuxStateNeedsRepair(view_name, internal_catalog_name, internal_schema_name)) {
+	    (active_facts.compile_only
+	         ? missing_in_caller(semi_anti_meta.aux_table) ||
+	               missing_in_caller(RefreshMetadata::SemiAntiRightStatsTable(semi_anti_meta))
+	         : metadata.AuxStateNeedsRepair(view_name, internal_catalog_name, internal_schema_name))) {
 		semi_anti_aux_stale = true;
 		use_full_recompute = true;
 	}

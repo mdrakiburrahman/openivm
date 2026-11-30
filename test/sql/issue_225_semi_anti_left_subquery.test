@@ -2086,3 +2086,230 @@ SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv}
 endloop
 
 endloop
+
+# A qualified star reads only its relation; a starred UNION ALL input; LEFT JOIN ON equalities that do
+# not hold for unmatched rows; a plain view in another WHERE conjunct; an output named like an
+# internal count.
+statement ok
+CREATE TABLE j225_a (id INT, x INT);
+
+statement ok
+CREATE TABLE j225_c (id INT);
+
+statement ok
+CREATE TABLE j225_b (id INT);
+
+statement ok
+CREATE TABLE j225_g (k INT, gate INT);
+
+statement ok
+CREATE TABLE j225_v (k INT, v INT);
+
+statement ok
+CREATE TABLE j225_gb (k INT);
+
+statement ok
+INSERT INTO j225_gb VALUES (1), (2);
+
+statement ok
+CREATE VIEW j225_cv AS SELECT id FROM j225_c;
+
+statement ok
+INSERT INTO j225_c VALUES (2), (4);
+
+statement ok
+INSERT INTO j225_b VALUES (2), (5);
+
+statement ok
+INSERT INTO j225_g VALUES (1, 2), (2, 2), (3, NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW j225_qualified_star AS
+    SELECT j225_a.* FROM j225_a RIGHT JOIN j225_c USING (id) WHERE j225_c.id IN (SELECT id FROM j225_b);
+
+statement ok
+CREATE VIEW expected_j225_qualified_star AS
+    SELECT j225_a.* FROM j225_a RIGHT JOIN j225_c USING (id) WHERE j225_c.id IN (SELECT id FROM j225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW j225_union_star AS
+    SELECT u.id FROM (SELECT * FROM j225_c UNION ALL SELECT * FROM j225_b) u WHERE u.id IN (SELECT id FROM j225_b);
+
+statement ok
+CREATE VIEW expected_j225_union_star AS
+    SELECT u.id FROM (SELECT * FROM j225_c UNION ALL SELECT * FROM j225_b) u WHERE u.id IN (SELECT id FROM j225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW j225_left_gate AS
+    SELECT g.k, w.v FROM j225_g g LEFT JOIN j225_v w ON g.k = w.k AND g.gate = g.k WHERE g.k IN (SELECT k FROM j225_gb);
+
+statement ok
+CREATE VIEW expected_j225_left_gate AS
+    SELECT g.k, w.v FROM j225_g g LEFT JOIN j225_v w ON g.k = w.k AND g.gate = g.k WHERE g.k IN (SELECT k FROM j225_gb);
+
+statement ok
+CREATE MATERIALIZED VIEW j225_view_conjunct AS
+    SELECT a.id FROM j225_a a WHERE a.id IN (SELECT id FROM j225_b) AND (a.id IN (SELECT id FROM j225_cv)) IS TRUE;
+
+statement ok
+CREATE VIEW expected_j225_view_conjunct AS
+    SELECT a.id FROM j225_a a WHERE a.id IN (SELECT id FROM j225_b) AND (a.id IN (SELECT id FROM j225_cv)) IS TRUE;
+
+statement ok
+CREATE MATERIALIZED VIEW j225_cnt AS SELECT a.id AS _cnt, a.x AS _rn FROM j225_a a WHERE a.id IN (SELECT id FROM j225_b);
+
+statement ok
+CREATE VIEW expected_j225_cnt AS SELECT a.id AS _cnt, a.x AS _rn FROM j225_a a WHERE a.id IN (SELECT id FROM j225_b);
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'j225_%' ORDER BY 1;
+----
+j225_cnt	9
+j225_left_gate	9
+j225_qualified_star	9
+j225_union_star	9
+j225_view_conjunct	9
+
+foreach mv j225_qualified_star j225_union_star j225_left_gate j225_view_conjunct j225_cnt
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+loop round 0 4
+
+# Round 0 changes only the joined / viewed tables, 1 only the left tables, 2 all, 3 only the subquery table.
+statement ok
+INSERT INTO j225_c SELECT 5 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+DELETE FROM j225_c WHERE id = 4 AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO j225_v SELECT 1, 10 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO j225_v SELECT 2, 20 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO j225_a SELECT 5, 5 WHERE {round} IN (1, 2);
+
+statement ok
+INSERT INTO j225_a SELECT 5, 50 + {round} WHERE {round} IN (1, 2);
+
+statement ok
+INSERT INTO j225_a SELECT 2, NULL WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM j225_a WHERE x = 5 AND {round} = 2;
+
+statement ok
+UPDATE j225_g SET gate = k WHERE k = 1 AND {round} = 1;
+
+statement ok
+INSERT INTO j225_g SELECT 5, 5 WHERE {round} = 2;
+
+statement ok
+INSERT INTO j225_b SELECT 6 WHERE {round} = 3;
+
+statement ok
+DELETE FROM j225_b WHERE id = 2 AND {round} = 3;
+
+statement ok
+INSERT INTO j225_gb SELECT 3 WHERE {round} = 3;
+
+statement ok
+DELETE FROM j225_gb WHERE k = 2 AND {round} = 3;
+
+foreach mv j225_qualified_star j225_union_star j225_left_gate j225_view_conjunct j225_cnt
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+endloop
+
+# A full and then an incremental refresh in one transaction, before the full refresh commits.
+statement ok
+CREATE TABLE j225_ta (id INT, x INT);
+
+statement ok
+CREATE TABLE j225_tb (id INT);
+
+statement ok
+INSERT INTO j225_ta SELECT i, i FROM range(6) r(i);
+
+statement ok
+INSERT INTO j225_tb VALUES (1), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW j225_tx AS SELECT id, x FROM j225_ta WHERE id NOT IN (SELECT id FROM j225_tb WHERE id IS NOT NULL);
+
+statement ok
+CREATE VIEW expected_j225_tx AS SELECT id, x FROM j225_ta WHERE id NOT IN (SELECT id FROM j225_tb WHERE id IS NOT NULL);
+
+loop round 0 2
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO j225_ta SELECT 10 + {round}, 1;
+
+statement ok
+DELETE FROM j225_tb WHERE id = 1 + {round};
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+statement ok
+PRAGMA refresh('j225_tx');
+
+statement ok
+SET openivm_refresh_mode = 'incremental';
+
+statement ok
+INSERT INTO j225_tb SELECT 3 + {round};
+
+statement ok
+DELETE FROM j225_ta WHERE id = 4 + {round};
+
+statement ok
+PRAGMA refresh('j225_tx');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM j225_tx EXCEPT ALL SELECT * FROM expected_j225_tx)
+    UNION ALL (SELECT * FROM expected_j225_tx EXCEPT ALL SELECT * FROM j225_tx));
+----
+0
+
+statement ok
+INSERT INTO j225_ta SELECT 20 + {round}, 2;
+
+statement ok
+INSERT INTO j225_tb SELECT 20 + {round};
+
+statement ok
+PRAGMA refresh('j225_tx');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM j225_tx EXCEPT ALL SELECT * FROM expected_j225_tx)
+    UNION ALL (SELECT * FROM expected_j225_tx EXCEPT ALL SELECT * FROM j225_tx));
+----
+0
+
+endloop

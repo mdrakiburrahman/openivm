@@ -259,6 +259,20 @@ static void CollectAliases(TableRef &ref, case_insensitive_set_t &aliases) {
 	}
 }
 
+// The FROM-tree relation named relation, or the whole tree when relation is empty.
+static TableRef *StarSource(TableRef &ref, const string &relation) {
+	if (relation.empty()) {
+		return &ref;
+	}
+	if (ref.type == TableReferenceType::JOIN) {
+		auto left = StarSource(*ref.Cast<JoinRef>().left, relation);
+		return left ? left : StarSource(*ref.Cast<JoinRef>().right, relation);
+	}
+	case_insensitive_set_t aliases;
+	CollectAliases(ref, aliases);
+	return aliases.count(relation) ? &ref : nullptr;
+}
+
 // SELECT * over a FROM tree as qualified column references, so that same-named columns of
 // joined relations stay apart. USING columns appear once.
 static bool ExpandStar(TableRef &ref, const std::function<vector<string>(const string &)> &table_columns,
@@ -541,13 +555,14 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 			out.distinct_output = true;
 		}
 	}
+	// Plain views are inlined before any part of the query is saved as SQL.
+	InlinePlainViews(*select, plain_view_sql);
 	if (select->from_table->type == TableReferenceType::JOIN) {
 		auto &join = select->from_table->Cast<JoinRef>();
 		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
 			if (!join.condition && join.using_columns.empty()) {
 				return false;
 			}
-			InlinePlainViews(*select, plain_view_sql);
 			string table;
 			string alias;
 			// A WHERE that reads other relations makes the left side a derived input over them.
@@ -658,7 +673,6 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	}
 	meta.join_type = anti ? SemiAntiJoinType::ANTI : SemiAntiJoinType::SEMI;
 	meta.post_filter = StringUtil::Join(filters, " AND ");
-	InlinePlainViews(*select, plain_view_sql);
 	bool right_limited = std::any_of(right->modifiers.begin(), right->modifiers.end(), [](const auto &modifier) {
 		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
 		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER;
@@ -687,7 +701,10 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 		meta.left_alias = "openivm_left";
 		if (out.output_exprs.empty()) {
 			out.star_output = true;
-			if (!ExpandStar(*select->from_table, table_columns, out.output_exprs, meta.output_cols)) {
+			// A qualified star (a.*) reads only the relation it names.
+			auto source = StarSource(*select->from_table,
+			                         select->select_list[0]->Cast<StarExpression>().RelationName().GetIdentifierName());
+			if (!source || !ExpandStar(*source, table_columns, out.output_exprs, meta.output_cols)) {
 				return false;
 			}
 			for (auto &name : meta.output_cols) {
