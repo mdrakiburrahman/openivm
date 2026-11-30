@@ -307,13 +307,21 @@ public:
 		auto &select = node.Cast<SelectNode>();
 		bool row_local = root ? !HasSubquery(select) : IsRowLocal(select);
 		row_local_view = row_local_view && row_local;
+		// Deduplicating delta rows can merge their old and new representations (-0.0 and 0.0) that a
+		// later expression tells apart; discovery tolerates duplicates, so keep every delta row.
+		if (!root && row_local && select.from_table && TaintOf(*select.from_table) != DeltaTaint::NONE) {
+			select.modifiers.clear();
+			select.groups = GroupByNode();
+		}
 		idx_t pending_before = pending_markers.size();
 		idx_t before = rewrites;
 		if (select.from_table && !Rewrite(select.from_table)) {
 			return false;
 		}
-		// Superset rows change the values an aggregate below the root, a window or a subquery computes.
-		if (!row_local && (rewrites != before || ReadsRewrite(select))) {
+		// Partial or superset rows change the values an aggregate below the root, a window or a
+		// subquery computes.
+		if (!row_local && (rewrites != before || ReadsRewrite(select) ||
+		                   (select.from_table && TaintOf(*select.from_table) != DeltaTaint::NONE))) {
 			return false;
 		}
 		if (pending_markers.size() == pending_before) {
@@ -347,6 +355,7 @@ public:
 	}
 
 	bool has_filtering_join = false;
+	bool uses_mark_probe = false;
 	//! No outer join, subquery expression or non-row-local SELECT below the root.
 	bool row_local_view = true;
 	idx_t rewrites = 0;
@@ -546,15 +555,16 @@ private:
 		if (!Rewrite(join.left)) {
 			return false;
 		}
-		bool left_rewritten = rewrites != before || ReadsRewrite(*join.left);
+		bool left_changed = rewrites != before || ReadsRewrite(*join.left) || TaintOf(*join.left) != DeltaTaint::NONE;
 		before = rewrites;
 		if (!Rewrite(join.right)) {
 			return false;
 		}
-		bool right_rewritten = rewrites != before || ReadsRewrite(*join.right);
-		// Superset rows on the null-supplying side hide the null-extended rows of the view.
-		if ((right_rewritten && IsNullSupplying(join.type, true)) ||
-		    (left_rewritten && IsNullSupplying(join.type, false))) {
+		bool right_changed =
+		    rewrites != before || ReadsRewrite(*join.right) || TaintOf(*join.right) != DeltaTaint::NONE;
+		// Changed or superset rows on the null-supplying side miss or hide the null-extended rows.
+		if ((right_changed && IsNullSupplying(join.type, true)) ||
+		    (left_changed && IsNullSupplying(join.type, false))) {
 			return false;
 		}
 		row_local_view = row_local_view && !IsNullSupplying(join.type, true) && !IsNullSupplying(join.type, false);
@@ -583,6 +593,7 @@ private:
 		}
 		if (mark) {
 			// A kept MARK join stays a hash join; its marker then filters the affected rows.
+			uses_mark_probe |= right != DeltaTaint::NONE;
 			pending_markers.push_back(right != DeltaTaint::NONE);
 			ref = WithAnyMarker(std::move(ref));
 		}
@@ -599,26 +610,32 @@ private:
 // Rows the rewrite adds were never evaluated by the view, so an expression over them may fail
 // (e.g. a cast of a value the view always filtered out). Rows of the view's old or new state
 // evaluate as before; TRY only turns failures on the added rows into NULL.
-static void GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression) {
+static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression) {
+	if (expression->IsScalar() && !expression->HasSubquery()) {
+		return false;
+	}
+	bool guarded = false;
+	auto guard_child = [&](unique_ptr<ParsedExpression> &child) {
+		guarded |= GuardExpression(context, child);
+	};
 	auto expression_class = expression->GetExpressionClass();
 	bool may_fail = expression_class == ExpressionClass::CAST && !expression->Cast<CastExpression>().IsTryCast();
 	if (expression_class == ExpressionClass::FUNCTION) {
 		may_fail = AreConsistentScalarFunctions(context, {expression->Cast<FunctionExpression>()});
 	} else if (expression_class == ExpressionClass::SUBQUERY) {
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    *expression->Cast<SubqueryExpression>().Subquery()->node,
-		    [&](unique_ptr<ParsedExpression> &child) { GuardExpression(context, child); });
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*expression->Cast<SubqueryExpression>().Subquery()->node,
+		                                                     guard_child);
 	}
 	if (!may_fail) {
-		ParsedExpressionIterator::EnumerateChildren(
-		    *expression, [&](unique_ptr<ParsedExpression> &child) { GuardExpression(context, child); });
-		return;
+		ParsedExpressionIterator::EnumerateChildren(*expression, guard_child);
+		return guarded;
 	}
 	// Keep the output name; GROUP BY matches select-list expressions regardless of alias.
 	auto name = expression->GetName();
 	expression->ClearAlias();
 	expression = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_TRY, std::move(expression));
 	expression->SetAlias(std::move(name));
+	return true;
 }
 
 struct FilteringJoinVariant {
@@ -676,7 +693,7 @@ static unique_ptr<TableRef> ParseTableRef(const string &sql) {
 static bool RewriteFilteringJoinsForAffectedGroups(ClientContext &context, string &variant_sql,
                                                    const string &delta_rows_sql,
                                                    const vector<GroupRecomputeDeltaSpec> &delta_table_specs,
-                                                   FilteringJoinVariant &result) {
+                                                   bool widens, SqlDialect dialect, FilteringJoinVariant &result) {
 	auto parser = Parser::GetBuiltinParser();
 	try {
 		parser.ParseQuery(variant_sql);
@@ -697,16 +714,21 @@ static bool RewriteFilteringJoinsForAffectedGroups(ClientContext &context, strin
 	}
 	auto &root = *parser.statements[0]->Cast<SelectStatement>().node;
 	FilteringJoinAffectedRewriter rewriter(context, std::move(changed_sources));
-	if (!rewriter.Rewrite(root, true)) {
+	if (!rewriter.Rewrite(root, true) || (dialect == SqlDialect::SPARK && rewriter.uses_mark_probe)) {
 		return false;
 	}
 	result.has_filtering_join = rewriter.has_filtering_join;
 	result.row_local_view = rewriter.row_local_view;
-	if (rewriter.rewrites > 0) {
-		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote %llu SEMI/ANTI/MARK joins over a delta\n",
-		                    static_cast<unsigned long long>(rewriter.rewrites));
+	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote %llu SEMI/ANTI/MARK joins over a delta\n",
+	                    static_cast<unsigned long long>(rewriter.rewrites));
+	// Dropped filters and widened deleted rows both reach rows the view never evaluated.
+	if (rewriter.rewrites > 0 || (widens && rewriter.has_filtering_join)) {
+		bool guarded = false;
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    root, [&](unique_ptr<ParsedExpression> &expression) { GuardExpression(context, expression); });
+		    root, [&](unique_ptr<ParsedExpression> &expression) { guarded |= GuardExpression(context, expression); });
+		if (guarded && dialect == SqlDialect::SPARK) {
+			return false; // Spark has no generic TRY.
+		}
 	}
 	ReplaceDeltaProbe(root, *delta);
 	variant_sql = parser.statements[0]->ToString();
@@ -735,7 +757,7 @@ static string BuildAffectedGroupCascadeSQL(const string &view_name, const string
 
 // Columns whose equal values can differ in representation (-0.0 and 0.0), so the current diff
 // also replaces groups whose rows change only in such a value.
-static string RepresentationWitnesses(ClientContext &context, const string &data_table) {
+static string RepresentationWitnesses(ClientContext &context, const string &data_table, SqlDialect dialect) {
 	auto table = ParseTableRef(data_table);
 	string witnesses;
 	if (!table || table->type != TableReferenceType::BASE_TABLE) {
@@ -748,8 +770,16 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 			return;
 		}
 		for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
-			auto witness = SqlUtils::ValueIdentitySQL(SqlUtils::QuoteIdentifier(column.GetName().GetIdentifierName()),
-			                                          column.GetType(), "");
+			auto name = SqlUtils::QuoteIdentifier(column.GetName().GetIdentifierName());
+			auto type = column.GetType();
+			auto witness = SqlUtils::ValueIdentitySQL(name, type);
+			if (dialect != SqlDialect::DUCKDB && StringUtil::StartsWith(witness, "openivm_internal_value_key(")) {
+				if (dialect != SqlDialect::SPARK || type.id() != LogicalTypeId::INTERVAL) {
+					throw NotImplementedException(
+					    "Lossless group-recompute identity for this type requires native DuckDB execution");
+				}
+				witness = "CAST(" + name + " AS STRING)";
+			}
 			if (!witness.empty()) {
 				witnesses += ", " + witness;
 			}
@@ -1331,10 +1361,10 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				outcome->handled_cascade_delta = true;
 			}
 			D_ASSERT(options.cascade_context);
-			return CompileGroupRecompute(*options.cascade_context, view_name, options.view_query_sql,
-			                             options.group_column_names, *options.cascade_delta_specs,
-			                             options.catalog_prefix,
-			                             /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA);
+			return CompileGroupRecompute(
+			    *options.cascade_context, view_name, options.view_query_sql, options.group_column_names,
+			    *options.cascade_delta_specs, options.catalog_prefix,
+			    /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "", "", true, options.dialect);
 		}
 		// Group-recompute strategy: delete affected groups, re-insert from original query.
 		// Always triggered by non-summable columns (LIST aggregates, VARCHAR literals,
@@ -1992,7 +2022,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const vector<GroupRecomputeDeltaSpec> &delta_table_specs, const string &catalog_prefix,
                              bool emit_cascade_delta, GroupRecomputeAffectedMode affected_mode,
                              const string &additional_affected_groups, const string &affected_query_sql,
-                             bool has_source_deletes) {
+                             bool has_source_deletes, SqlDialect dialect) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
@@ -2005,7 +2035,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	string group_csv = SqlUtils::JoinQuotedColumns(group_columns);
 	auto current_diff = [&]() {
 		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, catalog_prefix,
-		                                         emit_cascade_delta, RepresentationWitnesses(context, data_table));
+		                                         emit_cascade_delta,
+		                                         RepresentationWitnesses(context, data_table, dialect));
 	};
 
 	string affected_temp_table = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
@@ -2094,10 +2125,11 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			// Decided per refresh: only sources with pending deltas get a variant, so the stored
 			// group_recompute_affected_mode stays source_delta.
 			FilteringJoinVariant filtering;
-			bool superset = RewriteFilteringJoinsForAffectedGroups(context, filtered_variants[occurrence],
-			                                                       delta_subselect, delta_table_specs, filtering);
-			bool widen = has_source_deletes && filtering.has_filtering_join &&
-			             EstimateGroupRecomputeAffectedVariants(delta_table_specs) > 1;
+			bool may_widen = has_source_deletes && EstimateGroupRecomputeAffectedVariants(delta_table_specs) > 1;
+			bool superset =
+			    RewriteFilteringJoinsForAffectedGroups(context, filtered_variants[occurrence], delta_subselect,
+			                                           delta_table_specs, may_widen, dialect, filtering);
+			bool widen = may_widen && filtering.has_filtering_join;
 			if (!superset || (widen && !filtering.row_local_view)) {
 				OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; no affected-row "
 				                    "superset through a SEMI/ANTI/MARK join\n");

@@ -1445,6 +1445,310 @@ SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view})
 
 endloop
 
+# The delta reaches the null-supplying side of an outer join, or an aggregate below the root,
+# through a SEMI join that needs no rewrite: the NULL group and the partial-count key change.
+statement ok
+CREATE TABLE lp(id INT);
+
+statement ok
+CREATE TABLE la(id INT, v INT, g INT);
+
+statement ok
+CREATE TABLE lb(v INT);
+
+statement ok
+INSERT INTO lp VALUES (1);
+
+statement ok
+INSERT INTO la VALUES (1, 7, 1), (2, 8, 1);
+
+statement ok
+INSERT INTO lb VALUES (8);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_ls AS SELECT x.v, COUNT(*) AS n FROM lp LEFT JOIN (SELECT * FROM la WHERE EXISTS (SELECT 1 FROM lb WHERE lb.v = la.v)) x ON lp.id = x.id GROUP BY x.v;
+
+statement ok
+CREATE VIEW q_ls AS SELECT x.v, COUNT(*) AS n FROM lp LEFT JOIN (SELECT * FROM la WHERE EXISTS (SELECT 1 FROM lb WHERE lb.v = la.v)) x ON lp.id = x.id GROUP BY x.v;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_lpart AS SELECT n, COUNT(*) AS c FROM (SELECT la.g, COUNT(*) AS n FROM la WHERE EXISTS (SELECT 1 FROM lb WHERE lb.v = la.v) GROUP BY la.g) s GROUP BY n;
+
+statement ok
+CREATE VIEW q_lpart AS SELECT n, COUNT(*) AS c FROM (SELECT la.g, COUNT(*) AS n FROM la WHERE EXISTS (SELECT 1 FROM lb WHERE lb.v = la.v) GROUP BY la.g) s GROUP BY n;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_lpart', 'mv_ls') ORDER BY 1;
+----
+mv_lpart	6
+mv_ls	6
+
+statement ok
+INSERT INTO lb VALUES (7);
+
+# refresh after inserting only into the subquery table
+foreach view ls lpart
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM lb WHERE v = 8;
+
+statement ok
+INSERT INTO la VALUES (3, 9, 2), (4, 7, 2);
+
+statement ok
+INSERT INTO lp VALUES (2), (3);
+
+statement ok
+UPDATE la SET v = 9 WHERE id = 1;
+
+statement ok
+INSERT INTO lb VALUES (9);
+
+# refresh after a mixed batch on all three tables
+foreach view ls lpart
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# Deduplicating the delta rows must not merge -0.0 and 0.0 when a later expression tells them apart.
+statement ok
+CREATE TABLE za2(k BOOLEAN);
+
+statement ok
+CREATE TABLE zb2(x DOUBLE);
+
+statement ok
+INSERT INTO za2 VALUES (true), (false), (false);
+
+statement ok
+INSERT INTO zb2 VALUES ('-0'::DOUBLE);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_zs AS SELECT k, COUNT(*) AS n FROM za2 WHERE za2.k NOT IN (SELECT signbit(x) FROM zb2 GROUP BY x) GROUP BY k;
+
+statement ok
+CREATE VIEW q_zs AS SELECT k, COUNT(*) AS n FROM za2 WHERE za2.k NOT IN (SELECT signbit(x) FROM zb2 GROUP BY x) GROUP BY k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_zd AS SELECT k, COUNT(*) AS n FROM za2 WHERE k IN (SELECT signbit(x) FROM zb2 GROUP BY x) GROUP BY k;
+
+statement ok
+CREATE VIEW q_zd AS SELECT k, COUNT(*) AS n FROM za2 WHERE k IN (SELECT signbit(x) FROM zb2 GROUP BY x) GROUP BY k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_zd', 'mv_zs') ORDER BY 1;
+----
+mv_zd	6
+mv_zs	6
+
+statement ok
+DELETE FROM zb2;
+
+statement ok
+INSERT INTO zb2 VALUES ('0'::DOUBLE);
+
+# refresh after replacing -0.0 by 0.0
+foreach view zs zd
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO zb2 VALUES ('-0'::DOUBLE), (1.5);
+
+statement ok
+DELETE FROM zb2 WHERE x = 1.5;
+
+statement ok
+INSERT INTO za2 VALUES (true);
+
+# refresh after adding -0.0 back in a mixed batch
+foreach view zs zd
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# Deleted-row widening alone (no join rewritten) also reaches rows the view never cast.
+statement ok
+CREATE TABLE xa3(id INT, t VARCHAR);
+
+statement ok
+CREATE TABLE xb3(id INT);
+
+statement ok
+CREATE TABLE xc3(id INT);
+
+statement ok
+CREATE TABLE xd3(id INT);
+
+statement ok
+INSERT INTO xa3 VALUES (1, 'bad');
+
+statement ok
+INSERT INTO xb3 VALUES (1);
+
+statement ok
+INSERT INTO xc3 VALUES (1);
+
+statement ok
+INSERT INTO xd3 VALUES (2);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_wc AS SELECT CAST(xa.t AS INT) AS g, COUNT(*) AS n FROM xa3 xa JOIN xc3 ON xa.id = xc3.id JOIN xd3 ON xa.id = xd3.id WHERE EXISTS (SELECT 1 FROM xb3 WHERE xb3.id = xa.id) GROUP BY g;
+
+statement ok
+CREATE VIEW q_wc AS SELECT CAST(xa.t AS INT) AS g, COUNT(*) AS n FROM xa3 xa JOIN xc3 ON xa.id = xc3.id JOIN xd3 ON xa.id = xd3.id WHERE EXISTS (SELECT 1 FROM xb3 WHERE xb3.id = xa.id) GROUP BY g;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_wc') ORDER BY 1;
+----
+mv_wc	6
+
+statement ok
+DELETE FROM xa3 WHERE id = 1;
+
+statement ok
+DELETE FROM xc3 WHERE id = 1;
+
+statement ok
+INSERT INTO xd3 VALUES (1);
+
+
+
+# refresh after deleting the joined rows of a never-cast value
+foreach view wc
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO xa3 VALUES (4, '4'), (5, 'worse');
+
+statement ok
+INSERT INTO xc3 VALUES (4), (5);
+
+statement ok
+INSERT INTO xd3 VALUES (4), (5);
+
+statement ok
+INSERT INTO xb3 VALUES (4);
+
+statement ok
+DELETE FROM xd3 WHERE id = 2;
+
+# refresh after a mixed batch with another never-cast value
+foreach view wc
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# Spark compiles neither use DuckDB's generic TRY nor export the private value-key helper.
+statement ok
+CREATE TABLE sp_a(k INT, v INTERVAL);
+
+statement ok
+CREATE TABLE sp_b(k INT);
+
+statement ok
+INSERT INTO sp_a VALUES (1, INTERVAL 1 DAY);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sp AS SELECT sp_a.k % 2 AS g, MAX(v) AS m FROM sp_a WHERE NOT EXISTS (SELECT 1 FROM sp_b WHERE sp_b.k = sp_a.k) GROUP BY g;
+
+statement ok
+INSERT INTO sp_b VALUES (1);
+
+statement ok
+INSERT INTO sp_a VALUES (2, INTERVAL 2 DAY);
+
+query III
+SELECT count(*) > 0, count(*) FILTER (WHERE sql LIKE '%TRY(%'), count(*) FILTER (WHERE sql LIKE '%openivm_internal_value_key%')
+FROM openivm_compile_with_facts('mv_sp', '{"target_dialect":"spark","compile_only":true}');
+----
+true	0	0
+
+query I
+SELECT count(*) > 0
+FROM openivm_compile_with_facts('mv_sp', '{"target_dialect":"spark","compile_only":true}')
+WHERE sql LIKE '%EXCEPT ALL%' AND sql LIKE '%CAST(m AS STRING)%';
+----
+true
+
 # NOT IN over a large left input: the affected-group discovery must stay a hash join on
 # the subquery keys (a nested loop over the left input takes tens of seconds here).
 statement ok
