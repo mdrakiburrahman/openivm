@@ -461,3 +461,358 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A window over a nested top-k: rows the top-k admits or evicts change their partitions although no source delta row
+# names them. Affected partitions come from the rows that entered or left the top-k, so the views stay partition
+# scoped (WINDOW_PARTITION, 5).
+# ---------------------------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE win_t(id INT, g INT, x INT);
+
+statement ok
+INSERT INTO win_t VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30), (4, 3, 40), (5, 2, 50), (6, 1, 60), (7, 3, 70), (8, 4, 80);
+
+statement ok
+CREATE TABLE win_dim(g INT, label VARCHAR);
+
+statement ok
+INSERT INTO win_dim VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four');
+
+# Rows tied on k rise in g and x together, so every tie-breaker order picks the same rows.
+statement ok
+CREATE TABLE win_tie_t(k INT, g INT, x INT);
+
+statement ok
+INSERT INTO win_tie_t VALUES (1, 1, 1), (2, 1, 5), (2, 2, 6), (2, 3, 7), (3, 1, 9);
+
+statement ok
+CREATE MATERIALIZED VIEW win_rn AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_rn AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE MATERIALIZED VIEW win_sum AS SELECT id, g, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 4) q;
+
+statement ok
+CREATE VIEW expected_win_sum AS SELECT id, g, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 4) q;
+
+statement ok
+CREATE MATERIALIZED VIEW win_offset AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn, SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (SELECT id, g, x FROM win_t ORDER BY id DESC LIMIT 4 OFFSET 1) q;
+
+statement ok
+CREATE VIEW expected_win_offset AS SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn, SUM(x) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM (SELECT id, g, x FROM win_t ORDER BY id DESC LIMIT 4 OFFSET 1) q;
+
+# The visible key is a function of the partition key.
+statement ok
+CREATE MATERIALIZED VIEW win_key_expr AS SELECT g + 100 AS gk, id, LAG(x) OVER (PARTITION BY g ORDER BY id) AS prev FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_key_expr AS SELECT g + 100 AS gk, id, LAG(x) OVER (PARTITION BY g ORDER BY id) AS prev FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+# The partition key comes from a joined dimension whose labels change.
+statement ok
+CREATE MATERIALIZED VIEW win_join AS SELECT q.id, d.label, ROW_NUMBER() OVER (PARTITION BY d.label ORDER BY q.id) AS rn FROM (SELECT id, g FROM win_t ORDER BY id LIMIT 4) q JOIN win_dim d ON q.g = d.g;
+
+statement ok
+CREATE VIEW expected_win_join AS SELECT q.id, d.label, ROW_NUMBER() OVER (PARTITION BY d.label ORDER BY q.id) AS rn FROM (SELECT id, g FROM win_t ORDER BY id LIMIT 4) q JOIN win_dim d ON q.g = d.g;
+
+statement ok
+CREATE MATERIALIZED VIEW win_tie AS SELECT g, x, RANK() OVER (PARTITION BY g ORDER BY x) AS r FROM (SELECT g, x FROM win_tie_t ORDER BY k LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_win_tie AS SELECT g, x, RANK() OVER (PARTITION BY g ORDER BY x) AS r FROM (SELECT g, x FROM win_tie_t ORDER BY k, g, x LIMIT 3) q;
+
+# A filter above the window.
+statement ok
+CREATE MATERIALIZED VIEW win_filter AS SELECT id, g, x, rn FROM (SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 6) q) r WHERE rn <= 2;
+
+statement ok
+CREATE VIEW expected_win_filter AS SELECT id, g, x, rn FROM (SELECT id, g, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 6) q) r WHERE rn <= 2;
+
+# The partition key is not selected: the data table keeps it as a hidden column, and partitions are scoped by it.
+statement ok
+CREATE MATERIALIZED VIEW win_hidden AS SELECT id, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_hidden AS SELECT id, x, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM (SELECT id, g, x FROM win_t ORDER BY id LIMIT 5) q;
+
+# Two windows share only g (the second also partitions by a computed key); g is not selected.
+statement ok
+CREATE MATERIALIZED VIEW win_hidden_multi AS SELECT id, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g, x > 30) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 5) q;
+
+statement ok
+CREATE VIEW expected_win_hidden_multi AS SELECT id, SUM(x) OVER (PARTITION BY g) AS s, COUNT(*) OVER (PARTITION BY g, x > 30) AS c FROM (SELECT id, g, x FROM win_t ORDER BY x DESC LIMIT 5) q;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'win_%' ORDER BY view_sql_name;
+----
+win_filter	5
+win_hidden	5
+win_hidden_multi	5
+win_join	5
+win_key_expr	5
+win_offset	5
+win_rn	5
+win_sum	5
+win_tie	5
+
+# The hidden key stays out of the user-facing view.
+query I
+SELECT COUNT(*) FROM (DESCRIBE win_hidden) WHERE column_name LIKE 'openivm_%';
+----
+0
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 1: new rows rank first and evict rows into the next partition's boundary, a selected row moves to another
+# partition, a promoted row's payload changes, a transient row comes and goes, and a dimension label changes.
+statement ok
+INSERT INTO win_t VALUES (0, 4, 5), (-1, 2, 99), (9, 1, 95);
+
+statement ok
+UPDATE win_t SET g = 3 WHERE id = 2;
+
+statement ok
+UPDATE win_t SET x = x + 1 WHERE id IN (5, 6);
+
+statement ok
+INSERT INTO win_t VALUES (-7, 1, 1);
+
+statement ok
+DELETE FROM win_t WHERE id = -7;
+
+statement ok
+UPDATE win_dim SET label = 'uno' WHERE g = 1;
+
+statement ok
+INSERT INTO win_tie_t VALUES (0, 2, 2);
+
+statement ok
+DELETE FROM win_tie_t WHERE k = 1;
+
+# Each view recomputes only the affected partitions.
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+query I
+SELECT bool_or(sql LIKE '%openivm_affected_%') FROM openivm_compile_with_facts('{mv}', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+endloop
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 2: ORDER BY key updates move rows below the boundary and back, partition keys change on rows inside and
+# outside the selection, a whole partition is deleted, and ties on k are reshuffled.
+statement ok
+UPDATE win_t SET id = id + 20 WHERE id IN (-1, 1);
+
+statement ok
+UPDATE win_t SET id = -3 WHERE id = 8;
+
+statement ok
+UPDATE win_t SET g = 2 WHERE id IN (3, 7);
+
+statement ok
+DELETE FROM win_t WHERE g = 4;
+
+statement ok
+UPDATE win_t SET x = 200 WHERE id = 21;
+
+statement ok
+INSERT INTO win_dim VALUES (5, 'five');
+
+statement ok
+UPDATE win_dim SET g = 5 WHERE label = 'three';
+
+statement ok
+INSERT INTO win_tie_t VALUES (2, 4, 8), (2, 0, 4);
+
+statement ok
+UPDATE win_tie_t SET k = 5 WHERE g = 1;
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 3: the sources are emptied and refilled with duplicates in one batch.
+statement ok
+DELETE FROM win_t;
+
+statement ok
+INSERT INTO win_t VALUES (1, 1, 10), (1, 1, 10), (2, 2, 20), (3, NULL, 30), (4, NULL, 40), (5, 2, 50);
+
+statement ok
+UPDATE win_t SET g = 3 WHERE id = 5;
+
+statement ok
+DELETE FROM win_tie_t;
+
+statement ok
+INSERT INTO win_tie_t VALUES (1, 1, 1), (1, 1, 1), (2, 2, 2);
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 4, insert-only: new rows outrank the whole selection and evict every row.
+statement ok
+INSERT INTO win_t VALUES (-10, 1, 100), (-9, 2, 90), (-8, 1, 80), (-7, 3, 70), (-6, NULL, 60), (-5, 2, 300);
+
+statement ok
+INSERT INTO win_tie_t VALUES (0, 3, 3), (0, 4, 4), (0, 5, 5);
+
+foreach mv win_rn win_sum win_offset win_key_expr win_join win_tie win_filter win_hidden win_hidden_multi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Pre-delta state of a top-k input: rows of changed tuples are matched to the delta on comparable columns only. A
+# LIST column is left out of the match (rows sharing an id move to the consolidated side together), and a scan with
+# no comparable column consolidates every row.
+# ---------------------------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE nest_t(id INT, tags INT[]);
+
+statement ok
+INSERT INTO nest_t VALUES (1, [1]), (2, [2, 2]), (2, [2, 3]), (3, []), (4, NULL), (5, [5]);
+
+statement ok
+CREATE TABLE allnest_t(v INT[]);
+
+statement ok
+INSERT INTO allnest_t VALUES ([3]), ([1, 2]), ([1, 2]), ([2]), (NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW nest_topk AS SELECT COUNT(*) AS n, SUM(len(tags)) AS l, COUNT(DISTINCT tags) AS d FROM (SELECT id, tags FROM nest_t ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_nest_topk AS SELECT COUNT(*) AS n, SUM(len(tags)) AS l, COUNT(DISTINCT tags) AS d FROM (SELECT id, tags FROM nest_t ORDER BY id, tags LIMIT 3) q;
+
+statement ok
+CREATE MATERIALIZED VIEW allnest_topk AS SELECT COUNT(*) AS c, SUM(len(v)) AS l, MIN(v[1]) AS m FROM (SELECT v FROM allnest_t ORDER BY v LIMIT 3) q;
+
+statement ok
+CREATE VIEW expected_allnest_topk AS SELECT COUNT(*) AS c, SUM(len(v)) AS l, MIN(v[1]) AS m FROM (SELECT v FROM allnest_t ORDER BY v LIMIT 3) q;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name IN ('nest_topk', 'allnest_topk') AND type = 3;
+----
+0
+
+foreach mv nest_topk allnest_topk
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Same-id rows change only their LIST, a duplicate tuple loses one copy, a row enters the selection and one is
+# evicted, all in one batch.
+statement ok
+UPDATE nest_t SET tags = [9] WHERE id = 2 AND tags = [2, 2];
+
+statement ok
+INSERT INTO nest_t VALUES (0, [7, 7]), (2, [2, 3]);
+
+statement ok
+DELETE FROM nest_t WHERE id = 1;
+
+statement ok
+UPDATE nest_t SET id = 6 WHERE id = 0;
+
+statement ok
+INSERT INTO allnest_t VALUES ([0]), ([1, 2]);
+
+statement ok
+DELETE FROM allnest_t WHERE v = [2];
+
+statement ok
+UPDATE allnest_t SET v = [1] WHERE v = [3];
+
+foreach mv nest_topk allnest_topk
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop

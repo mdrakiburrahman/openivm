@@ -191,6 +191,32 @@ DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, uniqu
 	return {std::move(remap_proj), compact_mul_binding};
 }
 
+int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, TableCatalogEntry &table,
+                                 DeltaSourceState &state) {
+	if (state.has_last_snapshot) {
+		return state.last_snapshot;
+	}
+	auto catalog_name = table.ParentCatalog().GetName().GetIdentifierName();
+	auto schema_name = table.schema.name.GetIdentifierName();
+	auto table_name = table.name.GetIdentifierName();
+	// Reuse the compiler metadata connection, including its transaction-local snapshot.
+	auto snap_result = con.Query("SELECT last_snapshot_id FROM " + string(openivm::DELTA_TABLES_TABLE) +
+	                             " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
+	                             RefreshMetadata::SourcePredicate(table_name, catalog_name, schema_name));
+	if (snap_result->HasError()) {
+		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
+		                                            view_name + "': " + snap_result->GetError());
+	}
+	if (snap_result->RowCount() == 0 || snap_result->Collection().GetValue(0, 0).IsNull()) {
+		throw Exception(ExceptionType::CATALOG,
+		                "IVM: no snapshot ID recorded for DuckLake table '" + table_name + "' in view '" + view_name +
+		                    "' (metadata may be missing — try DROP MATERIALIZED VIEW and recreate)");
+	}
+	state.last_snapshot = snap_result->Collection().GetValue(0, 0).GetValue<int64_t>();
+	state.has_last_snapshot = true;
+	return state.last_snapshot;
+}
+
 // ============================================================================
 // DuckLake delta scan: direct plan construction using native catalog types
 // ============================================================================
@@ -210,35 +236,17 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 		                        source_bindings.size());
 	}
 	auto table_ref = old_get->GetTable();
-	string catalog_name = table_ref->ParentCatalog().GetName().GetIdentifierName();
-	string schema_name = table_ref->schema.name.GetIdentifierName();
 	string table_name = table_ref.get()->name.GetIdentifierName();
 
-	OPENIVM_DEBUG_PRINT("[DuckLake] Creating delta node for '%s.%s'\n", catalog_name.c_str(), table_name.c_str());
+	OPENIVM_DEBUG_PRINT("[DuckLake] Creating delta node for '%s.%s'\n",
+	                    table_ref->ParentCatalog().GetName().GetIdentifierName().c_str(), table_name.c_str());
 	OPENIVM_DEBUG_PRINT("[DuckLake] Source scan columns=%zu projections=", old_get->GetColumnIds().size());
 	for (auto projection : old_get->projection_ids) {
 		OPENIVM_DEBUG_PRINT(" %zu", static_cast<size_t>(projection.GetIndex()));
 	}
 	OPENIVM_DEBUG_PRINT("\n");
 
-	// Reuse the compiler metadata connection, including its transaction-local snapshot.
-	if (!state.has_last_snapshot) {
-		auto snap_result = con.Query("SELECT last_snapshot_id FROM " + string(openivm::DELTA_TABLES_TABLE) +
-		                             " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
-		                             RefreshMetadata::SourcePredicate(table_name, catalog_name, schema_name));
-		if (snap_result->HasError()) {
-			throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
-			                                            view_name + "': " + snap_result->GetError());
-		}
-		if (snap_result->RowCount() == 0 || snap_result->Collection().GetValue(0, 0).IsNull()) {
-			throw Exception(ExceptionType::CATALOG,
-			                "IVM: no snapshot ID recorded for DuckLake table '" + table_name + "' in view '" +
-			                    view_name + "' (metadata may be missing — try DROP MATERIALIZED VIEW and recreate)");
-		}
-		state.last_snapshot = snap_result->Collection().GetValue(0, 0).GetValue<int64_t>();
-		state.has_last_snapshot = true;
-	}
-	int64_t last_snap = state.last_snapshot;
+	int64_t last_snap = LoadDuckLakeLastSnapshot(con, view_name, table_ref->Cast<TableCatalogEntry>(), state);
 
 	// Get current snapshot from the old_get's existing DuckLake scan info (no SQL needed).
 	auto &old_func_info = old_get->function.function_info->Cast<DuckLakeFunctionInfo>();

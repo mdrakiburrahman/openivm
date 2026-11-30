@@ -35,7 +35,7 @@ namespace duckdb {
 
 static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context, TableFunctionBindInput &input,
                                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name)
+	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
 	string view_catalog_name = StringValue::Get(input.inputs[0]);
 	string view_name = StringValue::Get(input.inputs[2]);
 	OPENIVM_DEBUG_PRINT("View to be incrementally maintained: %s \n", view_name.c_str());
@@ -309,9 +309,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(DropEntryFunction(CatalogType::TABLE_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::SCHEMA_ENTRY));
 
-	loader.RegisterFunction(TableFunction("ComputeDelta",
-	                                      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                                      ComputeDeltaFunction, ComputeDeltaBind));
+	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
+	TableFunctionSet compute_delta(Identifier("ComputeDelta"));
+	compute_delta.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                                        ComputeDeltaFunction, ComputeDeltaBind));
+	compute_delta.AddFunction(
+	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                  ComputeDeltaFunction, ComputeDeltaBind));
+	loader.RegisterFunction(compute_delta);
 
 	// openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR)
 	//   → (refresh_type INTEGER, refresh_type_name VARCHAR, stmt_order INTEGER,

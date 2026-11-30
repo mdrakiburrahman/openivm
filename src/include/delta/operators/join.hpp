@@ -30,6 +30,9 @@ LogicalGet *GetLeafScan(const JoinLeafInfo &leaf);
 // The compile-fact delta shape recorded for table (empty when none is), matching partially qualified names.
 // When several keys match, the least optimistic shape wins.
 string FactDeltaShape(const openivm::CompileFacts &facts, TableCatalogEntry &table);
+// Whether the compile facts prove table has no pending delta: an UNCHANGED shape, or (outside compile-only) a refresh
+// activity count of zero.
+bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogEntry &table);
 
 // The delta of one join leaf inside a term: a delta scan for a bare GET, otherwise the compiled copied subtree.
 DeltaPlanFragment CompileRegularLeafDelta(const DeltaOperatorInput &input, ClientContext &context, Binder &binder,

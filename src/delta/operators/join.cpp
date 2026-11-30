@@ -914,6 +914,15 @@ static optional_ptr<const openivm::SourceDeltaActivity> FactDeltaActivity(const 
 	return nullptr;
 }
 
+bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogEntry &table) {
+	if (StringUtil::CIEquals(FactDeltaShape(facts, table), "UNCHANGED")) {
+		return true;
+	}
+	// Compile-only plans run later against deltas this compiler cannot see.
+	auto activity = facts.compile_only ? nullptr : FactDeltaActivity(facts, table);
+	return activity && activity->pending_rows == 0;
+}
+
 /// For each leaf, detect delta status in a single query per table, or from the
 /// refresh's delta activity (CompileFacts::delta_activity) when it already counted that source.
 /// Returns both insert_only_mask (no deletes) and empty_mask (no rows at all).

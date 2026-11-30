@@ -65,6 +65,7 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
@@ -3899,6 +3900,304 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
 		out.push_back(std::move(op));
 	}
 	return !out.empty();
+}
+
+static bool ContainsTopK(const LogicalOperator &node) {
+	if (node.type == LogicalOperatorType::LOGICAL_TOP_N || node.type == LogicalOperatorType::LOGICAL_LIMIT) {
+		return true;
+	}
+	return std::any_of(node.children.begin(), node.children.end(),
+	                   [](const unique_ptr<LogicalOperator> &child) { return ContainsTopK(*child); });
+}
+
+bool WindowReadsNestedTopK(const CreateMVPlanFacts &facts) {
+	return std::any_of(facts.windows.begin(), facts.windows.end(), [](const LogicalWindow *window) {
+		return std::any_of(window->children.begin(), window->children.end(),
+		                   [](const unique_ptr<LogicalOperator> &child) { return ContainsTopK(*child); });
+	});
+}
+
+// Rewrite every reference to `projection`'s outputs in `expr` into the projected expression.
+static bool InlineProjectionOutputs(unique_ptr<Expression> &expr, const LogicalProjection &projection) {
+	bool inlined = true;
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+	    expr, [&](BoundColumnRefExpression &ref, unique_ptr<Expression> &slot) {
+		    auto binding = ref.Binding();
+		    if (ref.Depth() != 0 || binding.table_index != projection.table_index ||
+		        binding.column_index >= projection.expressions.size()) {
+			    inlined = false;
+			    return;
+		    }
+		    slot = projection.expressions[binding.column_index]->Copy();
+	    });
+	return inlined;
+}
+
+unique_ptr<Expression> ExpressOutputOverWindowInput(LogicalOperator &root, idx_t output_index, LogicalWindow *&window) {
+	window = nullptr;
+	LogicalOperator *node = &root;
+	if (node->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+		if (node->children.size() != 1) {
+			return nullptr;
+		}
+		node = node->children[0].get();
+	}
+	node->ResolveOperatorTypes();
+	auto bindings = node->GetColumnBindings();
+	if (output_index >= bindings.size() || output_index >= node->types.size()) {
+		return nullptr;
+	}
+	unique_ptr<Expression> expr =
+	    make_uniq<BoundColumnRefExpression>(node->types[output_index], bindings[output_index]);
+	for (idx_t depth = 0; depth < LINEAR_BINDING_DEPTH; depth++) {
+		switch (node->type) {
+		case LogicalOperatorType::LOGICAL_WINDOW: {
+			auto &found = node->Cast<LogicalWindow>();
+			bool reads_window_result = false;
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    *expr, [&](const BoundColumnRefExpression &ref) {
+				    reads_window_result |= ref.Depth() != 0 || ref.Binding().table_index == found.window_index;
+			    });
+			if (reads_window_result || found.children.size() != 1) {
+				return nullptr;
+			}
+			window = &found;
+			return expr;
+		}
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			if (!InlineProjectionOutputs(expr, node->Cast<LogicalProjection>())) {
+				return nullptr;
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_TOP_N:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_ORDER_BY:
+			// Row selection and order keep every binding of the input.
+			break;
+		default:
+			return nullptr;
+		}
+		if (node->children.size() != 1) {
+			return nullptr;
+		}
+		node = node->children[0].get();
+	}
+	return nullptr;
+}
+
+// The window's input propagates exact row deltas: projections, filters, UNION ALL and inner joins over scans, down
+// to a nested top-k, whose maintained difference is an exact row delta whatever its own input computes.
+static bool IsRowDeltaWindowInput(const LogicalOperator &node, bool &found_top_k, idx_t depth) {
+	if (depth > 256) {
+		return false;
+	}
+	switch (node.type) {
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+		found_top_k = true;
+		return true;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		if (!AllRowLocalDeterministic(node.expressions)) {
+			return false;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_UNION:
+		if (!node.Cast<LogicalSetOperation>().setop_all) {
+			return false;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		if (node.Cast<LogicalComparisonJoin>().join_type != JoinType::INNER) {
+			return false;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_GET:
+		break;
+	default:
+		return false;
+	}
+	return std::all_of(node.children.begin(), node.children.end(), [&](const unique_ptr<LogicalOperator> &child) {
+		return IsRowDeltaWindowInput(*child, found_top_k, depth + 1);
+	});
+}
+
+// Column partition keys (as the window's input exposes them) that every window expression partitions by, in the
+// first expression's order. Each expression's partitions refine the partitions of these shared keys; a computed
+// partition key is simply not shared.
+static vector<ColumnBinding> SharedWindowPartitionBindings(const LogicalWindow &window) {
+	vector<ColumnBinding> shared;
+	for (idx_t i = 0; i < window.expressions.size(); i++) {
+		auto &expression = *window.expressions[i];
+		if (expression.GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+			return {};
+		}
+		vector<ColumnBinding> partitions;
+		for (auto &partition : expression.Cast<BoundWindowExpression>().Partitions()) {
+			if (partition->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    partition->Cast<BoundColumnRefExpression>().Depth() == 0) {
+				partitions.push_back(partition->Cast<BoundColumnRefExpression>().Binding());
+			}
+		}
+		if (i == 0) {
+			shared = std::move(partitions);
+			continue;
+		}
+		shared.erase(std::remove_if(shared.begin(), shared.end(),
+		                            [&](const ColumnBinding &binding) {
+			                            return std::find(partitions.begin(), partitions.end(), binding) ==
+			                                   partitions.end();
+		                            }),
+		             shared.end());
+	}
+	return shared;
+}
+
+// Whether `expr` reads at least one column and only columns in `keys`.
+static bool IsFunctionOfKeys(const Expression &expr, const std::function<bool(ColumnBinding)> &is_key) {
+	bool reads_column = false;
+	bool keyed = true;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expr, [&](const BoundColumnRefExpression &ref) {
+		reads_column = true;
+		keyed = keyed && is_key(ref.Binding());
+	});
+	return reads_column && keyed;
+}
+
+bool InjectHiddenWindowPartitionKeys(LogicalOperator &root) {
+	// The projections above the window on the unary output path, root first.
+	vector<LogicalProjection *> projections;
+	LogicalOperator *node = &root;
+	while (node->type != LogicalOperatorType::LOGICAL_WINDOW) {
+		if (node->children.size() != 1) {
+			return false;
+		}
+		switch (node->type) {
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			projections.push_back(&node->Cast<LogicalProjection>());
+			break;
+		case LogicalOperatorType::LOGICAL_FILTER:
+			if (!node->Cast<LogicalFilter>().projection_map.empty()) {
+				return false;
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		case LogicalOperatorType::LOGICAL_TOP_N:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_ORDER_BY:
+			break;
+		default:
+			return false;
+		}
+		node = node->children[0].get();
+	}
+	auto &window = node->Cast<LogicalWindow>();
+	if (projections.empty() || window.children.size() != 1 || !ContainsTopK(*window.children[0])) {
+		return false;
+	}
+	auto shared = SharedWindowPartitionBindings(window);
+	if (shared.empty()) {
+		return false;
+	}
+	auto is_shared = [&](ColumnBinding binding) {
+		return std::find(shared.begin(), shared.end(), binding) != shared.end();
+	};
+	auto outputs = projections.front()->expressions.size();
+	for (idx_t i = 0; i < outputs; i++) {
+		LogicalWindow *output_window = nullptr;
+		auto expr = ExpressOutputOverWindowInput(root, i, output_window);
+		if (expr && output_window == &window && IsFunctionOfKeys(*expr, is_shared)) {
+			return false;
+		}
+	}
+	auto &input = *window.children[0];
+	input.ResolveOperatorTypes();
+	auto input_bindings = input.GetColumnBindings();
+	for (idx_t k = 0; k < shared.size(); k++) {
+		auto position = std::find(input_bindings.begin(), input_bindings.end(), shared[k]);
+		if (position == input_bindings.end()) {
+			return false;
+		}
+		auto type = input.types[static_cast<idx_t>(position - input_bindings.begin())];
+		PropagateHiddenBindingThroughProjectionPath(projections, shared[k], type,
+		                                            string(openivm::WINDOW_KEY_PREFIX) + to_string(k));
+	}
+	root.ResolveOperatorTypes();
+	OPENIVM_DEBUG_PRINT("[CREATE MV] Exposed %zu hidden window partition keys over a nested top-k\n", shared.size());
+	return true;
+}
+
+bool BuildTopKWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &output_names,
+                                        vector<string> &partition_columns,
+                                        vector<RefreshMetadata::WindowPartitionLineageOp> &out) {
+	auto decline = [](const char *reason) {
+		OPENIVM_DEBUG_PRINT("[TOPK WINDOW] lineage declined: %s\n", reason);
+		return false;
+	};
+	partition_columns.clear();
+	out.clear();
+	if (!facts.root) {
+		return decline("no plan");
+	}
+	// Locate the window on the unary output path.
+	LogicalWindow *window = nullptr;
+	for (idx_t i = 0; i < output_names.size() && !window; i++) {
+		ExpressOutputOverWindowInput(*facts.root, i, window);
+	}
+	if (!window) {
+		return decline("no window on the unary output path");
+	}
+	bool found_top_k = false;
+	if (!IsRowDeltaWindowInput(*window->children[0], found_top_k, 0) || !found_top_k) {
+		return decline("window input does not propagate exact row deltas from a nested top-k");
+	}
+	// A partition key every window expression shares bounds each window's affected rows.
+	column_binding_set_t shared;
+	for (auto binding : SharedWindowPartitionBindings(*window)) {
+		if (!ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH)) {
+			return decline("cannot resolve partition binding");
+		}
+		shared.insert(binding);
+	}
+	if (shared.empty()) {
+		return decline("window expressions share no partition key");
+	}
+	// Every visible output that is a deterministic function of shared partition keys identifies its partition.
+	for (idx_t i = 0; i < output_names.size(); i++) {
+		auto &name = output_names[i];
+		auto same_name = [&](const string &other) {
+			return StringUtil::CIEquals(other, name);
+		};
+		bool hidden_key = StringUtil::StartsWith(name, openivm::WINDOW_KEY_PREFIX);
+		if ((IncrementalTableNames::IsInternalColumn(name) && !hidden_key) ||
+		    std::count_if(output_names.begin(), output_names.end(), same_name) != 1) {
+			continue;
+		}
+		LogicalWindow *path_window = nullptr;
+		auto expr = ExpressOutputOverWindowInput(*facts.root, i, path_window);
+		if (!expr || path_window != window || !IsRowLocalDeterministicExpression(*expr)) {
+			continue;
+		}
+		auto is_shared = [&](ColumnBinding binding) {
+			return ChaseIdentityBinding(binding, facts, LINEAR_BINDING_DEPTH) && shared.count(binding);
+		};
+		if (!IsFunctionOfKeys(*expr, is_shared)) {
+			continue;
+		}
+		partition_columns.push_back(name);
+		RefreshMetadata::WindowPartitionLineageOp op;
+		op.kind = WindowLineageKind::DELTA;
+		op.output_col = name;
+		out.push_back(std::move(op));
+	}
+	if (partition_columns.empty()) {
+		return decline("no visible output identifies the partition");
+	}
+	OPENIVM_DEBUG_PRINT("[TOPK WINDOW] %zu partition key outputs read from the window input delta\n",
+	                    partition_columns.size());
+	return true;
 }
 
 void ResolveWindowPartitionOutputNames(const CreateMVPlanFacts &facts, vector<string> &partition_columns,

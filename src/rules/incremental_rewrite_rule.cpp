@@ -20,6 +20,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/planner.hpp"
 
 namespace duckdb {
@@ -49,6 +50,62 @@ static void AddInsertNode(ClientContext &context, Binder &binder, unique_ptr<Log
 
 	insert_node->children.emplace_back(std::move(plan));
 	plan = std::move(insert_node);
+}
+
+// Detach the window on the view's unary output path and project its partition key outputs over the window's input.
+// Compiling the projection yields the partition keys of every row the window input gained or lost, including rows a
+// nested top-k admitted or evicted that no source delta row names.
+static unique_ptr<LogicalOperator> BuildWindowPartitionKeyPlan(Binder &binder, unique_ptr<LogicalOperator> &plan,
+                                                               const vector<string> &output_names,
+                                                               const vector<string> &key_columns) {
+	vector<unique_ptr<Expression>> keys;
+	LogicalWindow *window = nullptr;
+	for (auto &column : key_columns) {
+		auto position = std::find_if(output_names.begin(), output_names.end(),
+		                             [&](const string &name) { return StringUtil::CIEquals(name, column); });
+		if (position == output_names.end()) {
+			throw InternalException("IVM: window partition key '%s' is not a view output", column);
+		}
+		LogicalWindow *key_window = nullptr;
+		auto key = ExpressOutputOverWindowInput(*plan, static_cast<idx_t>(position - output_names.begin()), key_window);
+		if (!key || (window && key_window != window)) {
+			throw InternalException("IVM: window partition key '%s' is not a function of the window input", column);
+		}
+		window = key_window;
+		key->SetAlias(Identifier(column));
+		keys.push_back(std::move(key));
+	}
+	if (!window) {
+		throw InternalException("IVM: window partition keys requested for a view without partition key outputs");
+	}
+	auto *slot = &plan;
+	while (slot->get() != window) {
+		slot = &(*slot)->children[0];
+	}
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(keys));
+	projection->children.push_back(std::move(*slot));
+	projection->ResolveOperatorTypes();
+	OPENIVM_DEBUG_PRINT("[IVM Rewrite] Compiling %zu window partition keys over the window input\n",
+	                    key_columns.size());
+	return std::move(projection);
+}
+
+// The key columns of a compiled key plan, without the multiplicity.
+static unique_ptr<LogicalOperator> DropMultiplicity(Binder &binder, unique_ptr<LogicalOperator> plan, idx_t key_count) {
+	plan->ResolveOperatorTypes();
+	auto bindings = plan->GetColumnBindings();
+	if (bindings.size() != key_count + 1) {
+		throw InternalException("IVM: window partition key delta has %llu columns for %llu keys", bindings.size(),
+		                        key_count);
+	}
+	vector<unique_ptr<Expression>> keys;
+	for (idx_t i = 0; i < key_count; i++) {
+		keys.push_back(make_uniq<BoundColumnRefExpression>(plan->types[i], bindings[i]));
+	}
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(keys));
+	projection->children.push_back(std::move(plan));
+	projection->ResolveOperatorTypes();
+	return std::move(projection);
 }
 
 unique_ptr<SQLStatement> IncrementalRewriteRule::LoadStoredViewStatement(ClientContext &context, Connection &con,
@@ -92,10 +149,12 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 
 	OPENIVM_DEBUG_PRINT("Activating the rewrite rule\n");
 
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name)
+	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
 	auto view_catalog = StringValue::Get(marker->parameters[0]);
 	auto view_schema = StringValue::Get(marker->parameters[1]);
 	auto view = StringValue::Get(marker->parameters[2]);
+	bool window_partition_keys = marker->parameters.size() > 3 && StringValue::Get(marker->parameters[3]) ==
+	                                                                  openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS;
 
 	Connection con(*input.context.db);
 	Planner planner(input.context);
@@ -156,6 +215,14 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	}
 
 	auto output_names = PrepareOutputNames(optimized_plan.get(), IdentifiersToStrings(planner.names));
+	vector<string> key_columns;
+	if (window_partition_keys) {
+		for (auto &column : metadata.GetGroupColumns(view)) {
+			key_columns.push_back(column.substr(0, column.find('=')));
+		}
+		optimized_plan = BuildWindowPartitionKeyPlan(*planner.binder, optimized_plan, output_names, key_columns);
+		output_names = key_columns;
+	}
 	auto delta_model = BuildRefreshDeltaViewModel(input, optimized_plan.get(), output_names);
 	LogDeltaModelSummary(delta_model);
 
@@ -168,6 +235,11 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Starting IR delta compilation ===\n");
 	auto root = optimized_plan.get();
 	DeltaPlanFragment fragment = compiler.Compile(optimized_plan, root);
+	if (window_partition_keys) {
+		plan = DropMultiplicity(input.optimizer.binder, std::move(fragment.op), key_columns.size());
+		OPENIVM_DEBUG_PRINT("[IVM Rewrite] === WINDOW PARTITION KEY PLAN ===\n%s\n", plan->ToString().c_str());
+		return;
+	}
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Delta compilation done, running AddInsertNode ===\n");
 	AddInsertNode(input.context, input.optimizer.binder, fragment.op, view, view_catalog, view_schema);
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === FINAL PLAN ===\n%s\n", fragment.op->ToString().c_str());

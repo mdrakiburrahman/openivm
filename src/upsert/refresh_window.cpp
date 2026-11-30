@@ -419,6 +419,15 @@ static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source
 	return "(" + current_lookup + " UNION ALL " + old_lookup + ")";
 }
 
+// The view's window reads a nested top-k, so its affected partitions come from the window input's delta.
+static bool ReadsWindowInputDelta(RefreshMetadata &metadata, const string &view_name) {
+	vector<RefreshMetadata::WindowPartitionLineageOp> lineage_ops;
+	return metadata.GetWindowPartitionLineage(view_name, lineage_ops) &&
+	       std::any_of(lineage_ops.begin(), lineage_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
+		       return op.kind == WindowLineageKind::DELTA;
+	       });
+}
+
 static string BuildAffectedPartitionRefreshSQL(const string &data_table, const string &view_query_sql,
                                                const string &affected_keys_sql, const string &affected_temp_table,
                                                const vector<string> &partition_cols,
@@ -656,12 +665,49 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    const string &view_catalog_name, const string &view_schema_name,
                                    const string &attached_db_catalog_name, const string &attached_db_schema_name,
                                    bool cross_system, bool emit_cascade_delta, bool running_window_incremental,
-                                   bool *uses_running_suffix, RefreshPublicationScope *publication_scope) {
+                                   bool *uses_running_suffix, RefreshPublicationScope *publication_scope,
+                                   const std::function<string()> &window_input_delta_keys) {
 	if (uses_running_suffix) {
 		*uses_running_suffix = false;
 	}
 	auto partition_cols = metadata.GetGroupColumns(view_name); // reuses group_columns field
 	auto order_cols = metadata.GetWindowOrderColumns(view_name);
+	auto use_data_modifying_ctes = [&]() {
+		bool supported = false;
+		// DuckDB's data-modifying CTEs cannot be replayed by Spark. The compile bridge
+		// can target Spark even when its temporary catalog is native DuckDB.
+		if (!cross_system && openivm::CompileFactsContextSlot::Get(*con.context).target_dialect == SqlDialect::DUCKDB) {
+			con.context->RunFunctionInTransaction([&]() {
+				supported = Catalog::GetCatalog(*con.context, Identifier(view_catalog_name)).SupportsMultipleDMLCTEs();
+			});
+		}
+		return supported;
+	};
+	if (!partition_cols.empty() && ReadsWindowInputDelta(metadata, view_name)) {
+		if (!window_input_delta_keys) {
+			throw InternalException("WINDOW_PARTITION view '%s' needs its window input delta", view_name);
+		}
+		// A nested top-k admits and evicts rows that no source delta row names: the affected partitions are those
+		// of the rows the window input gained or lost.
+		auto key_columns = SqlUtils::JoinQuotedColumns(PartitionOutputColumns(partition_cols));
+		auto changed_keys = window_input_delta_keys();
+		if (changed_keys.empty()) {
+			changed_keys = "SELECT " + key_columns + " FROM " + data_table + " WHERE false";
+		}
+		auto affected_keys_sql = ChangedPartitionKeysSQL(key_columns, {"(" + changed_keys + ")"});
+		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (window input delta keys, %zu "
+		                    "partition cols)\n",
+		                    partition_cols.size());
+		if (AnyDuckLakeSource(metadata, view_name, delta_table_names)) {
+			return BuildAffectedPartitionRefreshSQL(data_table, view_query_sql, affected_keys_sql,
+			                                        AffectedPartitionsTempTable(view_name), partition_cols,
+			                                        publication_scope);
+		}
+		// The running-window suffix path reads source deltas, so it does not apply.
+		return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
+		                              partition_cols, {}, emit_cascade_delta, affected_keys_sql, column_names, false,
+		                              uses_running_suffix, use_data_modifying_ctes());
+	}
 	if (AnyDuckLakeSource(metadata, view_name, delta_table_names)) {
 		if (!IsSafeForDuckLakeSnapshotDiff(partition_cols, column_names)) {
 			OPENIVM_DEBUG_PRINT(
@@ -708,19 +754,10 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			running_window_column_names = std::move(data_cols);
 		}
 	}
-	bool use_data_modifying_ctes = false;
-	// DuckDB's data-modifying CTEs cannot be replayed by Spark. The compile bridge
-	// can target Spark even when its temporary catalog is native DuckDB.
-	if (!cross_system && openivm::CompileFactsContextSlot::Get(*con.context).target_dialect == SqlDialect::DUCKDB) {
-		con.context->RunFunctionInTransaction([&]() {
-			use_data_modifying_ctes =
-			    Catalog::GetCatalog(*con.context, Identifier(view_catalog_name)).SupportsMultipleDMLCTEs();
-		});
-	}
 	return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix, partition_cols,
 	                              partition_delta_specs, emit_cascade_delta, affected_keys_sql,
 	                              running_window_column_names, running_window_incremental, uses_running_suffix,
-	                              use_data_modifying_ctes);
+	                              use_data_modifying_ctes());
 }
 
 } // namespace duckdb

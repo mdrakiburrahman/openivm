@@ -29,6 +29,10 @@ using DeltaSourceCache = unordered_map<const TableCatalogEntry *, DeltaSourceSta
 DeltaSourceState &LoadDeltaWatermark(Connection &con, const string &view_name, TableCatalogEntry &source,
                                      DeltaSourceCache &cache);
 
+// The DuckLake snapshot `view_name` last applied from `table`, memoized in state.
+int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, TableCatalogEntry &table,
+                                 DeltaSourceState &state);
+
 // An empty relation of `types`, whose last column is the multiplicity.
 DeltaPlanFragment EmptyDeltaResult(Binder &binder, const vector<LogicalType> &types);
 
