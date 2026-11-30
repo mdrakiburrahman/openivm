@@ -942,12 +942,13 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 			                    get ? get->function.GetName().GetIdentifierName().c_str() : "constant values");
 			continue;
 		}
-		if (!get) {
+		// Compile-only programs run later against deltas this compiler cannot see: never read the current ones.
+		if (!get || compile_only) {
 			continue;
 		}
 		auto table_ref = get->GetTable();
 		int64_t total_count, delete_count, base_count;
-		auto activity = compile_only ? nullptr : FactDeltaActivity(facts, *table_ref);
+		auto activity = FactDeltaActivity(facts, *table_ref);
 		auto storage_rows = SqlUtils::StorageRowCount(*table_ref);
 		if (activity && storage_rows.IsValid()) {
 			// The refresh already counted this delta at the same watermark; a native base table
@@ -1432,7 +1433,10 @@ static bool RotateUnchangedInputUp(const openivm::CompileFacts &facts, LogicalOp
 			outer.children[1] = std::move(u_owned);
 			outer_join.conditions = std::move(outer_conditions);
 			outer_join.filter_pushdown.reset();
-			// Keep exactly the outer join's previous outputs; an empty selection would mean "all columns".
+			// Keep the outer join's previous outputs. A side that contributes none of them gets an empty map, which
+			// means "all columns": the join then outputs a superset. That is safe because every consumer rebinds by
+			// identity: parent joins remap their positional maps (RotateUnchangedInputsUp), the region root
+			// re-reads its output bindings, and a filter parent is remapped to the old order (CompileJoinDelta).
 			outer_join.left_projection_map = SelectBindings(outer.children[0]->GetColumnBindings(), outputs);
 			outer_join.right_projection_map = SelectBindings(outer.children[1]->GetColumnBindings(), outputs);
 			outer.ResolveOperatorTypes();
@@ -1486,19 +1490,25 @@ static LogicalOperator *FindParent(LogicalOperator &root, const LogicalOperator 
 
 // An inner join with an input that reads only UNCHANGED sources is linear in its other input: d(X JOIN U) = dX JOIN U.
 // Wrap each such changing join subtree X in an identity projection so the join rule treats X as one leaf. Its delta is
-// then compiled once and joined with U once, instead of repeating U in every delta term of X's leaves. The terms of X
-// are the ones the flat join tree builds for those leaves, so no relation is scanned more often. Returns whether a
-// subtree was wrapped; `region` is the join subtree whose expressions are rebound to the wrapper.
+// then compiled once and joined with U once, instead of repeating U in every delta term of X's leaves.
+// - Inclusion-exclusion builds for X exactly the terms the flat tree builds over X's leaves.
+// - N-term telescoping does too, unless a changing leaf precedes X: that leaf's term reads the old state of X, which
+//   needs X's delta again (more scans than the flat tree's old-state reads). `nterm` skips those subtrees.
+// `changing_before` counts the changing scans that precede `node` in leaf order. Returns whether a subtree was
+// wrapped; `region` is the join subtree whose expressions are rebound to the wrapper.
 static bool WrapChangingInputsBesideUnchanged(const openivm::CompileFacts &facts, Binder &binder,
-                                              unique_ptr<LogicalOperator> &node, LogicalOperator &region) {
+                                              unique_ptr<LogicalOperator> &node, LogicalOperator &region, bool nterm,
+                                              idx_t changing_before) {
 	if (!IsInnerJoinNode(*node)) {
 		return false;
 	}
+	idx_t left_changing = CountChangingScans(facts, *node->children[0]);
 	for (idx_t side = 0; side < 2; side++) {
 		auto &changing = node->children[side];
+		bool preceded = changing_before + (side == 1 ? left_changing : 0) > 0;
 		// With one changing scan the subtree yields a single delta term either way, so a wrapper only adds SQL.
 		if (IsInnerJoinNode(*changing) && SubtreeIsUnchanged(facts, *node->children[1 - side]) &&
-		    CountChangingScans(facts, *changing) >= 2) {
+		    CountChangingScans(facts, *changing) >= 2 && !(nterm && preceded)) {
 			auto original_bindings = changing->GetColumnBindings();
 			changing->ResolveOperatorTypes();
 			auto wrapper = LogicalProjection::CreateIdentity(binder.GenerateTableIndex(), std::move(changing));
@@ -1515,11 +1525,10 @@ static bool WrapChangingInputsBesideUnchanged(const openivm::CompileFacts &facts
 			return true;
 		}
 	}
-	bool wrapped = false;
-	for (auto &child : node->children) {
-		wrapped = WrapChangingInputsBesideUnchanged(facts, binder, child, region) || wrapped;
-	}
-	return wrapped;
+	bool wrapped = WrapChangingInputsBesideUnchanged(facts, binder, node->children[0], region, nterm, changing_before);
+	return WrapChangingInputsBesideUnchanged(facts, binder, node->children[1], region, nterm,
+	                                         changing_before + left_changing) ||
+	       wrapped;
 }
 
 static bool RegularNtermPreservesFKPruning(ClientContext &context, const openivm::CompileFacts &facts,
@@ -1568,13 +1577,20 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	DeltaStatus delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
 	                                             leaf_refs, compile_facts);
 	uint64_t total_terms = (1ULL << N) - 1;
-	uint64_t non_empty_mask = total_terms & ~delta_status.empty_mask & ~delta_status.constant_mask;
+	bool compile_only = compile_facts.compile_only;
+	// Compile-only output depends only on the view and the caller's facts (#242): a leaf is known empty when it is a
+	// constant relation or, for Spark, a declared UNCHANGED source. Otherwise it uses the deltas pending now.
+	uint64_t known_empty_mask = compile_only ? delta_status.constant_mask : delta_status.empty_mask;
+	if (SharesUnchangedInputs(compile_facts)) {
+		// A declared UNCHANGED source has an empty delta, exactly like a constant leaf.
+		known_empty_mask |= ComputeFactsUnchangedMask(compile_facts, leaves);
+	}
+	uint64_t non_empty_mask = total_terms & ~known_empty_mask & ~delta_status.constant_mask;
 	idx_t non_empty_leaf_count = std::bitset<64>(non_empty_mask).count();
 
 	// FK-aware pruning: detect insert-only PK leaves whose delta terms cancel algebraically.
 	bool fk_pruning_enabled = SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true);
 	uint64_t skip_bits = 0;
-	bool compile_only = compile_facts.compile_only;
 	// FK pruning pays for catalog constraint inspection. When every leaf changed
 	// in a small 2/3-way join, the remaining inclusion-exclusion space is tiny and
 	// the flag benchmark shows the inspection cost can dominate. Keep it for the
@@ -1589,8 +1605,8 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 		auto fk_relations = has_compile_fk_facts ? DetectCompileFactsFKRelations(compile_facts, leaves, key_probes)
 		                                         : DetectFKRelations(leaves, key_probes, declarations);
 		if (!fk_relations.empty()) {
-			uint64_t insert_only_mask = has_compile_fk_facts ? ComputeFactsInsertOnlyMask(compile_facts, leaves)
-			                                                 : delta_status.insert_only_mask;
+			uint64_t insert_only_mask =
+			    compile_only ? ComputeFactsInsertOnlyMask(compile_facts, leaves) : delta_status.insert_only_mask;
 			skip_bits = ComputeSkipBits(fk_relations, insert_only_mask);
 		}
 	}
@@ -1598,17 +1614,9 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	// Empty-delta skipping: skip terms where any table in the mask has zero delta rows.
 	// A join with an empty input always produces zero rows.
 	bool skip_empty_enabled = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
-	// Compile-only plans also execute against caller-local and future deltas that
-	// the metadata connection cannot see. Only constant leaves are known empty;
-	// use that same inventory for term pruning and kept-outer-join guards below.
-	uint64_t known_empty_mask = compile_only ? delta_status.constant_mask : delta_status.empty_mask;
-	if (SharesUnchangedInputs(compile_facts)) {
-		// A declared UNCHANGED source has an empty delta, exactly like a constant leaf.
-		known_empty_mask |= ComputeFactsUnchangedMask(compile_facts, leaves);
-	}
+	// The same known-empty inventory drives term pruning and the kept-outer-join guards below.
 	uint64_t empty_mask = skip_empty_enabled ? known_empty_mask : 0;
 
-	Connection key_probe_con(*context.db);
 	// Key-domain pruning can erase the last remaining term when exactly one input
 	// changed and its delta keys cannot match the unchanged side. That is the
 	// important performance case covered by mv_inner_join. When multiple leaves
@@ -1617,12 +1625,15 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	// shows that overhead can dominate. Keep probing for single-source changes and
 	// for tiny multi-source changes where the probe is cheap.
 	bool all_non_empty_deltas_are_tiny = non_empty_mask && ((non_empty_mask & ~delta_status.tiny_mask) == 0);
+	// The probe reads the deltas pending now, so a compile-only program never uses it (#242, #252).
 	bool key_domain_probe_enabled =
-	    skip_empty_enabled && !has_left_join &&
+	    !compile_only && skip_empty_enabled && !has_left_join &&
 	    (non_empty_leaf_count == 1 || all_non_empty_deltas_are_tiny); // mull-ignore: cxx_eq_to_ne
+	unique_ptr<Connection> key_probe_con;
 	if (key_domain_probe_enabled) {
+		key_probe_con = make_uniq<Connection>(*context.db);
 		// Probe committed watermarks in the metadata schema the compiler selected.
-		RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, key_probe_con);
+		RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
 	}
 
 	TransitionKeyCTEIndexes transition_cte_indexes;
@@ -1661,7 +1672,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 					if (other_is_delta && i > probe.other_leaf) { // mull-ignore: cxx_gt_to_ge,cxx_gt_to_le
 						continue;
 					}
-					if (!DeltaKeyHasMatch(key_probe_con, leaf_refs[i], probe.delta_column, leaf_refs[probe.other_leaf],
+					if (!DeltaKeyHasMatch(*key_probe_con, leaf_refs[i], probe.delta_column, leaf_refs[probe.other_leaf],
 					                      probe.other_column, other_is_delta)) {
 						key_domain_empty = true;
 						break;
@@ -1943,14 +1954,18 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 			if (RotateUnchangedInputsUp(compile_facts, *input.plan, parent_binds_by_identity)) {
 				auto rotated_bindings = input.plan->GetColumnBindings();
 				if (parent_binds_by_identity && parent->type == LogicalOperatorType::LOGICAL_FILTER) {
+					// A filter passes its child's columns on by position. An explicit map in the old order (also
+					// for an empty, "all columns" map) keeps its output unchanged; CompileFilterDelta appends the
+					// multiplicity column to it.
 					auto &filter = parent->Cast<LogicalFilter>();
-					if (!filter.projection_map.empty()) {
-						RemapProjectionMap(filter.projection_map, all_original_bindings, rotated_bindings);
-					}
+					RemapProjectionMap(filter.projection_map, all_original_bindings, rotated_bindings);
 				}
 				all_original_bindings = std::move(rotated_bindings);
 			}
-			if (WrapChangingInputsBesideUnchanged(compile_facts, binder, input.plan, *input.plan)) {
+			// N-term telescoping is chosen later, among other conditions, only for projections; assume it may be.
+			bool nterm = input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
+			             SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
+			if (WrapChangingInputsBesideUnchanged(compile_facts, binder, input.plan, *input.plan, nterm, 0)) {
 				input.plan->ResolveOperatorTypes();
 			}
 			join_facts = JoinPlanFacts();
