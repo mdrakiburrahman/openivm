@@ -1,9 +1,9 @@
 # name: test/sql/issue_193_internal_output_alias.test
-# description: Reject explicit openivm_ output aliases the column hider would drop (#193)
+# description: Reject visible openivm_ outputs the column hider would drop (#193)
 # group: [sql]
 
-# An explicit openivm_ alias (case-sensitive, like the hider) is rejected instead of silently dropped. Other spellings
-# stay visible, and unaliased source columns named openivm_* keep passing through (hidden but stored).
+# A visible output named openivm_* (case-sensitive, like the hider) is rejected instead of silently dropped, whether it
+# is an explicit alias or a name passed through from a source column, subquery, or CTE. Other spellings stay visible.
 
 require openivm
 
@@ -48,6 +48,32 @@ CREATE MATERIALIZED VIEW ia_by_name AS SELECT id, g FROM ia_src UNION ALL BY NAM
 ----
 reserved OpenIVM column 'openivm_x'
 
+# Source columns and subquery/CTE aliases passed through unaliased would be hidden the same way.
+statement error
+CREATE MATERIALIZED VIEW ia_star AS SELECT * FROM ia_src;
+----
+reserved OpenIVM column 'openivm_raw'
+
+statement error
+CREATE MATERIALIZED VIEW ia_listed AS SELECT id, openivm_raw FROM ia_src;
+----
+reserved OpenIVM column 'openivm_raw'
+
+statement error
+CREATE MATERIALIZED VIEW ia_subquery AS SELECT * FROM (SELECT id, x AS openivm_x FROM ia_src) q;
+----
+reserved OpenIVM column 'openivm_x'
+
+statement error
+CREATE MATERIALIZED VIEW ia_qualified_star AS SELECT q.* FROM (SELECT id, x AS openivm_x FROM ia_src) q;
+----
+reserved OpenIVM column 'openivm_x'
+
+statement error
+CREATE MATERIALIZED VIEW ia_cte AS WITH c AS (SELECT id, x AS openivm_x FROM ia_src) SELECT * FROM c;
+----
+reserved OpenIVM column 'openivm_x'
+
 query I
 SELECT count(*) FROM openivm_views;
 ----
@@ -64,9 +90,9 @@ CREATE MATERIALIZED VIEW ia_renamed AS SELECT id, openivm_raw AS raw FROM ia_src
 statement ok
 CREATE MATERIALIZED VIEW ia_union_later AS SELECT id FROM ia_src UNION ALL SELECT g AS openivm_g FROM ia_src;
 
-# An unaliased source column with the prefix passes through: hidden from the view, kept in the data table.
+# Excluding the prefixed source column keeps the remaining star outputs maintainable.
 statement ok
-CREATE MATERIALIZED VIEW ia_star AS SELECT * FROM ia_src;
+CREATE MATERIALIZED VIEW ia_star_excl AS SELECT * EXCLUDE (openivm_raw) FROM ia_src;
 
 query I
 SELECT count(*) FROM openivm_views WHERE type = 3;
@@ -74,9 +100,9 @@ SELECT count(*) FROM openivm_views WHERE type = 3;
 0
 
 query I
-SELECT count(*) FROM duckdb_columns() WHERE table_name = 'ia_star' AND column_name = 'openivm_raw';
+SELECT count(*) FROM duckdb_columns() WHERE table_name = 'ia_star_excl';
 ----
-0
+3
 
 statement ok
 INSERT INTO ia_src VALUES (4, 2, 40, 2), (5, 3, 50, 3);
@@ -97,7 +123,7 @@ statement ok
 PRAGMA refresh('ia_renamed');
 
 statement ok
-PRAGMA refresh('ia_star');
+PRAGMA refresh('ia_star_excl');
 
 statement ok
 PRAGMA refresh('ia_union_later');
@@ -115,8 +141,8 @@ SELECT count(*) FROM ((SELECT * FROM ia_renamed EXCEPT ALL SELECT id, openivm_ra
 0
 
 query I
-SELECT count(*) FROM ((SELECT * FROM ia_star EXCEPT ALL SELECT id, g, x FROM ia_src)
-    UNION ALL (SELECT id, g, x FROM ia_src EXCEPT ALL SELECT * FROM ia_star));
+SELECT count(*) FROM ((SELECT * FROM ia_star_excl EXCEPT ALL SELECT id, g, x FROM ia_src)
+    UNION ALL (SELECT id, g, x FROM ia_src EXCEPT ALL SELECT * FROM ia_star_excl));
 ----
 0
 
