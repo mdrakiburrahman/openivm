@@ -245,6 +245,20 @@ static constexpr const char *ANY_MARKER = "openivm_any_marker";
 // changed rows do not bound.
 enum class DeltaTaint : uint8_t { NONE, CHANGED_ROWS, DERIVED };
 
+static bool IsSetDifference(const SetOperationNode &node) {
+	return node.setop_type == SetOperationType::EXCEPT || node.setop_type == SetOperationType::INTERSECT;
+}
+
+// Whether a change on that side of the join changes which rows are null-extended.
+static bool IsNullSupplying(JoinType type, bool right) {
+	return type == JoinType::OUTER || type == (right ? JoinType::LEFT : JoinType::RIGHT);
+}
+
+static bool IsProbe(const BaseTableRef &table) {
+	return table.GetQualifiedName().Schema().GetIdentifierName().empty() &&
+	       table.Table().GetIdentifierName() == DELTA_PROBE;
+}
+
 // Delta substitution reads only a source's changed rows. Above them, a SEMI/ANTI/MARK join
 // does not filter the changed rows the way it filters the view rows:
 // - a changed right row changes the membership of the left rows it matches, so an ANTI join
@@ -276,10 +290,8 @@ public:
 		}
 		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 			auto &set_operation = node.Cast<SetOperationNode>();
-			row_local_view = row_local_view && set_operation.setop_type != SetOperationType::EXCEPT &&
-			                 set_operation.setop_type != SetOperationType::INTERSECT;
-			bool difference = set_operation.setop_type == SetOperationType::EXCEPT ||
-			                  set_operation.setop_type == SetOperationType::INTERSECT;
+			bool difference = IsSetDifference(set_operation);
+			row_local_view = row_local_view && !difference;
 			for (auto &child : set_operation.children) {
 				idx_t before = rewrites;
 				if (!Rewrite(*child, root) || (difference && (rewrites != before || ReadsRewrite(*child)))) {
@@ -312,13 +324,15 @@ public:
 		}
 		bool filter = pending_markers.back();
 		pending_markers.pop_back();
-		ReplaceMarker(select.select_list);
-		ReplaceMarker(select.groups.group_expressions);
-		for (auto expression : {&select.where_clause, &select.having, &select.qualify}) {
-			if (*expression) {
-				ReplaceMarker(*expression);
-			}
-		}
+		ForEachExpression(select, [](ParsedExpression &expression) {
+			ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
+			    expression, [](ColumnRefExpression &column) {
+				    if (!column.IsQualified() &&
+				        StringUtil::CIEquals(column.GetColumnName().GetIdentifierName(), MARK_JOIN_MARKER)) {
+					    column.ColumnNamesMutable() = {Identifier(ANY_MARKER)};
+				    }
+			    });
+		});
 		if (filter) {
 			unique_ptr<ParsedExpression> keep = make_uniq<ComparisonExpression>(
 			    ExpressionType::COMPARE_DISTINCT_FROM, make_uniq<ColumnRefExpression>(MARK_JOIN_MARKER),
@@ -409,11 +423,6 @@ private:
 		return entry == ctes.end() ? nullptr : &entry->second;
 	}
 
-	static bool IsProbe(const BaseTableRef &table) {
-		return table.GetQualifiedName().Schema().GetIdentifierName().empty() &&
-		       table.Table().GetIdentifierName() == DELTA_PROBE;
-	}
-
 	// Whether the subtree reads a source with pending changes, so its old and new rows may differ.
 	template <class NODE>
 	bool MayChange(NODE &node) {
@@ -443,14 +452,6 @@ private:
 
 	// Each output row depends on one input row only (DISTINCT and key-only GROUP BY deduplicate).
 	bool IsRowLocal(SelectNode &select) {
-		auto cached = row_local_selects.find(&select);
-		if (cached != row_local_selects.end()) {
-			return cached->second;
-		}
-		return row_local_selects[&select] = ComputeRowLocal(select);
-	}
-
-	bool ComputeRowLocal(SelectNode &select) {
 		if (select.having || select.qualify || select.sample || HasSubquery(select)) {
 			return false;
 		}
@@ -476,9 +477,7 @@ private:
 			for (auto &child : set_operation.children) {
 				result = std::max(result, TaintOf(*child));
 			}
-			bool difference = set_operation.setop_type == SetOperationType::EXCEPT ||
-			                  set_operation.setop_type == SetOperationType::INTERSECT;
-			return result != DeltaTaint::NONE && difference ? DeltaTaint::DERIVED : result;
+			return result != DeltaTaint::NONE && IsSetDifference(set_operation) ? DeltaTaint::DERIVED : result;
 		}
 		if (node.type != QueryNodeType::SELECT_NODE) {
 			return DeltaTaint::NONE;
@@ -507,10 +506,8 @@ private:
 			auto &join = ref.Cast<JoinRef>();
 			auto left = TaintOf(*join.left);
 			auto right = TaintOf(*join.right);
-			// A change on the null-supplying side changes which rows are null-extended.
-			bool left_null_side = join.type == JoinType::RIGHT || join.type == JoinType::OUTER;
-			bool right_null_side = join.type == JoinType::LEFT || join.type == JoinType::OUTER;
-			if ((left_null_side && left != DeltaTaint::NONE) || (right_null_side && right != DeltaTaint::NONE)) {
+			if ((IsNullSupplying(join.type, false) && left != DeltaTaint::NONE) ||
+			    (IsNullSupplying(join.type, true) && right != DeltaTaint::NONE)) {
 				return DeltaTaint::DERIVED;
 			}
 			return std::max(left, right);
@@ -536,25 +533,6 @@ private:
 		return std::move(cross);
 	}
 
-	static void ReplaceMarker(unique_ptr<ParsedExpression> &expression) {
-		if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-			auto &column = expression->Cast<ColumnRefExpression>();
-			if (!column.IsQualified() &&
-			    StringUtil::CIEquals(column.GetColumnName().GetIdentifierName(), MARK_JOIN_MARKER)) {
-				expression = make_uniq<ColumnRefExpression>(ANY_MARKER);
-			}
-			return;
-		}
-		ParsedExpressionIterator::EnumerateChildren(*expression,
-		                                            [](unique_ptr<ParsedExpression> &child) { ReplaceMarker(child); });
-	}
-
-	static void ReplaceMarker(vector<unique_ptr<ParsedExpression>> &expressions) {
-		for (auto &expression : expressions) {
-			ReplaceMarker(expression);
-		}
-	}
-
 	bool Rewrite(unique_ptr<TableRef> &ref) {
 		if (ref->type == TableReferenceType::SUBQUERY) {
 			return Rewrite(*ref->Cast<SubqueryRef>().subquery->node, false);
@@ -575,12 +553,11 @@ private:
 		}
 		bool right_rewritten = rewrites != before || ReadsRewrite(*join.right);
 		// Superset rows on the null-supplying side hide the null-extended rows of the view.
-		if ((right_rewritten && (join.type == JoinType::LEFT || join.type == JoinType::OUTER)) ||
-		    (left_rewritten && (join.type == JoinType::RIGHT || join.type == JoinType::OUTER))) {
+		if ((right_rewritten && IsNullSupplying(join.type, true)) ||
+		    (left_rewritten && IsNullSupplying(join.type, false))) {
 			return false;
 		}
-		row_local_view = row_local_view && join.type != JoinType::LEFT && join.type != JoinType::RIGHT &&
-		                 join.type != JoinType::OUTER;
+		row_local_view = row_local_view && !IsNullSupplying(join.type, true) && !IsNullSupplying(join.type, false);
 		bool filtering = join.ref_type == JoinRefType::REGULAR &&
 		                 (join.type == JoinType::SEMI || join.type == JoinType::ANTI || join.type == JoinType::MARK);
 		if (!filtering) {
@@ -615,7 +592,6 @@ private:
 	ClientContext &context;
 	vector<QualifiedName> changed_sources;
 	case_insensitive_map_t<CteState> ctes;
-	unordered_map<const SelectNode *, bool> row_local_selects;
 	//! Per rewritten MARK join: whether the enclosing SELECT keeps only rows whose marker is not FALSE.
 	vector<bool> pending_markers;
 };
@@ -623,72 +599,26 @@ private:
 // Rows the rewrite adds were never evaluated by the view, so an expression over them may fail
 // (e.g. a cast of a value the view always filtered out). Rows of the view's old or new state
 // evaluate as before; TRY only turns failures on the added rows into NULL.
-static void GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression, bool keep_name);
-
-static void GuardExpressions(ClientContext &context, QueryNode &node);
-
-static void GuardExpressions(ClientContext &context, TableRef &ref) {
-	if (ref.type == TableReferenceType::SUBQUERY) {
-		GuardExpressions(context, *ref.Cast<SubqueryRef>().subquery->node);
-	} else if (ref.type == TableReferenceType::JOIN) {
-		auto &join = ref.Cast<JoinRef>();
-		GuardExpressions(context, *join.left);
-		GuardExpressions(context, *join.right);
-		if (join.condition) {
-			GuardExpression(context, join.condition, false);
-		}
-	}
-}
-
-static void GuardExpressions(ClientContext &context, QueryNode &node) {
-	for (auto &cte : node.cte_map.map) {
-		GuardExpressions(context, *cte.second->query_node);
-	}
-	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-		for (auto &child : node.Cast<SetOperationNode>().children) {
-			GuardExpressions(context, *child);
-		}
-	}
-	if (node.type != QueryNodeType::SELECT_NODE) {
-		return;
-	}
-	auto &select = node.Cast<SelectNode>();
-	for (auto &expression : select.select_list) {
-		GuardExpression(context, expression, true);
-	}
-	for (auto &expression : select.groups.group_expressions) {
-		GuardExpression(context, expression, false);
-	}
-	for (auto expression : {&select.where_clause, &select.having, &select.qualify}) {
-		if (*expression) {
-			GuardExpression(context, *expression, false);
-		}
-	}
-	if (select.from_table) {
-		GuardExpressions(context, *select.from_table);
-	}
-}
-
-static void GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression, bool keep_name) {
+static void GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression) {
 	auto expression_class = expression->GetExpressionClass();
-	if (expression_class == ExpressionClass::SUBQUERY) {
-		GuardExpressions(context, *expression->Cast<SubqueryExpression>().Subquery()->node);
-	}
 	bool may_fail = expression_class == ExpressionClass::CAST && !expression->Cast<CastExpression>().IsTryCast();
 	if (expression_class == ExpressionClass::FUNCTION) {
-		vector<reference<const FunctionExpression>> function {expression->Cast<FunctionExpression>()};
-		may_fail = AreConsistentScalarFunctions(context, function);
+		may_fail = AreConsistentScalarFunctions(context, {expression->Cast<FunctionExpression>()});
+	} else if (expression_class == ExpressionClass::SUBQUERY) {
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    *expression->Cast<SubqueryExpression>().Subquery()->node,
+		    [&](unique_ptr<ParsedExpression> &child) { GuardExpression(context, child); });
 	}
 	if (!may_fail) {
 		ParsedExpressionIterator::EnumerateChildren(
-		    *expression, [&](unique_ptr<ParsedExpression> &child) { GuardExpression(context, child, false); });
+		    *expression, [&](unique_ptr<ParsedExpression> &child) { GuardExpression(context, child); });
 		return;
 	}
-	auto name = keep_name || expression->HasAlias() ? Identifier(expression->GetName()) : Identifier();
+	// Keep the output name; GROUP BY matches select-list expressions regardless of alias.
+	auto name = expression->GetName();
 	expression->ClearAlias();
-	auto guarded = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_TRY, std::move(expression));
-	guarded->SetAlias(std::move(name));
-	expression = std::move(guarded);
+	expression = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_TRY, std::move(expression));
+	expression->SetAlias(std::move(name));
 }
 
 struct FilteringJoinVariant {
@@ -722,9 +652,7 @@ static void ReplaceDeltaProbe(QueryNode &node, TableRef &delta) {
 			    return;
 		    }
 		    auto &from = probe.Cast<SelectNode>().from_table;
-		    if (from && from->type == TableReferenceType::BASE_TABLE &&
-		        from->Cast<BaseTableRef>().GetQualifiedName().Schema().GetIdentifierName().empty() &&
-		        from->Cast<BaseTableRef>().Table().GetIdentifierName() == DELTA_PROBE) {
+		    if (from && from->type == TableReferenceType::BASE_TABLE && IsProbe(from->Cast<BaseTableRef>())) {
 			    from = delta.Copy();
 		    }
 	    });
@@ -777,7 +705,8 @@ static bool RewriteFilteringJoinsForAffectedGroups(ClientContext &context, strin
 	if (rewriter.rewrites > 0) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote %llu SEMI/ANTI/MARK joins over a delta\n",
 		                    static_cast<unsigned long long>(rewriter.rewrites));
-		GuardExpressions(context, root);
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    root, [&](unique_ptr<ParsedExpression> &expression) { GuardExpression(context, expression); });
 	}
 	ReplaceDeltaProbe(root, *delta);
 	variant_sql = parser.statements[0]->ToString();
@@ -2154,22 +2083,17 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 
 		// Replace one scan at a time, including each arm of a self-join. Source
 		// references have already been catalog-qualified, including legacy SQL.
-		vector<string> filtered_variants;
 		// Old tuples through SEMI/ANTI/MARK joins can need deleted rows of the other sources, as
 		// for inner joins; widening is sound only when every input below the root is row-local.
-		vector<bool> widen_deleted;
-		if (!MayHaveFilteringJoin(affected_view_query_sql)) {
-			filtered_variants =
-			    SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, delta_subselect);
-			widen_deleted.assign(filtered_variants.size(), include_deleted_join_rows);
-		} else {
-			string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
-			filtered_variants = SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, probe);
-		}
-		for (idx_t occurrence = widen_deleted.size(); occurrence < filtered_variants.size(); occurrence++) {
-			FilteringJoinVariant filtering;
+		bool widen_deleted = include_deleted_join_rows;
+		bool filtering_view = MayHaveFilteringJoin(affected_view_query_sql);
+		auto filtered_variants = SqlUtils::ReplaceEachTableReference(
+		    affected_view_query_sql, spec.source_sql,
+		    filtering_view ? string("(SELECT * FROM ") + DELTA_PROBE + ")" : delta_subselect);
+		for (idx_t occurrence = 0; filtering_view && occurrence < filtered_variants.size(); occurrence++) {
 			// Decided per refresh: only sources with pending deltas get a variant, so the stored
 			// group_recompute_affected_mode stays source_delta.
+			FilteringJoinVariant filtering;
 			bool superset = RewriteFilteringJoinsForAffectedGroups(context, filtered_variants[occurrence],
 			                                                       delta_subselect, delta_table_specs, filtering);
 			bool widen = has_source_deletes && filtering.has_filtering_join &&
@@ -2179,15 +2103,14 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 				                    "superset through a SEMI/ANTI/MARK join\n");
 				return current_diff();
 			}
-			widen_deleted.push_back(include_deleted_join_rows || widen);
+			widen_deleted = widen_deleted || widen;
 		}
 		if (filtered_variants.empty()) {
 			filtered_variants.push_back(affected_view_query_sql);
-			widen_deleted.push_back(include_deleted_join_rows);
 		}
 
 		for (idx_t occurrence = 0; occurrence < filtered_variants.size(); occurrence++) {
-			if (!affected_query_sql.empty() || widen_deleted[occurrence]) {
+			if (!affected_query_sql.empty() || widen_deleted) {
 				// A deleted join tuple can need deleted rows on several source occurrences.
 				// Current rows already contain new images; a DISTINCT ON discovery query
 				// retains its existing wider support for finding candidate winners.
@@ -2197,7 +2120,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 						continue;
 					}
 					string candidates = "(SELECT * FROM " + source_ref + " UNION ALL SELECT * FROM " +
-					                    BuildGroupRecomputeDeltaRowsSQL(other, widen_deleted[occurrence]) + ")";
+					                    BuildGroupRecomputeDeltaRowsSQL(other, widen_deleted) + ")";
 					filtered_variants[occurrence] =
 					    SqlUtils::ReplaceTableReferences(filtered_variants[occurrence], source_ref, candidates);
 				}
