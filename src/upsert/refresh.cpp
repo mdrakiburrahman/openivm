@@ -1028,6 +1028,14 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, view_catalog_name), view_name);
 	// Check for refresh hooks (custom SQL to run before/after/instead of IVM)
 	string hook_sql;
+	// Hooks are user SQL under the caller's collation, re-pinned for each so one hook's SET reaches no other.
+	auto run_hook = [&]() {
+		Value collation(Settings::Get<DefaultCollationSetting>(context));
+		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		auto result = con.Query(hook_sql);
+		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		return result;
+	};
 	string hook_mode;
 	ReadRefreshHook(con, view_name, hook_sql, hook_mode);
 	bool has_refresh_hook = !hook_sql.empty();
@@ -1065,7 +1073,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	                                             attached_db_catalog_name, attached_db_schema_name, nullptr);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
-			auto hr = con.Query(hook_sql);
+			auto hr = run_hook();
 			if (hr->HasError()) {
 				if (strict_hooks) {
 					throw InvalidInputException("refresh_pipeline: before-hook for '%s' failed: %s", display_name(),
@@ -1086,7 +1094,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		}
 
 		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace")) {
-			auto hr = con.Query(hook_sql);
+			auto hr = run_hook();
 			if (hr->HasError()) {
 				if (strict_hooks) {
 					throw InvalidInputException("refresh_pipeline: %s-hook for '%s' failed: %s", hook_mode,
@@ -1108,8 +1116,6 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 	OPENIVM_DEBUG_PRINT("[UPSERT] UpsertDeltaQueriesLocked START\n");
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
-	// Hooks are user SQL and run under the caller's collation, even one only its session sets.
-	ScopedDefaultCollation hook_collation(*con.context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	// Hooks run through this helper connection while the caller owns the
 	// database-wide mutation gate. Give tracked DML in the hook the same logical
 	// owner so delta capture re-enters the gate instead of waiting on its caller.
