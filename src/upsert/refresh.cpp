@@ -1184,18 +1184,14 @@ void UpsertDeltaQueriesLocked(ClientContext &context, const FunctionParameters &
 }
 
 // The delta shape (UNCHANGED, INSERT_ONLY or MIXED) of a native source as the caller's transaction sees it, including
-// its own uncommitted delta rows, or "" when it cannot be read. Counts rows at or after the view's watermark for the
-// source, the rows its refresh program reads.
-static string CallerTransactionDeltaShape(ClientContext &context, Connection &metadata_con, const string &view_name,
-                                          const RefreshMetadata::DeltaSource &source) {
-	auto watermark = metadata_con.Query(
-	    "SELECT last_update FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE view_name = '" +
-	    SqlUtils::EscapeValue(view_name) + "' AND " +
-	    RefreshMetadata::SourcePredicate(source.table_name, source.catalog_name, source.schema_name));
-	if (watermark->HasError() || watermark->RowCount() != 1 || watermark->Collection().GetValue(0, 0).IsNull()) {
+// its own uncommitted delta rows, or "" when it cannot be read. Counts rows at or after `watermark`, the view's
+// last_update for the source: the rows its refresh program reads.
+static string CallerTransactionDeltaShape(ClientContext &context, const RefreshMetadata::DeltaSource &source,
+                                          const Value &watermark) {
+	if (watermark.IsNull()) {
 		return "";
 	}
-	auto since = watermark->Collection().GetValue(0, 0).DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
+	auto since = watermark.DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
 	auto delta = Catalog::GetEntry<TableCatalogEntry>(context,
 	                                                  QualifiedName(Identifier(source.catalog_name),
 	                                                                Identifier(source.delta_schema_name),
@@ -1257,7 +1253,8 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	RefreshMetadata metadata(metadata_con, &context);
 	auto sources = metadata.GetDeltaSources(view_name);
 	DeltaActivityResult conservative_activity;
-	conservative_activity.has_join = metadata.HasJoin(view_name) || sources.size() > 1;
+	const bool has_join = metadata.HasJoin(view_name);
+	conservative_activity.has_join = has_join || sources.size() > 1;
 	conservative_activity.tables_with_changes = sources.size();
 	conservative_activity.any_has_deletes = true;
 	conservative_activity.all_ducklake = false;
@@ -1291,24 +1288,61 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// rule prunes the terms of unchanged sources and FK-cancelled insert-only parents from them.
 	// Earlier pipeline nodes and refresh hooks have not executed yet and may write deltas: a source that is a
 	// materialized view, and every source once a hook runs earlier in the program, stays unknown.
+	// Only the join rule reads delta shapes, so a view without a join skips reading them.
 	auto facts = openivm::CompileFacts::Default();
 	facts.compile_only = true;
-	if (shapes_are_exact) {
-		for (auto &source : sources) {
-			if (StringUtil::CIEquals(source.catalog_type, "ducklake")) {
-				continue;
-			}
-			auto key = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
-			auto table = StringUtil::CIStartsWith(key, openivm::DELTA_PREFIX)
-			                 ? key.substr(string(openivm::DELTA_PREFIX).size())
-			                 : key;
-			if (StringUtil::CIStartsWith(table, "openivm_") ||
-			    !metadata.FindViewKey(source.catalog_name, source.schema_name, table).empty()) {
-				continue;
-			}
-			auto shape = CallerTransactionDeltaShape(context, metadata_con, view_name, source);
-			if (!shape.empty()) {
-				facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shape;
+	if (shapes_are_exact && has_join) {
+		// Two metadata reads per view, matched here: the view's record (its openivm_delta_tables rows, with the
+		// watermarks) and the materialized-view names.
+		RefreshMetadata record_reader(metadata_con);
+		auto record = record_reader.LoadView(view_name);
+		auto views = metadata_con.Query("SELECT view_catalog, COALESCE(view_schema, 'main'), "
+		                                "COALESCE(view_sql_name, view_name) FROM " +
+		                                string(openivm::VIEWS_TABLE));
+		if (record && !views->HasError()) {
+			auto view_rows = views->Collection().GetRows();
+			// Mirrors FindViewKey: a NULL view_catalog matches the source's catalog.
+			auto is_materialized_view = [&](const string &catalog, const string &schema, const string &table) {
+				return std::any_of(view_rows.begin(), view_rows.end(), [&](const ColumnDataRow &row) {
+					auto view_catalog = row.GetValue(0);
+					return (view_catalog.IsNull() || StringUtil::CIEquals(view_catalog.ToString(), catalog)) &&
+					       StringUtil::CIEquals(row.GetValue(1).ToString(), schema) &&
+					       StringUtil::CIEquals(row.GetValue(2).ToString(), table);
+				});
+			};
+			// Mirrors SourcePredicate: legacy rows without a source catalog or schema belong to the source's.
+			auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
+				for (auto &row : record->deltas) {
+					auto field = [&](const char *name) {
+						auto entry = row.find(name);
+						return entry == row.end() ? Value() : entry->second;
+					};
+					auto catalog = field("source_catalog");
+					auto schema = field("source_schema");
+					if (field("table_name").ToString() == source.table_name &&
+					    (catalog.IsNull() || StringUtil::CIEquals(catalog.ToString(), source.catalog_name)) &&
+					    (schema.IsNull() || StringUtil::CIEquals(schema.ToString(), source.schema_name))) {
+						return field("last_update");
+					}
+				}
+				return Value();
+			};
+			for (auto &source : sources) {
+				if (StringUtil::CIEquals(source.catalog_type, "ducklake")) {
+					continue;
+				}
+				auto key = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
+				auto table = StringUtil::CIStartsWith(key, openivm::DELTA_PREFIX)
+				                 ? key.substr(string(openivm::DELTA_PREFIX).size())
+				                 : key;
+				if (StringUtil::CIStartsWith(table, "openivm_") ||
+				    is_materialized_view(source.catalog_name, source.schema_name, table)) {
+					continue;
+				}
+				auto shape = CallerTransactionDeltaShape(context, source, watermark(source));
+				if (!shape.empty()) {
+					facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shape;
+				}
 			}
 		}
 		OPENIVM_DEBUG_PRINT("[REFRESH] Read %zu caller-transaction delta shapes for %s\n", facts.delta_shape.size(),
