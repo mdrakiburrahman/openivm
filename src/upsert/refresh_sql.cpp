@@ -1052,9 +1052,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	bool full_recompute_needs_cascade_delta = has_downstream || active_facts.force_view_delta_cascade;
 	bool use_full_recompute = refresh_plan.RequiresFullRecompute();
 	RefreshMetadata::SemiAntiAuxMeta semi_anti_meta;
-	// A precomputed delta activity comes from the empty-refresh probe, which found the aux state current.
-	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE && !active_facts.compile_only &&
-	    !precomputed_delta_activity && metadata.GetSemiAntiAuxMeta(view_name, semi_anti_meta) &&
+	// The empty-refresh probe already found the aux state current for a direct refresh; a compiled
+	// program (transaction, pipeline) checks it here, as it runs against the committed state.
+	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE &&
+	    (active_facts.compile_only ? active_facts.target_dialect == SqlDialect::DUCKDB : !precomputed_delta_activity) &&
+	    metadata.GetSemiAntiAuxMeta(view_name, semi_anti_meta) &&
 	    metadata.AuxStateNeedsRepair(view_name, internal_catalog_name, internal_schema_name)) {
 		semi_anti_aux_stale = true;
 		use_full_recompute = true;
@@ -1638,7 +1640,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			// contributes nothing. The aux state is known to be current (semi_anti_aux_stale).
 			auto resolve_input = [&](const string &input, bool derived, bool nonlinear, const vector<string> &cols,
 			                         string old_rows, const vector<string> &scope_cols = {},
-			                         const string &scope_col = "") {
+			                         const string &scope_col = "", const string &scope_collation = "") {
 				if (!derived) {
 					return resolve(input);
 				}
@@ -1688,8 +1690,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					}
 					scope.leaf_cols = scope_cols;
 					scope.values = values.empty() ? "NULL" : StringUtil::Join(values, ", ");
+					scope.collation = scope_collation;
 					auto key = SqlUtils::QuoteIdentifier(scope_col);
-					old_rows += " WHERE " + key + " IN (" + scope.values + ")" +
+					auto compared = scope_collation.empty() ? key : key + " COLLATE " + scope_collation;
+					old_rows += " WHERE " + compared + " IN (" + scope.values + ")" +
 					            (scope.with_null ? " OR " + key + " IS NULL" : "");
 					OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Left input scoped to %zu keys\n", values.size());
 				}
@@ -1702,7 +1706,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    resolve_input(aux_meta.left_table, aux_meta.derived_left, aux_meta.left_nonlinear, aux_meta.left_cols,
 			                  "SELECT " + SqlUtils::JoinQuotedColumns(aux_meta.left_cols) + ", -_left_count FROM " +
 			                      aux_table_sql(aux_meta.aux_table),
-			                  aux_meta.left_scope_cols, aux_meta.left_scope_col);
+			                  aux_meta.left_scope_cols, aux_meta.left_scope_col, aux_meta.left_scope_collation);
 			auto right_cols = aux_meta.derived_right ? SemiAntiInputColumns(aux_meta.right_table) : vector<string>();
 			auto right_input =
 			    resolve_input(aux_meta.right_table, aux_meta.derived_right, aux_meta.right_nonlinear, right_cols, "");
@@ -1734,7 +1738,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    aux_meta.right_filter, aux_meta.left_cols, aux_meta.left_exprs, aux_meta.output_cols, left_delta,
 			    right_input.delta_sql, left_ts, right_input.last_update, internal_catalog_prefix, aux_meta.null_aware,
 			    aux_meta.null_aware_left_col, aux_meta.null_aware_right_expr, aux_meta.distinct_output,
-			    RefreshMetadata::SemiAntiRightStatsTable(aux_meta), target_is_ducklake, has_right_delta);
+			    RefreshMetadata::SemiAntiRightStatsTable(aux_meta), target_is_ducklake, has_right_delta,
+			    active_facts.compile_only);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: SEMI_ANTI_RECOMPUTE (%s, %zu left cols)\n",
 			                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(aux_meta.join_type)],
 			                    aux_meta.left_cols.size());
@@ -2120,9 +2125,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                          SqlUtils::EscapeValue(view_name) + "' AND table_name = '" +
 			                          SqlUtils::EscapeValue(dt) + "';\n";
 		}
+		// A source this view had no pending rows for gains no rows every consumer has passed: rows
+		// the view had already read were cleaned when a consumer last advanced past them. Skipping
+		// its cleanup only ever defers garbage, so a delta that changed after the probe stays safe.
+		bool idle_source = batch_watermarks && refresh_delta_activity &&
+		                   std::any_of(refresh_delta_activity->sources.begin(), refresh_delta_activity->sources.end(),
+		                               [&](const DeltaActivityResult::Source &activity) {
+			                               return activity.delta_table_name == dt && !activity.ducklake &&
+			                                      activity.ok && !activity.has_changes;
+		                               });
 		// Native inputs to a transactional DuckLake refresh need cleanup too;
 		// the helper defers those writes until the data and watermarks commit.
-		if (!cross_system || split_native_metadata || deferred_cleanup) {
+		if (!idle_source && (!cross_system || split_native_metadata || deferred_cleanup)) {
 			delete_from_delta_table_query += RefreshMetadata::BuildDeltaCleanupSQL(
 			    resolved, dt, delta_metadata_table, deferred_cleanup, delta_metadata_tables, catalog_name, schema_name,
 			    cleanup_data_catalog, active_facts.target_dialect == SqlDialect::DUCKDB);

@@ -164,17 +164,15 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const str
                                            const string &distinct_col, const string &distinct_expr,
                                            const string &filter_sql, bool replace);
 
-string CompileSemiAntiRecompute(const string &view_name, const string &aux_table, SemiAntiJoinType join_type,
-                                const string &left_table, const string &left_alias, const string &right_table,
-                                const string &right_alias, const string &predicate, const string &post_filter,
-                                const string &right_filter, const vector<string> &left_cols,
-                                const vector<string> &left_exprs, const vector<string> &output_cols,
-                                const string &left_delta_source, const string &right_delta_source,
-                                const string &left_last_update, const string &right_last_update,
-                                const string &catalog_prefix = "", bool null_aware = false,
-                                const string &null_aware_left_col = "", const string &null_aware_right_expr = "",
-                                bool distinct_output = false, const string &right_stats_table = "",
-                                bool single_action_merge = false, bool has_right_delta = true);
+string CompileSemiAntiRecompute(
+    const string &view_name, const string &aux_table, SemiAntiJoinType join_type, const string &left_table,
+    const string &left_alias, const string &right_table, const string &right_alias, const string &predicate,
+    const string &post_filter, const string &right_filter, const vector<string> &left_cols,
+    const vector<string> &left_exprs, const vector<string> &output_cols, const string &left_delta_source,
+    const string &right_delta_source, const string &left_last_update, const string &right_last_update,
+    const string &catalog_prefix = "", bool null_aware = false, const string &null_aware_left_col = "",
+    const string &null_aware_right_expr = "", bool distinct_output = false, const string &right_stats_table = "",
+    bool single_action_merge = false, bool has_right_delta = true, bool drop_temp_tables = true);
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
@@ -204,6 +202,8 @@ struct SemiAntiInputScope {
 	vector<string> leaf_cols;
 	string values;
 	bool with_null = false;
+	// Compares keys as the equality joining them does.
+	string collation;
 };
 // Per leaf, the column equated with the input's column key_col, or empty; all empty when the input's
 // rows can change across keys (see SemiAntiScopeAnalysis).

@@ -461,6 +461,8 @@ public:
 		// per leaf, the column equated with it (SemiAntiInputScopeColumns), or empty.
 		string left_scope_col;
 		vector<string> left_scope_cols;
+		// The collation the key's equality compares with, when its columns have one.
+		string left_scope_collation;
 		string left_alias;
 		string right_table;
 		bool derived_right = false;

@@ -1564,36 +1564,30 @@ RefreshMetadata::DeltaChangeStats RefreshMetadata::GetStandardDeltaChangeStats(c
 vector<RefreshMetadata::DeltaChangeStats>
 RefreshMetadata::GetStandardDeltaChangeStats(const vector<pair<string, string>> &deltas_and_watermarks) {
 	vector<DeltaChangeStats> stats(deltas_and_watermarks.size());
-	// One aggregate over the UNION ALL of the pending rows, keyed by position: it plans far faster than
-	// a scalar subquery per delta, which matters for views over many sources.
-	vector<string> pending;
+	// One UNION ALL of per-delta aggregates, keyed by position. It plans far faster than a scalar
+	// subquery per delta (views over many sources), and unlike a grouped union it never hashes the
+	// pending rows of large deltas.
+	vector<string> counts;
 	for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
 		auto &delta = deltas_and_watermarks[i];
 		if (delta.second.empty()) {
 			continue;
 		}
-		pending.push_back("SELECT " + std::to_string(i) + "::BIGINT AS i, " + string(openivm::MULTIPLICITY_COL) +
-		                  " AS m FROM " + delta.first + " WHERE " + string(openivm::TIMESTAMP_COL) + " >= '" +
-		                  SqlUtils::EscapeValue(delta.second) + "'::TIMESTAMP");
+		counts.push_back("SELECT " + std::to_string(i) + "::BIGINT, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE " +
+		                 string(openivm::MULTIPLICITY_COL) + " < 0)::BIGINT FROM " + delta.first + " WHERE " +
+		                 string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(delta.second) +
+		                 "'::TIMESTAMP");
 	}
-	auto result = pending.size() > 1
-	                  ? con.Query("SELECT i, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE m < 0)::BIGINT FROM (" +
-	                              StringUtil::Join(pending, "\nUNION ALL\n") + ") GROUP BY i")
-	                  : nullptr;
+	auto result = counts.size() > 1 ? con.Query(StringUtil::Join(counts, "\nUNION ALL\n")) : nullptr;
 	vector<bool> answered(deltas_and_watermarks.size(), false);
 	if (result && !result->HasError()) {
-		// A delta without pending rows has no group.
-		for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
-			if (!deltas_and_watermarks[i].second.empty()) {
-				stats[i].ok = true;
-				answered[i] = true;
-			}
-		}
 		auto &collection = result->Collection();
 		for (idx_t row = 0; row < collection.Count(); row++) {
 			auto index = collection.GetValue(0, row).GetValue<int64_t>();
+			stats[index].ok = true;
 			stats[index].total = collection.GetValue(1, row).GetValue<int64_t>();
 			stats[index].deletes = collection.GetValue(2, row).GetValue<int64_t>();
+			answered[index] = true;
 		}
 	}
 	for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
@@ -2350,6 +2344,7 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::SemiAnti
 	io.Bool("left_nonlinear", m.left_nonlinear, Presence::OPTIONAL);
 	io.Str("left_scope_col", m.left_scope_col, Presence::OPTIONAL);
 	io.Arr("left_scope_cols", m.left_scope_cols, Presence::OPTIONAL);
+	io.Str("left_scope_collation", m.left_scope_collation, Presence::OPTIONAL);
 	io.Str("left_alias", m.left_alias);
 	io.Str("right_table", m.right_table);
 	io.Bool("derived_right", m.derived_right, Presence::OPTIONAL);

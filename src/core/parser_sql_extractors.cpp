@@ -521,8 +521,49 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	if (select->from_table->type == TableReferenceType::JOIN) {
 		auto &join = select->from_table->Cast<JoinRef>();
 		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
-			if ((!join.condition && join.using_columns.empty()) ||
-			    !ReadSource(*join.left, meta.left_table, meta.left_alias) ||
+			if (!join.condition && join.using_columns.empty()) {
+				return false;
+			}
+			PlainViewInliner {plain_view_sql, {}}.Inline(*select);
+			string table;
+			string alias;
+			if (!ReadSource(*join.left, table, alias) || !ReadSource(*join.right, table, alias)) {
+				// A side that is not one tracked table (an inlined plain view, a subquery or a join)
+				// takes the [NOT] EXISTS form, which maintains derived inputs.
+				case_insensitive_set_t left_aliases;
+				case_insensitive_set_t right_aliases;
+				CollectAliases(*join.left, left_aliases);
+				CollectAliases(*join.right, right_aliases);
+				string condition;
+				if (join.condition) {
+					condition = join.condition->ToString();
+				} else if (left_aliases.size() == 1 && right_aliases.size() == 1) {
+					vector<string> equalities;
+					for (auto &column : join.using_columns) {
+						auto quoted = SqlUtils::QuoteIdentifier(column);
+						equalities.push_back(SqlUtils::QuoteIdentifier(*left_aliases.begin()) + "." + quoted + " = " +
+						                     SqlUtils::QuoteIdentifier(*right_aliases.begin()) + "." + quoted);
+					}
+					condition = StringUtil::Join(equalities, " AND ");
+				} else {
+					return false;
+				}
+				auto rewritten = unique_ptr_cast<QueryNode, SelectNode>(select->Copy());
+				auto exists = string(join.type == JoinType::ANTI ? "NOT " : "") + "EXISTS (SELECT 1 FROM " +
+				              join.right->ToString() + " WHERE " + condition + ")";
+				auto where = select->where_clause ? "(" + select->where_clause->ToString() + ") AND " + exists : exists;
+				auto filter = SqlUtils::TryParseSelect("SELECT 1 WHERE " + where);
+				if (!filter) {
+					return false;
+				}
+				rewritten->from_table = join.left->Copy();
+				rewritten->where_clause = std::move(filter->node->Cast<SelectNode>().where_clause);
+				OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Explicit join over a derived input as EXISTS: %s\n",
+				                    rewritten->ToString().c_str());
+				out = SemiAntiExtract();
+				return ExtractSemiAntiQuery(rewritten->ToString(), out, table_columns, plain_view_sql);
+			}
+			if (!ReadSource(*join.left, meta.left_table, meta.left_alias) ||
 			    !ReadSource(*join.right, meta.right_table, meta.right_alias)) {
 				return false;
 			}
@@ -795,6 +836,72 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	OPENIVM_DEBUG_PRINT("[EXTRACT] Parsed %s membership query\n",
 	                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(meta.join_type)]);
 	return true;
+}
+
+string QualifyRelations(const string &select_sql, const std::function<string(const string &relation)> &qualify) {
+	auto statement = SqlUtils::TryParseSelect(select_sql);
+	if (!statement) {
+		return select_sql;
+	}
+	case_insensitive_set_t cte_names;
+	std::function<void(QueryNode &)> visit_node;
+	std::function<void(unique_ptr<TableRef> &)> visit_ref;
+	auto visit_expression = [&](ParsedExpression &expression) {
+		ParsedExpressionIterator::VisitExpressionClassMutable(
+		    expression, ExpressionClass::SUBQUERY,
+		    [&](ParsedExpression &subquery) { visit_node(*subquery.Cast<SubqueryExpression>().Subquery()->node); });
+	};
+	visit_ref = [&](unique_ptr<TableRef> &ref) {
+		if (ref->type == TableReferenceType::JOIN) {
+			auto &join = ref->Cast<JoinRef>();
+			visit_ref(join.left);
+			visit_ref(join.right);
+			if (join.condition) {
+				visit_expression(*join.condition);
+			}
+		} else if (ref->type == TableReferenceType::SUBQUERY) {
+			visit_node(*ref->Cast<SubqueryRef>().subquery->node);
+		} else if (ref->type == TableReferenceType::BASE_TABLE) {
+			auto &base = ref->Cast<BaseTableRef>();
+			auto relation = base.Copy();
+			relation->alias = Identifier();
+			relation->column_name_alias.clear();
+			auto &table = relation->Cast<BaseTableRef>();
+			if (table.at_clause ||
+			    (cte_names.count(table.Table().GetIdentifierName()) && table.ToString().find('.') == string::npos)) {
+				return;
+			}
+			table.at_clause.reset();
+			auto qualified = qualify(table.ToString());
+			vector<string> parts;
+			try {
+				parts = qualified.empty() ? vector<string>() : SqlUtils::ParseQualifiedIdentifier(qualified);
+			} catch (const ParserException &) {
+			}
+			if (parts.size() == 3) {
+				base.SetQualifiedName(Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
+				if (base.alias.empty()) {
+					base.alias = table.Table();
+				}
+			}
+		}
+	};
+	visit_node = [&](QueryNode &node) {
+		for (auto &entry : node.cte_map.map) {
+			cte_names.insert(entry.first.GetIdentifierName());
+			visit_node(*entry.second->query_node);
+		}
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				visit_node(*child);
+			}
+		} else if (node.type == QueryNodeType::SELECT_NODE) {
+			visit_ref(node.Cast<SelectNode>().from_table);
+		}
+		ForEachNodeExpression(node, visit_expression);
+	};
+	visit_node(*statement->node);
+	return statement->ToString();
 }
 
 } // namespace duckdb

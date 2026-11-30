@@ -65,6 +65,9 @@ bool ExtractCountDistinctAggregate(const string &original_sql, const vector<stri
 bool ExtractFilteredGroupCount(const string &original_sql, const vector<string> &output_names,
                                FilteredGroupCountExtract &out);
 // table_columns returns a source table's column names; it resolves bare IN-subquery columns (#206).
+// Rewrites each relation a query reads, also in subqueries, to qualify(relation) when that is a
+// catalog.schema.table name; references to the query's CTEs stay. Keeps references' names as aliases.
+string QualifyRelations(const string &select_sql, const std::function<string(const string &relation)> &qualify);
 // plain_view_sql returns the query of a plain (not materialized) view, which is inlined, and sets
 // view_name to its qualified name; it returns empty for any other relation.
 bool ExtractSemiAntiQuery(

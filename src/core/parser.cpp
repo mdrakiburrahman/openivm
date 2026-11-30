@@ -777,7 +777,36 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		view_name = SqlUtils::FullName(parts[0], parts[1], parts[2]);
 		auto &view = entry->Cast<ViewCatalogEntry>();
-		auto sql = view.query->ToString();
+		// The view binds its relations in its own catalog and schema first, as DuckDB does.
+		auto sql = QualifyRelations(view.query->ToString(), [&](const string &inner) -> string {
+			vector<string> inner_parts;
+			try {
+				inner_parts = SqlUtils::ParseQualifiedIdentifier(inner);
+			} catch (const ParserException &) {
+				return "";
+			}
+			vector<pair<string, string>> scopes;
+			if (inner_parts.size() == 1) {
+				scopes = {{parts[0], parts[1]}, {parts[0], DEFAULT_SCHEMA}};
+			} else if (inner_parts.size() == 2) {
+				scopes = {{parts[0], inner_parts[0]}};
+			}
+			for (auto &scope : scopes) {
+				QueryErrorContext inner_context;
+				auto found =
+				    Catalog::GetEntry(context,
+				                      SqlUtils::QualifyLookup(
+				                          EntryLookupInfo(CatalogType::TABLE_ENTRY,
+				                                          QualifiedName(Identifier(inner_parts.back())), inner_context),
+				                          Identifier(scope.first), Identifier(scope.second)),
+				                      OnEntryNotFound::RETURN_NULL);
+				if (found) {
+					return SqlUtils::FullName(found->ParentCatalog().GetName(), found->ParentSchema().name,
+					                          found->name);
+				}
+			}
+			return "";
+		});
 		if (!view.aliases.empty()) {
 			vector<string> aliases;
 			for (auto &alias : view.aliases) {
@@ -916,13 +945,45 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		auto right_shape =
 		    semi_anti.derived_right ? ClassifySemiAntiInput(semi_anti.right_table) : SemiAntiInputShape::LINEAR;
 		semi_anti.left_nonlinear = left_shape == SemiAntiInputShape::NONLINEAR;
+		// The equality joining the key's columns compares values with one collation, which the key
+		// filters must use too; columns of different collations or kinds are not one key.
+		auto scope_collation = [&](const vector<string> &columns, string &collation) {
+			auto leaves = SemiAntiInputSourceNames(semi_anti.left_table);
+			bool strings = false;
+			bool others = false;
+			case_insensitive_set_t collations;
+			for (idx_t i = 0; i < columns.size(); i++) {
+				if (columns[i].empty()) {
+					continue;
+				}
+				auto typed = con.Query("SELECT " + SqlUtils::QuoteIdentifier(columns[i]) + " FROM " +
+				                       qualify_source(leaves[i]) + " LIMIT 0");
+				if (typed->HasError()) {
+					return false;
+				}
+				auto &type = typed->GetTypes()[0];
+				if (type.id() == LogicalTypeId::VARCHAR) {
+					strings = true;
+					auto column_collation = StringType::GetCollation(type);
+					if (!column_collation.empty()) {
+						collations.insert(column_collation);
+					}
+				} else {
+					others = true;
+				}
+			}
+			collation = collations.empty() ? "" : *collations.begin();
+			return !(strings && others) && collations.size() <= 1;
+		};
 		// Prefer the semi/anti key; any left column whose value bounds where rows change will do.
 		for (idx_t i = 0; semi_anti.left_nonlinear && semi_anti.left_scope_col.empty() && i <= left_cols.size(); i++) {
 			auto &col = i == 0 ? semi_anti_extract.left_key_col : left_cols[i - 1].first;
 			auto columns = col.empty() ? vector<string>() : SemiAntiInputScopeColumns(semi_anti.left_table, col);
-			if (!columns.empty()) {
+			string collation;
+			if (!columns.empty() && scope_collation(columns, collation)) {
 				semi_anti.left_scope_col = col;
 				semi_anti.left_scope_cols = columns;
+				semi_anti.left_scope_collation = collation;
 			}
 		}
 		semi_anti.right_nonlinear = right_shape == SemiAntiInputShape::NONLINEAR;

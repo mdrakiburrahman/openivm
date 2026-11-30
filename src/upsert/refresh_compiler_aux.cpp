@@ -1628,8 +1628,9 @@ static string RenderSemiAntiTerm(const SelectStatement &parsed, const vector<Sem
 		if (scope && !scope->leaf_cols[i].empty()) {
 			// Only rows whose key is affected; a leaf joined on the key contributes only those.
 			auto col = SqlUtils::QuoteIdentifier(scope->leaf_cols[i]);
-			relation +=
-			    " WHERE " + col + " IN (" + scope->values + ")" + (scope->with_null ? " OR " + col + " IS NULL" : "");
+			auto compared = scope->collation.empty() ? col : col + " COLLATE " + scope->collation;
+			relation += " WHERE " + compared + " IN (" + scope->values + ")" +
+			            (scope->with_null ? " OR " + col + " IS NULL" : "");
 		}
 		if (state == SemiAntiLeafState::DELTA) {
 			relation = SemiAntiLeafDelta(sources[i], catalog_prefix, mult_col + " AS " + mult, "");
@@ -2038,7 +2039,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
                                 const string &left_last_update, const string &right_last_update,
                                 const string &catalog_prefix, bool null_aware, const string &null_aware_left_col,
                                 const string &null_aware_right_expr, bool distinct_output, const string &stats_table,
-                                bool single_action_merge, bool has_right_delta) {
+                                bool single_action_merge, bool has_right_delta, bool drop_temp_tables) {
 	if (left_cols.empty() || output_cols.empty() || aux_table.empty() || right_delta_source.empty() ||
 	    right_last_update.empty()) {
 		throw InternalException("CompileSemiAntiRecompute called with incomplete metadata for view '%s'", view_name);
@@ -2256,7 +2257,15 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 		       " FROM " + net_q + " _n, generate_series(1, _n._cnt) WHERE _n._cnt > 0;\n\n";
 	}
 
-	// The temp tables end with the refresh's connection; dropping each costs a statement.
+	// A refresh on its own connection ends the temp tables with it; a program that runs in the caller's
+	// connection (transaction, pipeline) drops them.
+	if (drop_temp_tables) {
+		for (auto &name :
+		     {dleft_table, dright_table, dright_stats_table, right_stats_table, old_table,
+		      "openivm_saj_net_" + view_name, "openivm_saj_aff_out_" + view_name, "openivm_saj_changes_" + view_name}) {
+			sql += "DROP TABLE IF EXISTS " + SqlUtils::QuoteIdentifier(name) + ";\n";
+		}
+	}
 
 	OPENIVM_DEBUG_PRINT("[CompileSemiAntiRecompute] %s join, %zu left cols, aux=%s\n",
 	                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(join_type)], left_cols.size(), aux_table.c_str());

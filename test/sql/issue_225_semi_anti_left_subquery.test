@@ -1173,3 +1173,412 @@ SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv}
 endloop
 
 endloop
+
+# A plain view reads its relations in its own catalog and schema, also when inlined.
+statement ok
+CREATE SCHEMA f225;
+
+statement ok
+CREATE TABLE f225_t (id INT, x INT);
+
+statement ok
+CREATE TABLE f225.f225_t (id INT, x INT);
+
+statement ok
+CREATE TABLE f225_b (id INT);
+
+statement ok
+INSERT INTO f225_t VALUES (1, 100), (2, 200);
+
+statement ok
+INSERT INTO f225.f225_t VALUES (1, 1), (2, 2);
+
+statement ok
+INSERT INTO f225_b VALUES (1), (2);
+
+statement ok
+USE memory.f225;
+
+statement ok
+CREATE VIEW f225.f225_v AS SELECT id, x FROM f225_t;
+
+statement ok
+USE memory.main;
+
+statement ok
+ATTACH ':memory:' AS f225_db;
+
+statement ok
+CREATE TABLE f225_db.main.f225_t (id INT, x INT);
+
+statement ok
+INSERT INTO f225_db.main.f225_t VALUES (1, 7), (2, 8);
+
+statement ok
+USE f225_db;
+
+statement ok
+CREATE VIEW f225_db.main.f225_w AS SELECT id, x FROM f225_t;
+
+statement ok
+USE memory;
+
+statement ok
+CREATE MATERIALIZED VIEW f225_schema_view AS SELECT v.id, v.x FROM f225.f225_v v WHERE v.id IN (SELECT id FROM f225_b);
+
+statement ok
+CREATE VIEW expected_f225_schema_view AS SELECT v.id, v.x FROM f225.f225_v v WHERE v.id IN (SELECT id FROM f225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW f225_db_view AS SELECT w.id, w.x FROM f225_db.main.f225_w w WHERE NOT EXISTS (SELECT 1 FROM f225_b b WHERE b.id = w.id + 1);
+
+statement ok
+CREATE VIEW expected_f225_db_view AS SELECT w.id, w.x FROM f225_db.main.f225_w w WHERE NOT EXISTS (SELECT 1 FROM f225_b b WHERE b.id = w.id + 1);
+
+# Explicit SEMI / ANTI JOINs whose sides are plain views take the same incremental path.
+statement ok
+CREATE VIEW f225_pv AS SELECT id, x FROM f225_t WHERE x > 0;
+
+statement ok
+CREATE MATERIALIZED VIEW f225_semi_view AS SELECT v.id, v.x FROM f225_pv v SEMI JOIN f225_b b ON v.id = b.id;
+
+statement ok
+CREATE VIEW expected_f225_semi_view AS SELECT v.id, v.x FROM f225_pv v SEMI JOIN f225_b b ON v.id = b.id;
+
+statement ok
+CREATE MATERIALIZED VIEW f225_anti_view AS SELECT b.id FROM f225_b b ANTI JOIN f225_pv v ON b.id = v.id;
+
+statement ok
+CREATE VIEW expected_f225_anti_view AS SELECT b.id FROM f225_b b ANTI JOIN f225_pv v ON b.id = v.id;
+
+# Keys equated through a collation are compared with it: a LEFT JOIN under DISTINCT on NOCASE keys.
+statement ok
+CREATE TABLE f225_s (k VARCHAR, v INT);
+
+statement ok
+CREATE TABLE f225_c (k VARCHAR COLLATE NOCASE, w INT);
+
+statement ok
+CREATE TABLE f225_r (k VARCHAR);
+
+statement ok
+INSERT INTO f225_s VALUES ('foo', 1), ('Bar', 2), (NULL, 3);
+
+statement ok
+INSERT INTO f225_c VALUES ('FOO', 10), ('bar', 20);
+
+statement ok
+INSERT INTO f225_r VALUES ('foo'), ('Bar');
+
+statement ok
+CREATE MATERIALIZED VIEW f225_collation AS
+    SELECT l.k, l.v, l.w FROM (SELECT DISTINCT s.k, s.v, c.w FROM f225_s s LEFT JOIN f225_c c ON s.k = c.k) l
+    WHERE l.k IN (SELECT k FROM f225_r);
+
+statement ok
+CREATE VIEW expected_f225_collation AS
+    SELECT l.k, l.v, l.w FROM (SELECT DISTINCT s.k, s.v, c.w FROM f225_s s LEFT JOIN f225_c c ON s.k = c.k) l
+    WHERE l.k IN (SELECT k FROM f225_r);
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'f225_%' ORDER BY 1;
+----
+f225_anti_view	9
+f225_collation	9
+f225_db_view	9
+f225_schema_view	9
+f225_semi_view	9
+
+foreach mv f225_schema_view f225_db_view f225_semi_view f225_anti_view f225_collation
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+loop round 0 3
+
+# Round 0 changes the viewed and collated tables, 1 the subquery tables, 2 all of them.
+statement ok
+INSERT INTO f225.f225_t SELECT 1, 11 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO f225_t SELECT 2, 222 WHERE {round} IN (0, 2);
+
+statement ok
+DELETE FROM f225_t WHERE id = 1 AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO f225_db.main.f225_t SELECT 3, 9 WHERE {round} IN (0, 2);
+
+statement ok
+UPDATE f225_db.main.f225_t SET x = x + 1 WHERE id = 1 AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO f225_c SELECT 'Foo', 11 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+DELETE FROM f225_c WHERE k = 'bar' AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO f225_s SELECT 'BAR', 4 WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO f225_b SELECT 3 WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM f225_b WHERE id = 1 AND {round} IN (1, 2);
+
+statement ok
+INSERT INTO f225_r SELECT 'BAR' WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM f225_r WHERE k = 'foo' AND {round} = 1;
+
+foreach mv f225_schema_view f225_db_view f225_semi_view f225_anti_view f225_collation
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+endloop
+
+# NOCASE as the session default collation, on plain VARCHAR keys.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE TABLE f225_ds (k VARCHAR, v INT);
+
+statement ok
+CREATE TABLE f225_dc (k VARCHAR, w INT);
+
+statement ok
+INSERT INTO f225_ds VALUES ('foo', 1), ('Bar', 2);
+
+statement ok
+INSERT INTO f225_dc VALUES ('FOO', 10);
+
+statement ok
+CREATE MATERIALIZED VIEW f225_default_collation AS
+    SELECT l.k, l.v, l.w FROM (SELECT DISTINCT s.k, s.v, c.w FROM f225_ds s LEFT JOIN f225_dc c ON s.k = c.k) l
+    WHERE l.k IN (SELECT k FROM f225_r);
+
+statement ok
+CREATE VIEW expected_f225_default_collation AS
+    SELECT l.k, l.v, l.w FROM (SELECT DISTINCT s.k, s.v, c.w FROM f225_ds s LEFT JOIN f225_dc c ON s.k = c.k) l
+    WHERE l.k IN (SELECT k FROM f225_r);
+
+statement ok
+INSERT INTO f225_dc VALUES ('Foo', 11), ('BAR', 5);
+
+statement ok
+DELETE FROM f225_dc WHERE w = 10;
+
+statement ok
+INSERT INTO f225_ds VALUES ('FOO', 3);
+
+statement ok
+PRAGMA refresh('f225_default_collation');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM f225_default_collation EXCEPT ALL SELECT * FROM expected_f225_default_collation)
+    UNION ALL (SELECT * FROM expected_f225_default_collation EXCEPT ALL SELECT * FROM f225_default_collation));
+----
+0
+
+statement ok
+RESET default_collation;
+
+# After a full recompute, a refresh inside a transaction rebuilds the aux state and keeps no temp
+# tables in the caller's connection; later refreshes are incremental again.
+statement ok
+CREATE TABLE f225_fa (id INT, x INT);
+
+statement ok
+CREATE TABLE f225_fb (id INT);
+
+statement ok
+INSERT INTO f225_fa SELECT i, i FROM range(10) t(i);
+
+statement ok
+INSERT INTO f225_fb VALUES (1), (2);
+
+statement ok
+CREATE MATERIALIZED VIEW f225_full_tx AS SELECT id, x FROM f225_fa WHERE id NOT IN (SELECT id FROM f225_fb WHERE id IS NOT NULL);
+
+statement ok
+CREATE VIEW expected_f225_full_tx AS SELECT id, x FROM f225_fa WHERE id NOT IN (SELECT id FROM f225_fb WHERE id IS NOT NULL);
+
+statement ok
+SET openivm_refresh_mode = 'full';
+
+statement ok
+INSERT INTO f225_fa VALUES (10, 10);
+
+statement ok
+DELETE FROM f225_fb WHERE id = 1;
+
+statement ok
+PRAGMA refresh('f225_full_tx');
+
+statement ok
+SET openivm_refresh_mode = 'incremental';
+
+loop round 0 3
+
+statement ok
+INSERT INTO f225_fa SELECT 20 + {round}, 1;
+
+statement ok
+DELETE FROM f225_fa WHERE id = 3 + {round};
+
+statement ok
+INSERT INTO f225_fb SELECT 5 + {round};
+
+statement ok
+BEGIN;
+
+statement ok
+PRAGMA refresh('f225_full_tx');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM f225_full_tx EXCEPT ALL SELECT * FROM expected_f225_full_tx)
+    UNION ALL (SELECT * FROM expected_f225_full_tx EXCEPT ALL SELECT * FROM f225_full_tx));
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE temporary AND table_name LIKE 'openivm_saj%';
+----
+0
+
+endloop
+
+# A refresh skips cleaning a delta it had no pending rows for. Shared deltas are still emptied
+# once every consumer has read them, whatever order the views refresh in.
+statement ok
+CREATE TABLE cl_t (id INT, x INT);
+
+statement ok
+CREATE TABLE cl_u (id INT, z INT);
+
+statement ok
+INSERT INTO cl_t SELECT i, i FROM range(20) r(i);
+
+statement ok
+INSERT INTO cl_u SELECT i, i * 10 FROM range(0, 20, 2) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW cl_join AS SELECT t.id, t.x, u.z FROM cl_t t JOIN cl_u u ON t.id = u.id;
+
+statement ok
+CREATE VIEW expected_cl_join AS SELECT t.id, t.x, u.z FROM cl_t t JOIN cl_u u ON t.id = u.id;
+
+statement ok
+CREATE MATERIALIZED VIEW cl_semi AS SELECT t.id, t.x FROM cl_t t WHERE t.id NOT IN (SELECT id FROM cl_u WHERE id IS NOT NULL);
+
+statement ok
+CREATE VIEW expected_cl_semi AS SELECT t.id, t.x FROM cl_t t WHERE t.id NOT IN (SELECT id FROM cl_u WHERE id IS NOT NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW cl_t_only AS SELECT id, x FROM cl_t WHERE x > 3;
+
+statement ok
+CREATE VIEW expected_cl_t_only AS SELECT id, x FROM cl_t WHERE x > 3;
+
+statement ok
+CREATE MATERIALIZED VIEW cl_u_only AS SELECT id, sum(z) AS s, count(*) AS c FROM cl_u GROUP BY id;
+
+statement ok
+CREATE VIEW expected_cl_u_only AS SELECT id, sum(z) AS s, count(*) AS c FROM cl_u GROUP BY id;
+
+loop round 0 3
+
+# Both tables change; only cl_join and cl_semi read them, cl_t_only and cl_u_only lag behind.
+statement ok
+INSERT INTO cl_t SELECT 30 + {round}, 1;
+
+statement ok
+DELETE FROM cl_t WHERE id = 5 + {round};
+
+statement ok
+UPDATE cl_t SET x = x + 100 WHERE id = 8 + {round};
+
+statement ok
+INSERT INTO cl_u SELECT 30 + {round}, 7;
+
+statement ok
+DELETE FROM cl_u WHERE id = 2 * {round};
+
+foreach mv cl_join cl_semi
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+# Only cl_t changes now: cl_join and cl_semi are idle on cl_u, whose rows cl_u_only still needs.
+statement ok
+INSERT INTO cl_t SELECT 40 + {round}, 50;
+
+statement ok
+DELETE FROM cl_t WHERE id = 40 + {round} - 1;
+
+foreach mv cl_join cl_semi cl_t_only
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM openivm_delta_cl_t;
+----
+0
+
+query I
+SELECT count(*) > 0 FROM openivm_delta_cl_u;
+----
+true
+
+statement ok
+PRAGMA refresh('cl_u_only');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM cl_u_only EXCEPT ALL SELECT * FROM expected_cl_u_only)
+    UNION ALL (SELECT * FROM expected_cl_u_only EXCEPT ALL SELECT * FROM cl_u_only));
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM openivm_delta_cl_t), (SELECT count(*) FROM openivm_delta_cl_u);
+----
+0	0
+
+endloop
