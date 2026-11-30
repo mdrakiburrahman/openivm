@@ -25,6 +25,8 @@
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
@@ -1211,10 +1213,14 @@ static string CallerTransactionDeltaShape(ClientContext &context, Connection &me
 	}
 	vector<StorageIndex> column_ids = {StorageIndex(timestamp_column.StorageOid()),
 	                                   StorageIndex(multiplicity_column.StorageOid())};
+	// Rows below the watermark stay only for lagging views: the pushed-down filter lets zone maps skip them.
+	TableFilterSet filters;
+	filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+	                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::TIMESTAMP(since)));
 	auto &transaction = DuckTransaction::Get(context, delta->catalog);
 	auto &storage = delta->GetStorage();
 	TableScanState scan;
-	storage.InitializeScan(context, transaction, scan, column_ids);
+	storage.InitializeScan(context, transaction, scan, column_ids, &filters);
 	DataChunk rows;
 	rows.Initialize(Allocator::Get(context), {LogicalType::TIMESTAMP, LogicalType::INTEGER});
 	bool changed = false;
