@@ -4909,8 +4909,16 @@ SET sql_string = replace('SELECT l.a, CAST(r.x AS INT) AS g, CAST(r.x AS INT) * 
     COUNT(*) AS openivm_count_star, COUNT(r.a) AS openivm_match_count
 FROM @catalog@.main.guard_group_l l LEFT JOIN @catalog@.main.guard_group_r r ON l.a = r.a
 GROUP BY l.a, CAST(r.x AS INT)', '@catalog@', current_database()),
-    group_recompute_affected_mode = 'source_delta'
+    group_recompute_affected_mode = 'source_delta', group_recompute_affected_query = NULL
 WHERE view_sql_name = 'mv_guard_group';
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_guard_group';
+----
+6
+
+statement ok
+SET openivm_archive_compiled_sql = true;
 
 statement ok
 INSERT INTO guard_group_r VALUES (1, '9'), (2, '10'), (3, '11');
@@ -4925,3 +4933,16 @@ SELECT COUNT(*) FROM ((FROM mv_guard_group EXCEPT ALL FROM q_guard_group)
 UNION ALL (FROM q_guard_group EXCEPT ALL FROM mv_guard_group));
 ----
 0
+
+# Confirm the refresh used the guarded source-delta query.
+query I
+SELECT EXISTS (
+    SELECT 1 FROM openivm_compiled_statements
+    WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_guard_group')
+      AND operation = 'refresh' AND contains(upper(sql), 'TRY(')
+);
+----
+1
+
+statement ok
+RESET openivm_archive_compiled_sql;
