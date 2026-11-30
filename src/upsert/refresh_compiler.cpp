@@ -243,6 +243,22 @@ static constexpr const char *EXTEND_FLAG = "openivm_extend";
 static constexpr const char *REWRITTEN_JOINS[] = {"semi join",  "anti join", "(type mark)", "left join",
                                                   "right join", "full join", "outer join"};
 
+// Whether a table reference names a source given by its parsed name parts: its trailing parts match,
+// case-insensitively, as SqlUtils::ReplaceEachTableReference matches them. Parts are compared
+// unescaped, so a quote or a dot inside a quoted name keeps its meaning.
+static bool MatchesSourceName(const vector<Identifier> &path, const vector<string> &source_parts) {
+	if (source_parts.empty() || path.size() < source_parts.size()) {
+		return false;
+	}
+	for (idx_t part = 0; part < source_parts.size(); part++) {
+		if (!StringUtil::CIEquals(path[path.size() - source_parts.size() + part].GetIdentifierName(),
+		                          source_parts[part])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // What a subtree reads of the substituted delta: nothing, only rows derived row by row from
 // changed rows, or values (aggregates, windows, LIMIT, null extension, set difference) that the
 // changed rows do not bound.
@@ -259,8 +275,8 @@ enum class DeltaTaint : uint8_t { NONE, CHANGED_ROWS, DERIVED };
 // This yields a superset of the affected groups.
 class FilteringJoinAffectedRewriter {
 public:
-	//! `changed_sources`: lower-case qualified names of the sources with pending changes.
-	FilteringJoinAffectedRewriter(ClientContext &context, const unordered_set<string> &changed_sources)
+	//! `changed_sources`: the parsed name parts of the sources with pending changes.
+	FilteringJoinAffectedRewriter(ClientContext &context, const vector<vector<string>> &changed_sources)
 	    : context(context), changed_sources(changed_sources) {
 	}
 
@@ -551,15 +567,18 @@ private:
 		switch (ref.type) {
 		case TableReferenceType::BASE_TABLE: {
 			auto &path = ref.Cast<BaseTableRef>().GetQualifiedName().Path();
-			string name;
-			for (auto &part : path) {
-				name += (name.empty() ? "" : ".") + StringUtil::Lower(part.GetIdentifierName());
+			if (path.size() == 1) {
+				auto name = StringUtil::Lower(path[0].GetIdentifierName());
+				auto cte = changed_ctes.find(name);
+				if (cte != changed_ctes.end()) {
+					return cte->second;
+				}
+				if (name == DELTA_PROBE) {
+					return true;
+				}
 			}
-			auto cte = changed_ctes.find(name);
-			if (path.size() == 1 && cte != changed_ctes.end()) {
-				return cte->second;
-			}
-			return name == DELTA_PROBE || changed_sources.count(name) > 0;
+			return std::any_of(changed_sources.begin(), changed_sources.end(),
+			                   [&](const vector<string> &source) { return MatchesSourceName(path, source); });
 		}
 		case TableReferenceType::JOIN:
 			return ReadsChanges(*ref.Cast<JoinRef>().left) || ReadsChanges(*ref.Cast<JoinRef>().right);
@@ -842,7 +861,7 @@ private:
 	ClientContext &context;
 	case_insensitive_map_t<DeltaTaint> taint;
 	case_insensitive_map_t<vector<Identifier>> cte_columns;
-	const unordered_set<string> &changed_sources;
+	const vector<vector<string>> &changed_sources;
 	unordered_map<string, bool> changed_ctes;
 	unordered_set<string> null_side_ctes;
 	//! The SELECT being rewritten is read by a null-supplying input of an outer join.
@@ -899,7 +918,7 @@ static void ReplaceDeltaProbe(QueryNode &node, TableRef &delta) {
 // otherwise the caller keeps the textual substitution. False when no superset can be derived, so the
 // caller diffs the current view.
 static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &variant, TableRef &delta,
-                                   const unordered_set<string> &changed_sources, FilteringJoinVariant &result,
+                                   const vector<vector<string>> &changed_sources, FilteringJoinVariant &result,
                                    string &variant_sql) {
 	FilteringJoinAffectedRewriter rewriter(context, changed_sources);
 	if (!rewriter.Rewrite(*variant.node, true)) {
@@ -933,15 +952,8 @@ CollectSourceOccurrences(SelectStatement &statement, const vector<string> &sourc
 	vector<reference<unique_ptr<TableRef>>> occurrences;
 	SqlUtils::RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) {
 		auto &table = ref->Cast<BaseTableRef>();
-		auto &path = table.GetQualifiedName().Path();
-		if (path.size() < source_parts.size()) {
+		if (!MatchesSourceName(table.GetQualifiedName().Path(), source_parts)) {
 			return;
-		}
-		for (idx_t part = 0; part < source_parts.size(); part++) {
-			if (!StringUtil::CIEquals(path[path.size() - source_parts.size() + part].GetIdentifierName(),
-			                          source_parts[part])) {
-				return;
-			}
 		}
 		time_travel = time_travel || table.at_clause != nullptr;
 		occurrences.emplace_back(ref);
@@ -2261,9 +2273,9 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		                    view_name.c_str());
 	}
 	// Sources with pending changes, which can hide or reveal a null extension in every variant.
-	unordered_set<string> changed_sources;
+	vector<vector<string>> changed_sources;
 	for (const auto &spec : delta_table_specs) {
-		changed_sources.insert(StringUtil::Lower(StringUtil::Replace(spec.source_sql, "\"", "")));
+		changed_sources.push_back(SqlUtils::ParseQualifiedIdentifier(spec.source_sql));
 	}
 	// For each source table T_i, build a "view query restricted to T_i's delta" variant by
 	// substituting the qualified `cat.schema.<base>` reference with a delta-filtered subquery,
@@ -2365,7 +2377,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 				return current_diff("the delta rows do not parse");
 			}
 			auto &delta = *delta_statement->node->Cast<SelectNode>().from_table;
-			auto source_parts = SqlUtils::ParseQualifiedIdentifier(spec.source_sql);
+			const auto &source_parts = changed_sources[i];
 			string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
 			bool time_travel = false;
 			bool structural =

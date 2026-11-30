@@ -4058,6 +4058,319 @@ SELECT COUNT(*) FROM ((SELECT a.w, b.x, COUNT(c.id) AS n FROM nt AS a LEFT JOIN 
 ----
 0
 
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together
+
+statement ok
+CREATE TABLE qa(k1 INT, k2 INT, v INT);
+
+statement ok
+CREATE TABLE "q""t"(a INT, x INT);
+
+statement ok
+CREATE TABLE "w.z"(a INT, c INT);
+
+statement ok
+INSERT INTO qa VALUES (5, 5, 4), (6, 7, 1), (7, 6, 2);
+
+statement ok
+INSERT INTO "q""t" VALUES (6, 1), (7, 2);
+
+statement ok
+INSERT INTO "w.z" VALUES (6, 3);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_quoted_star AS SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_quoted_lj AS SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_quoted_star', 'mv_quoted_lj') ORDER BY 1;
+----
+mv_quoted_lj	6
+mv_quoted_star	6
+
+statement ok
+INSERT INTO "q""t" VALUES (5, 0);
+
+statement ok
+INSERT INTO "w.z" VALUES (5, 0);
+
+statement ok
+UPDATE qa SET v = 2 WHERE k1 = 7;
+
+statement ok
+PRAGMA refresh('mv_quoted_star');
+
+statement ok
+PRAGMA refresh('mv_quoted_lj');
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: mv_quoted_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_star EXCEPT ALL (SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: query minus mv_quoted_star
+query I
+SELECT COUNT(*) FROM ((SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c) EXCEPT ALL SELECT * FROM mv_quoted_star);
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: mv_quoted_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_lj EXCEPT ALL (SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides gain the first match of a = 5: query minus mv_quoted_lj
+query I
+SELECT COUNT(*) FROM ((SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x) EXCEPT ALL SELECT * FROM mv_quoted_lj);
+----
+0
+
+statement ok
+DELETE FROM "q""t" WHERE a = 5;
+
+statement ok
+DELETE FROM "w.z" WHERE a = 5;
+
+statement ok
+UPDATE qa SET v = 3 WHERE k1 = 6;
+
+statement ok
+PRAGMA refresh('mv_quoted_star');
+
+statement ok
+PRAGMA refresh('mv_quoted_lj');
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: mv_quoted_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_star EXCEPT ALL (SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: query minus mv_quoted_star
+query I
+SELECT COUNT(*) FROM ((SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c) EXCEPT ALL SELECT * FROM mv_quoted_star);
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: mv_quoted_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_lj EXCEPT ALL (SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, both null sides lose the last match of a = 5: query minus mv_quoted_lj
+query I
+SELECT COUNT(*) FROM ((SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x) EXCEPT ALL SELECT * FROM mv_quoted_lj);
+----
+0
+
+statement ok
+UPDATE qa SET k1 = 6 WHERE k1 = 7;
+
+statement ok
+INSERT INTO "q""t" VALUES (5, 9), (NULL, 1);
+
+statement ok
+UPDATE "w.z" SET a = 7 WHERE a = 6;
+
+statement ok
+DELETE FROM qa WHERE k1 = 5;
+
+statement ok
+INSERT INTO qa VALUES (5, 6, 8);
+
+statement ok
+PRAGMA refresh('mv_quoted_star');
+
+statement ok
+PRAGMA refresh('mv_quoted_lj');
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: mv_quoted_star minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_star EXCEPT ALL (SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: query minus mv_quoted_star
+query I
+SELECT COUNT(*) FROM ((SELECT q.x, w.c, COUNT(*) AS n FROM qa LEFT JOIN "q""t" AS q ON qa.k1 = q.a LEFT JOIN "w.z" AS w ON qa.k2 = w.a GROUP BY q.x, w.c) EXCEPT ALL SELECT * FROM mv_quoted_star);
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: mv_quoted_lj minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_quoted_lj EXCEPT ALL (SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x));
+----
+0
+
+# Null-supplying sources whose quoted names hold a quote or a dot, changed together, mixed batch on all three tables: query minus mv_quoted_lj
+query I
+SELECT COUNT(*) FROM ((SELECT qa.v, "q""t".x, COUNT(*) AS n FROM qa LEFT JOIN "q""t" ON qa.k1 = "q""t".a GROUP BY qa.v, "q""t".x) EXCEPT ALL SELECT * FROM mv_quoted_lj);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side
+
+statement ok
+CREATE TABLE fs(id INT, k INT);
+
+statement ok
+CREATE TABLE fd(a INT, x INT);
+
+statement ok
+CREATE TABLE fe(x INT);
+
+statement ok
+INSERT INTO fs VALUES (1, 10), (2, 20), (3, 30), (4, 10), (5, 50);
+
+statement ok
+INSERT INTO fd VALUES (2, 7), (3, 1);
+
+statement ok
+INSERT INTO fe VALUES (0), (1), (7), (9);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_filter_above AS SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_join_above AS SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_filter_above', 'mv_join_above') ORDER BY 1;
+----
+mv_filter_above	6
+mv_join_above	6
+
+statement ok
+INSERT INTO fd VALUES (1, 1), (4, 9), (5, 1);
+
+statement ok
+DELETE FROM fd WHERE a = 2;
+
+statement ok
+PRAGMA refresh('mv_filter_above');
+
+statement ok
+PRAGMA refresh('mv_join_above');
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: mv_filter_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_filter_above EXCEPT ALL (SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: query minus mv_filter_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_filter_above);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: mv_join_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_join_above EXCEPT ALL (SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, a first match that the filter rejects, and a last match lost: query minus mv_join_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_join_above);
+----
+0
+
+statement ok
+UPDATE fd SET x = 8 WHERE a = 1;
+
+statement ok
+UPDATE fd SET x = 0 WHERE a = 4;
+
+statement ok
+UPDATE fs SET k = 20 WHERE id = 3;
+
+statement ok
+INSERT INTO fs VALUES (6, 30);
+
+statement ok
+INSERT INTO fd VALUES (6, 2);
+
+statement ok
+UPDATE fd SET x = 6 WHERE a = 5;
+
+statement ok
+DELETE FROM fe WHERE x = 9;
+
+statement ok
+PRAGMA refresh('mv_filter_above');
+
+statement ok
+PRAGMA refresh('mv_join_above');
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: mv_filter_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_filter_above EXCEPT ALL (SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: query minus mv_filter_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_filter_above);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: mv_join_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_join_above EXCEPT ALL (SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, matches change value and preserved rows move: query minus mv_join_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_join_above);
+----
+0
+
+statement ok
+DELETE FROM fd;
+
+statement ok
+INSERT INTO fe VALUES (2);
+
+statement ok
+DELETE FROM fs WHERE id = 2;
+
+statement ok
+PRAGMA refresh('mv_filter_above');
+
+statement ok
+PRAGMA refresh('mv_join_above');
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: mv_filter_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_filter_above EXCEPT ALL (SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: query minus mv_filter_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a WHERE fd.x IS NULL OR fd.x > 5 GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_filter_above);
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: mv_join_above minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_join_above EXCEPT ALL (SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k));
+----
+0
+
+# A preserved-side group key with a filter or join above the outer join that tests the null-supplying side, empty the null side: query minus mv_join_above
+query I
+SELECT COUNT(*) FROM ((SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT JOIN fd ON fs.id = fd.a JOIN fe ON coalesce(fd.x, 0) = fe.x GROUP BY fs.k) EXCEPT ALL SELECT * FROM mv_join_above);
+----
+0
+
 # DuckLake sources: the issue repro and a star chain.
 statement ok
 INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';
