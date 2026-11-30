@@ -2426,3 +2426,47 @@ SELECT (SELECT count(*) FROM (SELECT id, hex(payload) FROM payload_left
                               EXCEPT ALL SELECT id, hex(payload) FROM payload_left));
 ----
 0	0
+
+# A local CTE must keep its WITH scope when the right input is maintained separately.
+statement ok
+CREATE TABLE cte_left_keys(id INT);
+CREATE TABLE cte_right_keys(id INT);
+CREATE TABLE cte_members(id INT);
+INSERT INTO cte_left_keys VALUES (1), (2), (3);
+INSERT INTO cte_right_keys VALUES (1), (2);
+INSERT INTO cte_members VALUES (99);
+
+statement ok
+CREATE VIEW expected_cte_input AS SELECT a.id FROM cte_left_keys a WHERE a.id IN (
+    WITH cte_members(member_id) AS (SELECT id FROM cte_right_keys)
+    SELECT member_id FROM cte_members
+);
+
+statement ok
+CREATE MATERIALIZED VIEW cte_input AS SELECT a.id FROM cte_left_keys a WHERE a.id IN (
+    WITH cte_members(member_id) AS (SELECT id FROM cte_right_keys)
+    SELECT member_id FROM cte_members
+);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'cte_input';
+----
+9
+
+statement ok
+INSERT INTO cte_right_keys VALUES (3), (4);
+
+statement ok
+UPDATE cte_right_keys SET id = 5 WHERE id = 4;
+
+statement ok
+DELETE FROM cte_right_keys WHERE id IN (2, 5);
+
+statement ok
+PRAGMA refresh('cte_input');
+
+query II
+SELECT (SELECT count(*) FROM (FROM cte_input EXCEPT ALL FROM expected_cte_input)),
+       (SELECT count(*) FROM (FROM expected_cte_input EXCEPT ALL FROM cte_input));
+----
+0	0

@@ -537,15 +537,21 @@ bool ExtractFilteredGroupCount(const string &sql, const vector<string> &output_n
 	return false;
 }
 
+static bool InlineCommonTableExpressions(QueryNode &node);
+
 bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
                           const std::function<vector<string>(const string &table)> &table_columns,
                           const std::function<string(const string &relation, string &view_name)> &plain_view_sql) {
 	auto &meta = out.meta;
 	auto statement = SqlUtils::TryParseSelect(sql);
 	auto select = statement ? AsSelect(*statement->node) : nullptr;
-	if (!select || !ReadOutputs(*select, meta.output_cols, out.output_exprs, out.output_refs)) {
+	// The extracted inputs become independent SQL statements, so follow CTE
+	// references while they still have their original WITH scope.
+	if (!select || !InlineCommonTableExpressions(*select) ||
+	    !ReadOutputs(*select, meta.output_cols, out.output_exprs, out.output_refs)) {
 		return false;
 	}
+
 	// An outer DISTINCT keeps each visible output once, in both the explicit join and the subquery forms.
 	for (auto &modifier : select->modifiers) {
 		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
@@ -683,15 +689,11 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	                    !ExpressionsReadRelations(*right);
 	bool simple_left = ReadSource(*select->from_table, meta.left_table, meta.left_alias) && !filter_reads_relations;
 	auto right_from = right->from_table->ToString();
-	Identifier right_name = simple_right ? right->from_table->Cast<BaseTableRef>().Table() : Identifier();
-	// A CTE named like the subquery table is not that catalog table; its columns are unknown here.
-	bool right_columns_known =
-	    table_columns &&
-	    (!simple_right || (!select->cte_map.map.contains(right_name) && !right->cte_map.map.contains(right_name)));
-	if ((!simple_left || !simple_right) &&
-	    (!right_columns_known || !select->cte_map.map.empty() || !right->cte_map.map.empty())) {
+	bool right_columns_known = bool(table_columns);
+	if ((!simple_left || !simple_right) && !right_columns_known) {
 		return false;
 	}
+
 	if (!simple_left) {
 		out.left_is_subquery = true;
 		out.left_from = select->from_table->ToString();
@@ -969,14 +971,15 @@ struct CteInliner {
 	}
 };
 
+static bool InlineCommonTableExpressions(QueryNode &node) {
+	CteInliner inliner;
+	inliner.Inline(node, {});
+	return inliner.supported;
+}
+
 string InlineCommonTableExpressions(const string &select_sql) {
 	auto statement = SqlUtils::TryParseSelect(select_sql);
-	if (!statement) {
-		return select_sql;
-	}
-	CteInliner inliner;
-	inliner.Inline(*statement->node, {});
-	return inliner.supported ? statement->ToString() : select_sql;
+	return statement && InlineCommonTableExpressions(*statement->node) ? statement->ToString() : select_sql;
 }
 
 string QualifyRelations(const string &select_sql, const std::function<string(const BaseTableRef &relation)> &qualify) {
