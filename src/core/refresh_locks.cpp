@@ -749,14 +749,10 @@ void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context) 
 	refresh_optimizers = make_uniq<ScopedDisabledOptimizers>(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 }
 
-idx_t TransactionalMVLockState::NextCollationSwitch() {
+idx_t TransactionalMVLockState::AddCollationSwitch(string collation) {
 	lock_guard<mutex> guard(state_lock);
+	collation_switches.push_back({next_collation_switch, std::move(collation)});
 	return next_collation_switch++;
-}
-
-void TransactionalMVLockState::DeferCollationSwitch(idx_t id, string collation) {
-	lock_guard<mutex> guard(state_lock);
-	collation_switches.push_back({id, std::move(collation)});
 }
 
 bool TransactionalMVLockState::ToggleCollation(idx_t id) {
@@ -781,7 +777,7 @@ bool TransactionalMVLockState::ToggleCollation(idx_t id) {
 
 void TransactionalMVLockState::RestorePendingCollation() {
 	lock_guard<mutex> guard(state_lock);
-	// A program stops at most once: only the switch it stopped in is still switched.
+	// A program stops at most once, in the only switch still open.
 	for (auto &entry : collation_switches) {
 		if (entry.switched) {
 			OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");

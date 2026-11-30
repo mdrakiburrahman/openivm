@@ -171,8 +171,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Native programs retain this gate until commit/rollback; the staged executor acquires
 	// its re-entrant guard before suspending the caller transaction.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
-	// The view's collation, captured once: planning, the metadata row and every executor of the program use it,
-	// so a concurrent SET GLOBAL default_collation cannot split them.
+	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
 	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
 	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);

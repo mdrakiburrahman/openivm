@@ -569,12 +569,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	if (owned_connection) {
 		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
 	}
-	// Plan (and run any repair or probe queries) under the collation the view was created with. Without
-	// a helper connection the planning context is the caller's, whose own setting the scope restores.
+	// Plan (and run repair or probe queries) under the view's collation; a caller's planning context is restored.
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
-	// The collation the program executes under; row-identity statements compare strings byte-wise beyond it.
 	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), active_facts.target_dialect};
 	auto delta_metadata_tables = active_facts.target_dialect == SqlDialect::DUCKDB
 	                                 ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)
@@ -1885,8 +1883,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	if (has_downstream) {
 		if (skip_empty_enabled && !recompute_handles_own_cascade_delta && !split_safe_full_refresh_cascade) {
-			compact_delta_view_query = BuildCompactDeltaViewSQL(view_name, delta_view_name, column_names,
-			                                                    delta_ts_filter, column_types, row_identity);
+			compact_delta_view_query =
+			    BuildCompactDeltaViewSQL(view_name, delta_view_name, column_names, delta_ts_filter, row_identity);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compact delta-view query:\n%s\n", compact_delta_view_query.c_str());
 		}
 		delete_from_view_query = RefreshMetadata::BuildDeltaCleanupSQL(

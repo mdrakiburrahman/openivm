@@ -68,7 +68,6 @@ struct AggregateGroupsOptions {
 	vector<string> preserved_side_cols;
 	bool force_group_recompute = false;
 	SqlDialect dialect = SqlDialect::DUCKDB;
-	//! Byte-wise comparison of whole stored rows under a non-binary collation.
 	RowIdentity row_identity;
 };
 

@@ -95,11 +95,8 @@ static bool IsByteWiseCollation(const string &collation) {
 
 bool SqlUtils::ContainsCollatedString(const LogicalType &type, const string &default_collation) {
 	return TypeVisitor::Contains(type, [&](const LogicalType &child) {
-		if (child.id() != LogicalTypeId::VARCHAR) {
-			return false;
-		}
 		auto own = StringType::GetCollation(child);
-		return !IsByteWiseCollation(own.empty() ? default_collation : own);
+		return child.id() == LogicalTypeId::VARCHAR && !IsByteWiseCollation(own.empty() ? default_collation : own);
 	});
 }
 
@@ -121,84 +118,70 @@ vector<LogicalType> RowIdentity::TypesOf(const vector<string> &names) const {
 	return result;
 }
 
-string RowIdentity::KeyList(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix,
-                            const Quote &quote) const {
-	D_ASSERT(columns.size() == types.size());
-	vector<string> list;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (columns[i] == openivm::MULTIPLICITY_COL) {
-			continue;
-		}
-		auto column = prefix + (quote ? quote(columns[i]) : SqlUtils::QuoteIdentifier(columns[i]));
-		auto key = KeySQL(column, types[i]);
-		list.push_back(key.empty() ? column : key);
-	}
-	return StringUtil::Join(list, ", ");
-}
-
-string RowIdentity::GroupedSelect(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix,
-                                  const Quote &quote) const {
-	D_ASSERT(columns.size() == types.size());
-	vector<string> list;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (columns[i] == openivm::MULTIPLICITY_COL) {
-			continue;
-		}
-		auto name = quote ? quote(columns[i]) : SqlUtils::QuoteIdentifier(columns[i]);
-		auto column = prefix + name;
-		list.push_back(KeySQL(column, types[i]).empty() ? column : "any_value(" + column + ") AS " + name);
-	}
-	return StringUtil::Join(list, ", ");
-}
-
-string RowIdentity::Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
-                          const string &right) const {
-	D_ASSERT(columns.size() == types.size());
+string RowIdentity::Join(const vector<string> &names, const vector<LogicalType> &name_types, const string &separator,
+                         const std::function<string(idx_t, const string &, const string &)> &term,
+                         const Quote &quote) const {
+	D_ASSERT(names.size() == name_types.size());
 	vector<string> terms;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		if (columns[i] == openivm::MULTIPLICITY_COL) {
-			continue;
+	for (idx_t i = 0; i < names.size(); i++) {
+		auto name = quote ? quote(names[i]) : SqlUtils::QuoteIdentifier(names[i]);
+		auto rendered = names[i] == openivm::MULTIPLICITY_COL ? "" : term(i, name, KeySQL(name, name_types[i]));
+		if (!rendered.empty()) {
+			terms.push_back(std::move(rendered));
 		}
-		auto column = SqlUtils::QuoteIdentifier(columns[i]);
-		auto key = KeySQL(left + "." + column, types[i]);
-		terms.push_back(key.empty() ? left + "." + column + " IS NOT DISTINCT FROM " + right + "." + column
-		                            : key + " IS NOT DISTINCT FROM " + KeySQL(right + "." + column, types[i]));
 	}
-	return StringUtil::Join(terms, " AND ");
+	return StringUtil::Join(terms, separator);
 }
 
-string RowIdentity::SelectKeys(const vector<string> &columns, const vector<LogicalType> &types) const {
-	D_ASSERT(columns.size() == types.size());
-	string keys;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		auto key = KeySQL(SqlUtils::QuoteIdentifier(columns[i]), types[i]);
-		if (!key.empty()) {
-			keys += ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
-		}
-	}
-	return keys;
+string RowIdentity::KeyList(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix,
+                            const Quote &quote) const {
+	return Join(
+	    names, name_types, ", ",
+	    [&](idx_t i, const string &name, const string &key) {
+		    return key.empty() ? prefix + name : KeySQL(prefix + name, name_types[i]);
+	    },
+	    quote);
+}
+
+string RowIdentity::GroupedSelect(const vector<string> &names, const vector<LogicalType> &name_types,
+                                  const string &prefix, const Quote &quote) const {
+	return Join(
+	    names, name_types, ", ",
+	    [&](idx_t, const string &name, const string &key) {
+		    return key.empty() ? prefix + name : "any_value(" + prefix + name + ") AS " + name;
+	    },
+	    quote);
+}
+
+string RowIdentity::Match(const vector<string> &names, const vector<LogicalType> &name_types, const string &left,
+                          const string &right) const {
+	return Join(names, name_types, " AND ", [&](idx_t i, const string &name, const string &key) {
+		return key.empty() ? left + "." + name + " IS NOT DISTINCT FROM " + right + "." + name
+		                   : KeySQL(left + "." + name, name_types[i]) + " IS NOT DISTINCT FROM " +
+		                         KeySQL(right + "." + name, name_types[i]);
+	});
+}
+
+string RowIdentity::SelectKeys() const {
+	return Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() ? "" : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
 }
 
 string RowIdentity::DiffSelect(const vector<string> &keys) const {
-	D_ASSERT(columns.size() == types.size());
-	vector<string> replaced;
-	string appended;
-	for (idx_t i = 0; i < columns.size(); i++) {
-		auto column = SqlUtils::QuoteIdentifier(columns[i]);
-		auto key = KeySQL(column, types[i]);
-		if (key.empty()) {
-			continue;
-		}
-		bool is_key = std::any_of(keys.begin(), keys.end(),
-		                          [&](const string &name) { return StringUtil::CIEquals(name, columns[i]); });
-		if (is_key) {
-			appended += ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
-		} else {
-			replaced.push_back(key + " AS " + column);
-		}
-	}
-	return "SELECT *" + (replaced.empty() ? string() : " REPLACE (" + StringUtil::Join(replaced, ", ") + ")") +
-	       appended;
+	auto is_key = [&](idx_t i) {
+		return std::any_of(keys.begin(), keys.end(),
+		                   [&](const string &key) { return StringUtil::CIEquals(key, columns[i]); });
+	};
+	auto replaced = Join(columns, types, ", ", [&](idx_t i, const string &name, const string &key) {
+		return key.empty() || is_key(i) ? "" : key + " AS " + name;
+	});
+	auto appended = Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() || !is_key(i)
+		           ? ""
+		           : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
+	return "SELECT *" + (replaced.empty() ? string() : " REPLACE (" + replaced + ")") + appended;
 }
 
 SessionCollation SessionCollation::Capture(ClientContext &context) {
@@ -221,8 +204,6 @@ ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Val
 	}
 	collation = collation_p.ToString();
 	previous = SessionCollation::Capture(context);
-	// Pin a session value even when the effective one already matches: without it, a concurrent SET GLOBAL
-	// default_collation between planning and execution would change the program's semantics.
 	if (previous.is_set && previous.value == collation) {
 		return;
 	}

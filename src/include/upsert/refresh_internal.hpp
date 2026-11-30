@@ -161,10 +161,9 @@ string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool 
 bool IsEmptyDeltaPlan(LogicalOperator *op);
 string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &column_names,
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);
-// Collation-equal strings stay separate rows (RowIdentity); `column_types` align with `column_names`.
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,
                                 const vector<string> &column_names, const string &delta_ts_filter,
-                                const vector<LogicalType> &column_types = {}, const RowIdentity &identity = {});
+                                const RowIdentity &identity = {});
 // When `upsert_keys`, `recompute_temp_table` and the data table's `upsert_columns` are supplied, emits
 // a keyed MERGE upsert that never deletes and re-inserts the same key inside one transaction. Required
 // when the data table carries a UNIQUE index: DuckDB's on-disk unique index keeps deleted keys for

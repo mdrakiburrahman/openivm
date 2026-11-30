@@ -267,8 +267,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
 	{
-		// Internal: hidden from duckdb_settings() like debug options, session-only, and its callback rejects any
-		// value other than a restore the running refresh program registered.
+		// Internal: hidden like debug options, session-only; the callback rejects unregistered ids.
 		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
 		                                  "default_collation and back",
 		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,

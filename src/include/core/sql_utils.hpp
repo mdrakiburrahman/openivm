@@ -184,45 +184,38 @@ public:
 	}
 };
 
-// Strings a collation equates ('a' and 'A' under NOCASE), also inside STRUCT/LIST/MAP values, are still different
-// rows. Statements that consolidate or match whole rows (projection deltas, the published table, MV delta compaction)
-// add these keys. Grouping, partition, join and DISTINCT keys keep the view's collation.
+// Statements that consolidate or match whole rows compare collated strings ('a' and 'A' under NOCASE), also inside
+// STRUCT/LIST/MAP values, by their bytes: byte equality implies equality under any collation. Group, partition, join
+// and DISTINCT keys keep the view's collation.
 struct RowIdentity {
-	// Quotes a column name for the target dialect; null quotes for DuckDB.
-	using Quote = std::function<string(const string &)>;
-	// The collation the program executes under; empty is binary.
+	using Quote = std::function<string(const string &)>; // null quotes for DuckDB
+	// The collation the program executes under, the target dialect, and the view's stored columns.
 	string collation;
 	SqlDialect dialect = SqlDialect::DUCKDB;
-	// The view's stored columns and their types, for statements that diff whole stored rows.
 	vector<string> columns;
 	vector<LogicalType> types;
-	// The byte-wise key of `value`, or empty when SQL equality already compares bytes (and in other dialects, whose
-	// string equality is byte-wise).
+	// The byte-wise key of `value`; empty when equality already compares bytes, as in every other dialect.
 	string KeySQL(const string &value, const LogicalType &type) const;
-	// The stored types of `names`.
 	vector<LogicalType> TypesOf(const vector<string> &names) const;
-	// `columns` (the multiplicity skipped) as a comma list for GROUP BY, PARTITION BY or a row tuple, each column
-	// that needs a key replaced by its key: byte equality implies equality under any collation, so the key alone
-	// separates and groups rows, without also evaluating the collation. `prefix` qualifies the columns.
-	string KeyList(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "",
+	// The GROUP BY / PARTITION BY / row-tuple list of `names`, a collated column replaced by its key.
+	string KeyList(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix = "",
 	               const Quote &quote = nullptr) const;
-	// The SELECT list grouped by KeyList: a replaced column is selected as any_value(column) AS column, which the
-	// byte-wise key makes exact.
-	string GroupedSelect(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "",
+	// The SELECT list grouped by KeyList: a replaced column is any_value(column).
+	string GroupedSelect(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix = "",
 	                     const Quote &quote = nullptr) const;
-	// The null-safe equality of `columns` (the multiplicity skipped) between `left` and `right`, comparing each
-	// column that needs a key by its key instead (SqlUtils::BuildNullSafeMatch otherwise).
-	string Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
+	// The null-safe equality of `names` between `left` and `right`, a collated column compared by its key.
+	string Match(const vector<string> &names, const vector<LogicalType> &name_types, const string &left,
 	             const string &right) const;
-	// ", key AS openivm_identity_<i>" per column that needs one, for set operations (EXCEPT ALL) over whole rows.
-	string SelectKeys(const vector<string> &columns, const vector<LogicalType> &types) const;
-	string SelectKeys() const {
-		return SelectKeys(columns, types);
-	}
-	// "SELECT *" for a whole-row diff (EXCEPT ALL) that only finds changed `keys`: each other stored column that needs
-	// one is replaced by its key, which compares bytes no slower than the collation; each key column that needs one
-	// gets its key appended, so the keys themselves keep the view's collation for the matching that follows.
+	// ", key AS openivm_identity_<i>" per stored column that needs one, for whole-row EXCEPT ALL diffs.
+	string SelectKeys() const;
+	// "SELECT *" for a diff finding changed `keys`: other collated columns become keys; key columns get one appended.
 	string DiffSelect(const vector<string> &keys) const;
+
+private:
+	// The non-empty `term(index, quoted name, key)` of each column but the multiplicity, joined by `separator`.
+	string Join(const vector<string> &names, const vector<LogicalType> &name_types, const string &separator,
+	            const std::function<string(idx_t, const string &, const string &)> &term,
+	            const Quote &quote = nullptr) const;
 };
 
 // A context's own default_collation: a session value, or none (it then follows the database default).
@@ -233,12 +226,8 @@ struct SessionCollation {
 	void Restore(ClientContext &context) const;
 };
 
-// Plans or runs a materialized view's maintenance under the default_collation the view was created with
-// (openivm_views.default_collation), so a later SET default_collation cannot change its grouping, DISTINCT,
-// partitioning or key matching. Session scope: neither the database default nor other connections change.
-// A NULL collation (a view created before it was recorded) keeps the context's current collation. The value is
-// pinned at session scope even when it is already the effective one, so a concurrent SET GLOBAL cannot change it.
-// The context's own session value returns on destruction, unless something else changed it meanwhile.
+// Pins a view's `collation` at session scope, even when already effective, so neither a SET nor a concurrent SET
+// GLOBAL changes its maintenance. NULL pins nothing. The context's own value returns unless changed meanwhile.
 class ScopedDefaultCollation {
 public:
 	ScopedDefaultCollation(ClientContext &context, const Value &collation);

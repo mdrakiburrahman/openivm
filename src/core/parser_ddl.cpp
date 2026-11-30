@@ -403,17 +403,9 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	auto conn = make_uniq<Connection>(db);
 	SqlUtils::CopySessionSetting(context, *conn->context, "TimeZone");
 	SqlUtils::CopySessionSetting(context, *conn->context, "openivm_spark_expression_markers");
-	// The population query runs under the collation the view metadata records, captured once when CREATE was
-	// planned. Other programs (DROP, replacement cleanup) run under the caller's.
-	vector<Value> entries(ddl.begin(), ddl.end());
-	auto recorded_collation = ProgramCreationCollation(entries);
-	// Test-only: another client commits between planning and the staged program.
-	if (!recorded_collation.IsNull()) {
-		MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
-	}
-	ScopedDefaultCollation creation_collation(
-	    *conn->context,
-	    recorded_collation.IsNull() ? Value(Settings::Get<DefaultCollationSetting>(context)) : recorded_collation);
+	// Programs run under the caller's collation; a CREATE program pins the one its planning recorded (below).
+	auto program_collation =
+	    make_uniq<ScopedDefaultCollation>(*conn->context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	TransactionalMVLockState::ShareMutationOwner(context, *conn->context);
 	MutationLockGuard mutation_guard(context);
 	StagedSourceDeltaCleanup source_delta_cleanup(context);
@@ -538,6 +530,9 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 			continue;
 		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_COLLATION_PREFIX)) {
+			MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
+			program_collation.reset();
+			program_collation = make_uniq<ScopedDefaultCollation>(*conn->context, ProgramCreationCollation({Value(q)}));
 			continue;
 		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX)) {
@@ -1191,12 +1186,10 @@ public:
 		try {
 			// The program plans and runs generated SQL, including the population query.
 			ScopedDisabledOptimizers program_optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
-			// Test-only: another client commits between planning and the caller-transaction program.
+			// A CREATE program binds under the collation its planning recorded, not the live default.
 			if (!creation_collation.IsNull()) {
 				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_before_create");
 			}
-			// Binds each statement under the collation CREATE was planned with, whatever the session or a
-			// concurrent SET GLOBAL sets meanwhile; the session's own setting returns afterwards.
 			ScopedDefaultCollation program_collation(client, creation_collation);
 			ParserOptions options = ParserOptions::Builtin();
 			options.extensions = nullptr;

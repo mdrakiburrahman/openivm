@@ -1385,12 +1385,8 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		refresh_order = metadata.CascadeOrder(target.view_name, cascade_mode);
 	}
 
-	// Each view's statements run under the collation it was created with, then under the session's again. Hooks are
-	// user SQL and keep the session's. The switch is decided when it executes: a hook before it may have changed the
-	// session's collation, and a session that does not pin the view's collation could see a concurrent SET GLOBAL.
+	// Switch to each view's collation as its statements execute: a hook or concurrent SET GLOBAL may have moved it.
 	auto caller_collation = SessionCollation::Capture(context);
-	auto &lock_state = TransactionalMVLockState::Get(context);
-	vector<pair<idx_t, string>> collation_switches;
 	bool hooks_emitted = false;
 	string program;
 	unordered_set<string> seen;
@@ -1423,14 +1419,10 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			auto node_program = BuildTransactionalRefreshViewSQL(
 			    context, metadata_con, location.catalog_name, location.schema_name, node,
 			    target.attached_db_catalog_name, target.attached_db_schema_name, creation_collation);
-			// Skipped only when the session already pins the view's collation and no hook ran before.
-			bool switch_collation =
-			    hooks_emitted || !caller_collation.is_set || caller_collation.value != creation_collation.ToString();
 			string toggle;
-			if (switch_collation) {
-				collation_switches.emplace_back(lock_state.NextCollationSwitch(), creation_collation.ToString());
-				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " +
-				         to_string(collation_switches.back().first) + ";\n";
+			if (hooks_emitted || !caller_collation.is_set || caller_collation.value != creation_collation.ToString()) {
+				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString());
+				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
 			}
 			program += toggle + node_program + '\n' + toggle;
 		}
@@ -1438,10 +1430,6 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			program += hook_sql + ";\n";
 			hooks_emitted = true;
 		}
-	}
-	// Registered once the whole program compiled: a program that never runs leaves nothing to restore.
-	for (auto &entry : collation_switches) {
-		lock_state.DeferCollationSwitch(entry.first, std::move(entry.second));
 	}
 	program += "SELECT true AS Success";
 	return program;

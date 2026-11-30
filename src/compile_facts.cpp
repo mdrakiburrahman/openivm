@@ -134,8 +134,7 @@ CompileFacts CompileFactsContextSlot::Get(ClientContext &ctx) {
 //
 // Schema: (refresh_type INTEGER, refresh_type_name VARCHAR,
 //          stmt_order INTEGER, stmt_kind VARCHAR, sql VARCHAR, default_collation VARCHAR)
-// `default_collation` is the view's creation-time collation, which the program was planned under and must
-// execute under (NULL for a view created before it was recorded).
+// `default_collation`: the view's creation collation the program must execute under (NULL for older views).
 //
 // The bind step parses the JSON into a `CompileFacts`, installs it onto
 // `ClientContext::registered_state` via `CompileFactsContextSlot`, then

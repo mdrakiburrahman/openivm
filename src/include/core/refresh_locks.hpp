@@ -191,13 +191,10 @@ public:
 	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
 	//! the refresh optimizer overrides until that transaction ends.
 	void DisableRefreshOptimizers(ClientContext &context);
-	//! Such a program also runs each view's statements between two SET openivm_internal_refresh_collation = id,
-	//! which call ToggleCollation(id): the first captures the session's collation as it is then (after any hook)
-	//! and pins the view's; the second restores the captured one. Switches a program did not switch back (it stopped
-	//! in between) are restored when the transaction ends.
-	idx_t NextCollationSwitch();
-	void DeferCollationSwitch(idx_t id, string collation);
-	//! False when no program registered `id` (or it already switched back).
+	//! Such a program brackets each view's statements with SET openivm_internal_refresh_collation = id: ToggleCollation
+	//! first records the session's collation and pins `collation`, then restores it; transaction end closes leftovers.
+	idx_t AddCollationSwitch(string collation);
+	//! False when `id` is unknown or already switched back.
 	bool ToggleCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
@@ -249,7 +246,6 @@ private:
 	const void *mutation_owner;
 	vector<string> deferred_delta_cleanup;
 	unique_ptr<ScopedDisabledOptimizers> refresh_optimizers;
-	// Each switch of a refresh program to a view's collation, and the session's collation it returns to.
 	struct CollationSwitch {
 		idx_t id;
 		string collation;

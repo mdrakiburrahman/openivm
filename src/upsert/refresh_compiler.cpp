@@ -1375,10 +1375,9 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		return "INSERT INTO " + data_table + " " + rows + ";\n";
 	}
 
-	// Separate SQL-equal zero representations and collation-equal strings in both consolidation and
-	// copy deletion. Otherwise a sign- or case-only replacement disappears, or deletes a copy of the
-	// other representation from a mixed bag.
-	// Collation-equal strings compare by their bytes instead (RowIdentity), never by the collation as well.
+	// Separate SQL-equal zero representations and collation-equal strings (by bytes, RowIdentity) in both
+	// consolidation and copy deletion. Otherwise a sign- or case-only replacement disappears, or deletes a copy
+	// of the other representation from a mixed bag.
 	D_ASSERT(column_names.size() == column_types.size());
 	string group_columns = identity.KeyList(column_names, column_types);
 	string match_conditions = identity.Match(column_names, column_types, "v", "d");
