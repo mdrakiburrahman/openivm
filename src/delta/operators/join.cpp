@@ -1417,9 +1417,12 @@ static bool RotateUnchangedInputUp(const openivm::CompileFacts &facts, LogicalOp
 			auto b_owned = std::move(outer.children[1 - inner_side]);
 			auto a_owned = std::move(inner_owned->children[1 - unchanged_side]);
 			auto u_owned = std::move(inner_owned->children[unchanged_side]);
+			// A keeps the side the inner join had under the outer join, so the changing leaves keep their order.
+			auto &new_left = inner_side == 0 ? a_owned : b_owned;
+			auto &new_right = inner_side == 0 ? b_owned : a_owned;
 			inner_owned->children.clear();
-			inner_owned->children.push_back(inner_side == 0 ? std::move(a_owned) : std::move(b_owned));
-			inner_owned->children.push_back(inner_side == 0 ? std::move(b_owned) : std::move(a_owned));
+			inner_owned->children.push_back(std::move(new_left));
+			inner_owned->children.push_back(std::move(new_right));
 			inner_join.conditions = std::move(inner_conditions);
 			inner_join.left_projection_map.clear();
 			inner_join.right_projection_map.clear();
