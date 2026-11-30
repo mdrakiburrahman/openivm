@@ -813,7 +813,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                  ")";
 		}
 		return RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(view_name, source.table_name, snapshot_expr,
-		                                                        delta_metadata_table, source_table_id);
+		                                                        delta_metadata_table, source_table_id,
+		                                                        active_facts.target_dialect == SqlDialect::DUCKDB);
 	};
 	// A keyed recompute upsert writes the data table's own columns, and needs their types to keep
 	// floating zero keys in sync. Only indexed native data tables use that form.
@@ -1925,14 +1926,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		string delta_schema_name = source.delta_schema_name.empty() ? schema_name : source.delta_schema_name;
 		string resolved = catalog_name.empty() ? SqlUtils::QuoteIdentifier(physical_name)
 		                                       : SqlUtils::FullName(catalog_name, delta_schema_name, physical_name);
-		update_timestamp_query += "UPDATE " + delta_metadata_table +
-		                          " SET last_update = COALESCE("
-		                          "(SELECT MAX(" +
-		                          string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' FROM " + resolved +
-		                          "), " + string(openivm::UTC_NOW_SQL) +
-		                          "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE view_name = '" +
-		                          SqlUtils::EscapeValue(view_name) + "' AND table_name = '" +
-		                          SqlUtils::EscapeValue(dt) + "';\n";
+		update_timestamp_query +=
+		    "UPDATE " + delta_metadata_table +
+		    " SET last_update = COALESCE("
+		    "(SELECT MAX(" +
+		    string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' FROM " + resolved + "), " +
+		    string(openivm::UTC_NOW_SQL) + "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE " +
+		    RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, active_facts.target_dialect == SqlDialect::DUCKDB) +
+		    ";\n";
 		// Native inputs to a transactional DuckLake refresh need cleanup too;
 		// the helper defers those writes until the data and watermarks commit.
 		if (!cross_system || split_native_metadata || deferred_cleanup) {

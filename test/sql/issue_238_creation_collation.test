@@ -2353,3 +2353,57 @@ query II
 SELECT (FROM chk('ph_a', 'ph_q')), (FROM chk('ph_b', 'ph_q'));
 ----
 0	0
+
+# Watermarks and source registrations use identifier equality even when the data query uses NOACCENT.
+statement ok
+CREATE TABLE wm_cafe(i INT);
+
+statement ok
+CREATE TABLE "wm_café"(i INT);
+
+statement ok
+SET default_collation = 'noaccent';
+
+statement ok
+CREATE MATERIALIZED VIEW wm_mv AS SELECT * FROM wm_cafe UNION ALL SELECT * FROM "wm_café";
+
+statement ok
+SET default_collation = '';
+
+statement ok
+CREATE VIEW wm_q AS SELECT * FROM wm_cafe UNION ALL SELECT * FROM "wm_café";
+
+statement ok
+INSERT INTO "wm_café" VALUES (1), (2);
+
+statement ok
+INSERT INTO wm_cafe VALUES (3), (4);
+
+statement ok
+UPDATE wm_cafe SET i = 5 WHERE i = 3;
+
+statement ok
+DELETE FROM wm_cafe WHERE i = 4;
+
+# Put the unaccented source strictly ahead of the accented source, independent of clock resolution.
+statement ok
+UPDATE openivm_delta_wm_cafe
+SET openivm_timestamp = GREATEST(openivm_timestamp,
+    (SELECT MAX(openivm_timestamp) + INTERVAL '1 microsecond' FROM "openivm_delta_wm_café"));
+
+statement ok
+PRAGMA refresh('wm_mv');
+
+query I
+SELECT (FROM chk('wm_mv', 'wm_q'));
+----
+0
+
+# A watermark advanced by the wrong source would replay the later delta here.
+statement ok
+PRAGMA refresh('wm_mv');
+
+query I
+SELECT (FROM chk('wm_mv', 'wm_q'));
+----
+0

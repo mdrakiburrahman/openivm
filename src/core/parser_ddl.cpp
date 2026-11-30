@@ -1015,8 +1015,7 @@ string BuildSourceWatermarkUpdate(const string &metadata_table, const string &vi
 		        refresh_timestamp + ")";
 	}
 	return "UPDATE " + metadata_table + " SET last_update = " + value + ", last_refresh_ts = " + refresh_timestamp +
-	       " WHERE view_name = " + Value(view_name).ToSQLString() +
-	       " AND table_name = " + Value(source_name).ToSQLString();
+	       " WHERE " + RefreshMetadata::DeltaSourceKeyPredicate(view_name, source_name);
 }
 
 static void RecordSourceWatermark(DataChunk &args, ExpressionState &state, Vector &result) {

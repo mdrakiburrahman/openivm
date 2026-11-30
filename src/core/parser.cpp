@@ -1522,16 +1522,29 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    SqlUtils::EscapeSingleQuotes(source_schema_val) + "', " + source_table_id_val + ", " + delta_schema_val +
 		    ", " + delta_table_name_val + ")");
 	}
+	const bool collated_identifiers = SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, creation_collation);
 	vector<string> source_metadata_ddl;
 	if (!source_metadata_values.empty()) {
-		source_metadata_ddl = MetadataLocator::ReplaceRowsSQL(
-		    metadata_location,
-		    "insert or replace into " + string(openivm::DELTA_TABLES_TABLE) +
-		        " (view_name, table_name, last_update, catalog_type, last_snapshot_id, "
-		        "last_refresh_ts, source_catalog, source_schema, source_table_id, delta_schema, delta_table_name) "
-		        "values " +
-		        StringUtil::Join(source_metadata_values, ", "),
-		    "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'");
+		auto insert =
+		    "into " + string(openivm::DELTA_TABLES_TABLE) +
+		    " (view_name, table_name, last_update, catalog_type, last_snapshot_id, "
+		    "last_refresh_ts, source_catalog, source_schema, source_table_id, delta_schema, delta_table_name) "
+		    "values " +
+		    StringUtil::Join(source_metadata_values, ", ");
+		auto view_key_filter = "view_name = " + Value(view_name).ToSQLString();
+		if (collated_identifiers) {
+			// INSERT OR REPLACE uses the session collation for its conflict keys. CREATE OR REPLACE
+			// already removed the old rows. A retry of an interrupted CREATE may also need cleanup.
+			if (!parse_data_ref.is_replace) {
+				source_metadata_ddl.push_back(
+				    "DELETE FROM " + string(openivm::DELTA_TABLES_TABLE) +
+				    " WHERE view_name COLLATE \"binary\" = " + Value(view_name).ToSQLString());
+			}
+			source_metadata_ddl.push_back("insert " + insert);
+		} else {
+			source_metadata_ddl =
+			    MetadataLocator::ReplaceRowsSQL(metadata_location, "insert or replace " + insert, view_key_filter);
+		}
 	}
 
 	const string files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
@@ -1774,18 +1787,20 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		bool local_source = Catalog::GetCatalog(context, Identifier(source.catalog_name)).IsDuckCatalog() &&
 		                    !IncrementalTableNames::IsMaintenanceTable(table_name);
 		if (local_source) {
-			create_delta +=
-			    ";\n" + RefreshMetadata::SourceDeltaMappingDDL(source.catalog_name, source.schema_name, table_name,
-			                                                   placement.schema_name, placement.table_name);
+			create_delta += ";\n" + RefreshMetadata::SourceDeltaMappingDDL(source.catalog_name, source.schema_name,
+			                                                               table_name, placement.schema_name,
+			                                                               placement.table_name, collated_identifiers);
 		}
 		auto mapping_probe =
 		    local_source
 		        ? "SELECT CASE WHEN EXISTS (SELECT 1 FROM " +
 		              SqlUtils::FullName(source.catalog_name, DEFAULT_SCHEMA, openivm::SOURCE_DELTA_MAP_TABLE) +
-		              " WHERE source_schema = " + Value(StringUtil::Lower(source.schema_name)).ToSQLString() +
-		              " AND table_name = " + Value(StringUtil::Lower(SqlUtils::DeltaName(table_name))).ToSQLString() +
-		              " AND delta_schema = " + Value(placement.schema_name).ToSQLString() +
-		              " AND delta_table_name = " + Value(placement.table_name).ToSQLString() +
+		              " WHERE source_schema COLLATE \"binary\" = " +
+		              Value(StringUtil::Lower(source.schema_name)).ToSQLString() +
+		              " AND table_name COLLATE \"binary\" = " +
+		              Value(StringUtil::Lower(SqlUtils::DeltaName(table_name))).ToSQLString() +
+		              " AND delta_schema COLLATE \"binary\" = " + Value(placement.schema_name).ToSQLString() +
+		              " AND delta_table_name COLLATE \"binary\" = " + Value(placement.table_name).ToSQLString() +
 		              ") THEN true ELSE error('Source delta mapping is not initialized') END"
 		        : string();
 		auto allocated = InitializeSourceDelta(context, con, source_delta, create_delta, mapping_probe);
@@ -1884,7 +1899,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		string snapshot_catalog = SqlUtils::QuoteIdentifier(entry.first);
 		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = (SELECT id FROM " +
 		              snapshot_catalog + ".current_snapshot()) WHERE view_name = '" +
-		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name IN (" +
+		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name COLLATE \"binary\" IN (" +
 		              StringUtil::Join(table_literals, ", ") + ")");
 	}
 

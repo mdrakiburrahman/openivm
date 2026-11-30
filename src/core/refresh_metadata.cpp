@@ -1257,17 +1257,28 @@ void RefreshMetadata::InvalidateSourceGeneration(ClientContext &context, const s
 }
 
 string RefreshMetadata::SourceDeltaMappingDDL(const string &catalog, const string &schema, const string &table,
-                                              const string &delta_schema, const string &delta_table) {
+                                              const string &delta_schema, const string &delta_table,
+                                              bool collated_identifiers) {
 	auto mapping = SqlUtils::FullName(catalog, DEFAULT_SCHEMA, openivm::SOURCE_DELTA_MAP_TABLE);
-	return "CREATE TABLE IF NOT EXISTS " + mapping +
-	       " (source_schema VARCHAR NOT NULL, table_name VARCHAR NOT NULL, delta_schema VARCHAR NOT NULL, "
-	       "delta_table_name VARCHAR NOT NULL, PRIMARY KEY (source_schema, table_name), "
-	       "UNIQUE (delta_schema, delta_table_name)); INSERT INTO " +
-	       mapping + " VALUES (" + Value(StringUtil::Lower(schema)).ToSQLString() + ", " +
-	       Value(StringUtil::Lower(SqlUtils::DeltaName(table))).ToSQLString() + ", " +
-	       Value(delta_schema).ToSQLString() + ", " + Value(delta_table).ToSQLString() +
-	       ") ON CONFLICT (source_schema, table_name) DO UPDATE SET delta_schema = excluded.delta_schema, "
-	       "delta_table_name = excluded.delta_table_name";
+	auto ddl = "CREATE TABLE IF NOT EXISTS " + mapping +
+	           " (source_schema VARCHAR NOT NULL, table_name VARCHAR NOT NULL, delta_schema VARCHAR NOT NULL, "
+	           "delta_table_name VARCHAR NOT NULL, PRIMARY KEY (source_schema, table_name), "
+	           "UNIQUE (delta_schema, delta_table_name)); ";
+	auto values = "VALUES (" + Value(StringUtil::Lower(schema)).ToSQLString() + ", " +
+	              Value(StringUtil::Lower(SqlUtils::DeltaName(table))).ToSQLString() + ", " +
+	              Value(delta_schema).ToSQLString() + ", " + Value(delta_table).ToSQLString() + ")";
+	if (!collated_identifiers) {
+		return ddl + "INSERT INTO " + mapping + " " + values +
+		       " ON CONFLICT (source_schema, table_name) DO UPDATE SET delta_schema = excluded.delta_schema, "
+		       "delta_table_name = excluded.delta_table_name";
+	}
+	// The registry stores folded identifiers, which are still distinct under byte-wise equality.
+	// An ON CONFLICT target would inherit the session collation on existing registry tables.
+	return ddl + "MERGE INTO " + mapping + " AS m USING (" + values +
+	       ") AS s(source_schema, table_name, delta_schema, delta_table_name)"
+	       " ON m.source_schema COLLATE \"binary\" = s.source_schema AND m.table_name COLLATE \"binary\" = s.table_name"
+	       " WHEN MATCHED THEN UPDATE SET delta_schema = s.delta_schema, delta_table_name = s.delta_table_name"
+	       " WHEN NOT MATCHED THEN INSERT BY NAME";
 }
 
 void RefreshMetadata::RemoveSourceDeltaMapping(ClientContext &context, const string &catalog, const string &schema,
@@ -2187,15 +2198,20 @@ string RefreshMetadata::BuildDuckLakeTableIdAtSQL(const string &catalog_name, co
 	return BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, snapshot_expr, "t.table_id");
 }
 
+string RefreshMetadata::DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb) {
+	string collation = duckdb ? " COLLATE \"binary\"" : "";
+	return "view_name" + collation + " = " + Value(view_name).ToSQLString() + " AND table_name" + collation + " = " +
+	       Value(table_name).ToSQLString();
+}
+
 string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
                                                         const string &snapshot_expr, const string &delta_metadata_table,
-                                                        const string &source_table_id_expr) {
+                                                        const string &source_table_id_expr, bool duckdb) {
 	auto metadata_table = delta_metadata_table.empty() ? string(openivm::DELTA_TABLES_TABLE) : delta_metadata_table;
 	string identity_assignment = source_table_id_expr.empty() ? "" : ", source_table_id = " + source_table_id_expr;
 	return "UPDATE " + metadata_table + " SET last_snapshot_id = " + snapshot_expr + identity_assignment +
 	       ", last_update = " + string(openivm::UTC_NOW_SQL) + ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) +
-	       " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND table_name = '" +
-	       SqlUtils::EscapeValue(table_name) + "';\n";
+	       " WHERE " + DeltaSourceKeyPredicate(view_name, table_name, duckdb) + ";\n";
 }
 
 void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name,

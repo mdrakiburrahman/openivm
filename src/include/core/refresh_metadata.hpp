@@ -207,7 +207,8 @@ public:
 	static void InvalidateSourceGeneration(ClientContext &context, const string &catalog, const string &schema,
 	                                       const string &table, bool drop_schema = false);
 	static string SourceDeltaMappingDDL(const string &catalog, const string &schema, const string &table,
-	                                    const string &delta_schema, const string &delta_table);
+	                                    const string &delta_schema, const string &delta_table,
+	                                    bool collated_identifiers);
 	static void RemoveSourceDeltaMapping(ClientContext &context, const string &catalog, const string &schema,
 	                                     const string &name, bool drop_schema);
 	// Allocation and native DML admission must also see ownership committed after
@@ -371,9 +372,11 @@ public:
 
 	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
 	                                        const string &table_name, const string &snapshot_expr);
+	//! The stored keys are already canonical. Application collation must not alias metadata rows.
+	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb = true);
 	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
 	                                              const string &snapshot_expr, const string &delta_metadata_table = "",
-	                                              const string &source_table_id_expr = "");
+	                                              const string &source_table_id_expr = "", bool duckdb = true);
 	void UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name, int64_t snapshot_id,
 	                                   int64_t source_table_id = -1);
 
