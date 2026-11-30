@@ -3907,13 +3907,26 @@ static bool ContainsTopK(const LogicalOperator &node) {
 	                   [](const unique_ptr<LogicalOperator> &child) { return ContainsTopK(*child); });
 }
 
-bool WindowReadsNestedTopK(const CreateMVPlanFacts &facts) {
-	return std::any_of(facts.windows.begin(), facts.windows.end(),
-	                   [](const LogicalWindow *window) { return ContainsTopK(*window->children[0]); });
+static bool WindowNeedsTopKScope(const LogicalOperator &node, bool top_k_above) {
+	top_k_above |= node.type == LogicalOperatorType::LOGICAL_TOP_N || node.type == LogicalOperatorType::LOGICAL_LIMIT;
+	if (node.type == LogicalOperatorType::LOGICAL_WINDOW && (top_k_above || ContainsTopK(*node.children[0]))) {
+		return true;
+	}
+	return std::any_of(node.children.begin(), node.children.end(), [&](const unique_ptr<LogicalOperator> &child) {
+		return WindowNeedsTopKScope(*child, top_k_above);
+	});
+}
+
+bool WindowNeedsTopKScope(const LogicalOperator &root) {
+	return WindowNeedsTopKScope(root, false);
 }
 
 LogicalWindow *OutputPathWindow(LogicalOperator &root, OutputSpine *out_spine) {
-	auto spine = ViewOutputSpine(&root);
+	// A top-k above the window selects rows across partitions, so partitions alone cannot scope a refresh.
+	auto spine = FindOutputSpine(&root, [](const LogicalOperator &op) {
+		return op.type == LogicalOperatorType::LOGICAL_CREATE_TABLE || op.type == LogicalOperatorType::LOGICAL_FILTER ||
+		       op.type == LogicalOperatorType::LOGICAL_ORDER_BY;
+	});
 	if (spine.projections.empty() || !spine.bottom || spine.bottom->type != LogicalOperatorType::LOGICAL_WINDOW) {
 		return nullptr;
 	}
@@ -4011,21 +4024,14 @@ static vector<ColumnBinding> SharedWindowPartitionBindings(const LogicalWindow &
 	return shared;
 }
 
-// Outputs of root that are deterministic functions of `keys` alone, read through the projections above the window.
+// Outputs of root that pass one of `keys` through unchanged. A computed output can split a partition (signed zeros)
+// or fail on rows a filter above the window drops, so only the raw key identifies one.
 static vector<idx_t> PartitionKeyOutputs(LogicalOperator &root, idx_t output_count, const vector<ColumnBinding> &keys) {
 	vector<idx_t> outputs;
 	for (idx_t i = 0; i < output_count; i++) {
 		auto expr = ExpressOutputOverWindowInput(root, i);
-		bool keyed = expr && IsRowLocalDeterministicExpression(*expr);
-		bool reads_column = false;
-		if (keyed) {
-			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-			    *expr, [&](const BoundColumnRefExpression &ref) {
-				    reads_column = true;
-				    keyed = keyed && std::find(keys.begin(), keys.end(), ref.Binding()) != keys.end();
-			    });
-		}
-		if (keyed && reads_column) {
+		if (expr && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		    std::find(keys.begin(), keys.end(), expr->Cast<BoundColumnRefExpression>().Binding()) != keys.end()) {
 			outputs.push_back(i);
 		}
 	}

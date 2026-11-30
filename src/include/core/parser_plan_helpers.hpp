@@ -173,9 +173,9 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
                                           vector<RefreshMetadata::WindowPartitionLineageOp> &out);
-/// Whether some window reads a nested TOP_N/LIMIT: rows enter and leave its input without a source delta row.
-bool WindowReadsNestedTopK(const CreateMVPlanFacts &facts);
-/// The window at the bottom of the view's output spine (projections, filters, orders, limits), or nullptr.
+/// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
+bool WindowNeedsTopKScope(const LogicalOperator &root);
+/// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.
 LogicalWindow *OutputPathWindow(LogicalOperator &root, OutputSpine *spine = nullptr);
 /// Output `output_index` of root as an expression over that window's input; nullptr when it reads a window result.
 unique_ptr<Expression> ExpressOutputOverWindowInput(LogicalOperator &root, idx_t output_index);

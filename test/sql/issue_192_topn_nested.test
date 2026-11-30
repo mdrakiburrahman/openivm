@@ -979,3 +979,178 @@ endloop
 
 statement ok
 SET openivm_fk_pruning = true;
+
+# A LIMIT above a window can select a row from a partition absent from the input delta.
+# A global window over that selection makes the view use the window refresh path.
+statement ok
+CREATE TABLE topk_window_upper(id INT, g VARCHAR);
+
+statement ok
+INSERT INTO topk_window_upper VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+CREATE VIEW expected_topk_window_upper AS
+SELECT id, g, n, count(*) OVER () AS total FROM (
+    SELECT * FROM (
+        SELECT id, g, count(*) OVER (PARTITION BY g) AS n
+        FROM (SELECT * FROM topk_window_upper ORDER BY id LIMIT 3) bottom
+    ) ranked ORDER BY id DESC LIMIT 1
+) top WHERE n = 1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_upper AS SELECT * FROM expected_topk_window_upper;
+
+query IT
+SELECT type, contains(lineage_json, 'all_partitions')::VARCHAR
+FROM openivm_views WHERE view_sql_name = 'mv_topk_window_upper';
+----
+5	true
+
+statement ok
+INSERT INTO topk_window_upper VALUES (0, 'a'), (9, 'c');
+
+statement ok
+UPDATE topk_window_upper SET g = 'b' WHERE id = 9;
+
+statement ok
+DELETE FROM topk_window_upper WHERE id = 9;
+
+statement ok
+PRAGMA refresh('mv_topk_window_upper');
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_upper EXCEPT ALL SELECT * FROM expected_topk_window_upper)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_upper EXCEPT ALL SELECT * FROM mv_topk_window_upper));
+----
+0	0
+
+# Key discovery uses the raw partition key for computed outputs.
+statement ok
+CREATE TABLE topk_window_sign(id INT, g DOUBLE);
+
+statement ok
+INSERT INTO topk_window_sign VALUES (1, '-0'::DOUBLE), (2, 1);
+
+statement ok
+CREATE VIEW expected_topk_window_sign AS
+SELECT id, signbit(g) AS s, count(*) OVER (PARTITION BY g) AS n
+FROM (SELECT * FROM topk_window_sign ORDER BY id LIMIT 2) q;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_sign AS SELECT * FROM expected_topk_window_sign;
+
+statement ok
+INSERT INTO topk_window_sign VALUES (0, 0), (3, 5);
+
+statement ok
+UPDATE topk_window_sign SET g = -3 WHERE id = 3;
+
+statement ok
+DELETE FROM topk_window_sign WHERE id = 3;
+
+statement ok
+PRAGMA refresh('mv_topk_window_sign');
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_sign EXCEPT ALL SELECT * FROM expected_topk_window_sign)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_sign EXCEPT ALL SELECT * FROM mv_topk_window_sign));
+----
+0	0
+
+# Views with older top-k lineage must be recreated before another refresh.
+statement ok
+UPDATE openivm_views SET lineage_json = NULL WHERE view_sql_name = 'mv_topk_window_sign';
+
+statement ok
+INSERT INTO topk_window_sign VALUES (-1, 4), (5, 6);
+
+statement ok
+UPDATE topk_window_sign SET g = 7 WHERE id = 5;
+
+statement ok
+DELETE FROM topk_window_sign WHERE id = 5;
+
+statement error
+PRAGMA refresh('mv_topk_window_sign');
+----
+use CREATE OR REPLACE MATERIALIZED VIEW
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW mv_topk_window_sign AS SELECT * FROM expected_topk_window_sign;
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_sign EXCEPT ALL SELECT * FROM expected_topk_window_sign)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_sign EXCEPT ALL SELECT * FROM mv_topk_window_sign));
+----
+0	0
+
+# Key discovery cannot evaluate a cast on an entering singleton filtered out of the result.
+statement ok
+CREATE TABLE topk_window_cast(id INT, g VARCHAR);
+
+statement ok
+INSERT INTO topk_window_cast VALUES (1, '1'), (2, '1'), (3, '2');
+
+statement ok
+CREATE VIEW expected_topk_window_cast AS
+SELECT id, CAST(g AS INTEGER) AS k, n FROM (
+    SELECT id, g, count(*) OVER (PARTITION BY g) AS n
+    FROM (SELECT * FROM topk_window_cast ORDER BY id LIMIT 3) q
+) w WHERE n > 1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_cast AS SELECT * FROM expected_topk_window_cast;
+
+statement ok
+INSERT INTO topk_window_cast VALUES (0, 'bad'), (5, '5');
+
+statement ok
+UPDATE topk_window_cast SET g = 'worse' WHERE id = 5;
+
+statement ok
+DELETE FROM topk_window_cast WHERE id = 5;
+
+statement ok
+PRAGMA refresh('mv_topk_window_cast');
+
+query II
+SELECT
+    (SELECT count(*) FROM (SELECT * FROM mv_topk_window_cast EXCEPT ALL SELECT * FROM expected_topk_window_cast)),
+    (SELECT count(*) FROM (SELECT * FROM expected_topk_window_cast EXCEPT ALL SELECT * FROM mv_topk_window_cast));
+----
+0	0
+
+# A bare UNCHANGED fact cannot suppress old-state reconstruction of two same-named inputs.
+statement ok
+CREATE SCHEMA topk_facts_other;
+
+statement ok
+CREATE TABLE topk_fact_src(id INT, v INT);
+
+statement ok
+CREATE TABLE topk_facts_other.topk_fact_src(id INT, v INT);
+
+statement ok
+INSERT INTO topk_fact_src VALUES (1, 21), (2, 22);
+
+statement ok
+INSERT INTO topk_facts_other.topk_fact_src VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_fact AS
+SELECT id, v FROM (
+    SELECT a.id, b.v FROM main.topk_fact_src a JOIN topk_facts_other.topk_fact_src b ON a.id = b.id
+    ORDER BY b.v LIMIT 1
+) q WHERE id > 0;
+
+query I
+SELECT count(*) > 0
+FROM openivm_compile_with_facts('mv_topk_fact',
+    '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"topk_fact_src":"UNCHANGED"}}')
+WHERE stmt_kind = 'data' AND sql LIKE '%topk_facts_other.openivm_delta_topk_fact_src%'
+    AND sql LIKE '%main.openivm_delta_topk_fact_src%';
+----
+true

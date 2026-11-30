@@ -157,8 +157,8 @@ enum class SemiAntiJoinType : uint8_t { SEMI, ANTI };
 constexpr const char *SEMI_ANTI_JOIN_TYPE_NAMES[] = {"semi", "anti"};
 // A window partition key read directly from a source, through a lookup join, or (DELTA) from the window input's
 // compiled delta.
-enum class WindowLineageKind : uint8_t { DIRECT, LOOKUP, LINEAR, DELTA };
-constexpr const char *WINDOW_LINEAGE_KIND_NAMES[] = {"direct", "lookup", "linear", "delta"};
+enum class WindowLineageKind : uint8_t { DIRECT, LOOKUP, LINEAR, DELTA, ALL_PARTITIONS };
+constexpr const char *WINDOW_LINEAGE_KIND_NAMES[] = {"direct", "lookup", "linear", "delta", "all_partitions"};
 
 inline bool IsValidRefreshTypeOrdinal(int64_t raw) {
 	return (raw >= 0 && raw <= 9) || raw == 11;

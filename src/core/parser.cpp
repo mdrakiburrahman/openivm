@@ -509,7 +509,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
 		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
-		window_reads_top_k = WindowReadsNestedTopK(post_rewrite_facts);
+		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
 		if (window_reads_top_k) {
 			topk_window_partitions = TopKWindowPartitionColumns(*select_plan, output_names);
 		}

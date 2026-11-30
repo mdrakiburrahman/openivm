@@ -931,7 +931,17 @@ static optional_ptr<const openivm::SourceDeltaActivity> FactDeltaActivity(const 
 }
 
 bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogEntry &table) {
-	if (StringUtil::CIEquals(FactDeltaShape(facts, table), "UNCHANGED")) {
+	// Only a fully qualified key proves it: a bare name can belong to a same-named table in another schema.
+	bool qualified_unchanged = false;
+	for (auto &entry : facts.delta_shape) {
+		if (SourceFactMatches(entry.first, table)) {
+			if (!StringUtil::CIEquals(entry.second, "UNCHANGED")) {
+				return false;
+			}
+			qualified_unchanged |= SqlUtils::ParseQualifiedIdentifier(entry.first).size() == 3;
+		}
+	}
+	if (qualified_unchanged) {
 		return true;
 	}
 	// Compile-only plans run later against deltas this compiler cannot see.

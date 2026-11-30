@@ -3,12 +3,16 @@
 #include "core/vector_utils.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/parser_plan_helpers.hpp"
+#include "core/plan_rewrite.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "rules/column_hider.hpp"
 
 namespace duckdb {
@@ -419,12 +423,35 @@ static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source
 	return "(" + current_lookup + " UNION ALL " + old_lookup + ")";
 }
 
-static bool ReadsWindowInputDelta(RefreshMetadata &metadata, const string &view_name) {
+static WindowLineageKind WindowTopKScope(RefreshMetadata &metadata, const string &view_name) {
 	vector<RefreshMetadata::WindowPartitionLineageOp> lineage_ops;
-	return metadata.GetWindowPartitionLineage(view_name, lineage_ops) &&
-	       std::any_of(lineage_ops.begin(), lineage_ops.end(), [](const RefreshMetadata::WindowPartitionLineageOp &op) {
-		       return op.kind == WindowLineageKind::DELTA;
-	       });
+	metadata.GetWindowPartitionLineage(view_name, lineage_ops);
+	for (auto &op : lineage_ops) {
+		if (op.kind == WindowLineageKind::DELTA || op.kind == WindowLineageKind::ALL_PARTITIONS) {
+			return op.kind;
+		}
+	}
+	return WindowLineageKind::DIRECT;
+}
+
+static bool HasLegacyWindowTopK(Connection &con, const string &query) {
+	auto lower = StringUtil::Lower(query);
+	if (!StringUtil::Contains(lower, "limit") && !StringUtil::Contains(lower, "fetch") &&
+	    !StringUtil::Contains(lower, "offset")) {
+		return false;
+	}
+	auto statement = SqlUtils::TryParseSelect(query);
+	if (!statement) {
+		return false;
+	}
+	bool has_top_k = false;
+	con.context->RunFunctionInTransaction([&] {
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(statement));
+		InlineMaterializedCteRefs(*con.context, *planner.binder, planner.plan);
+		has_top_k = WindowNeedsTopKScope(*planner.plan);
+	});
+	return has_top_k;
 }
 
 static string BuildAffectedPartitionRefreshSQL(const string &data_table, const string &view_query_sql,
@@ -682,7 +709,12 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		}
 		return supported;
 	};
-	if (!partition_cols.empty() && ReadsWindowInputDelta(metadata, view_name)) {
+	auto top_k_scope = WindowTopKScope(metadata, view_name);
+	if (top_k_scope == WindowLineageKind::ALL_PARTITIONS) {
+		OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION recomputing all partitions for stored top-k\n");
+		return CompileFullRecompute(view_name, view_query_sql, internal_catalog_prefix, emit_cascade_delta);
+	}
+	if (!partition_cols.empty() && top_k_scope == WindowLineageKind::DELTA) {
 		// A nested top-k admits and evicts rows no source delta row names: recompute the partitions of the rows the
 		// window input gained or lost.
 		auto key_columns = SqlUtils::JoinQuotedColumns(PartitionOutputColumns(partition_cols));
@@ -692,7 +724,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		}
 		auto affected_keys_sql = ChangedPartitionKeysSQL(key_columns, {"(" + changed_keys + ")"});
 		OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION from window input delta keys\n");
-		if (AnyDuckLakeSource(metadata, view_name, delta_table_names)) {
+		if (!emit_cascade_delta && AnyDuckLakeSource(metadata, view_name, delta_table_names)) {
 			return BuildAffectedPartitionRefreshSQL(data_table, view_query_sql, affected_keys_sql,
 			                                        AffectedPartitionsTempTable(view_name), partition_cols,
 			                                        publication_scope);
@@ -701,6 +733,10 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
 		                              partition_cols, {}, emit_cascade_delta, affected_keys_sql, column_names, false,
 		                              uses_running_suffix, use_data_modifying_ctes());
+	}
+	if (HasLegacyWindowTopK(con, view_query_sql)) {
+		throw InvalidInputException(
+		    "Window over a stored LIMIT has stale partition lineage; use CREATE OR REPLACE MATERIALIZED VIEW");
 	}
 	if (AnyDuckLakeSource(metadata, view_name, delta_table_names)) {
 		if (!IsSafeForDuckLakeSnapshotDiff(partition_cols, column_names)) {

@@ -208,10 +208,14 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 	const auto &analysis = facts.analysis;
 	if (model.type == RefreshType::WINDOW_PARTITION) {
 		if (window_reads_top_k) {
-			// Source lineage misses the rows a nested top-k admits or evicts: refresh reads the affected partitions
-			// from the window input's compiled delta.
+			// A top-k below the window can admit or evict rows absent from source deltas. A top-k above
+			// it selects across partitions and requires recomputing every partition.
 			model.window_partition_columns = topk_window_partitions;
 			model.window_lineage_ops.clear();
+			if (topk_window_partitions.empty()) {
+				model.window_lineage_ops.emplace_back();
+				model.window_lineage_ops.back().kind = WindowLineageKind::ALL_PARTITIONS;
+			}
 			for (auto &column : topk_window_partitions) {
 				model.window_lineage_ops.emplace_back();
 				model.window_lineage_ops.back().kind = WindowLineageKind::DELTA;

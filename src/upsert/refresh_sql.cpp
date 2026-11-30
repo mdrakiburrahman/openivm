@@ -1972,13 +1972,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					}
 				}
 			}
-			for (auto &column : scope_columns) {
-				if (std::find(publication_columns.begin(), publication_columns.end(), column) ==
-				    publication_columns.end()) {
-					scope_columns.clear();
-					break;
-				}
-			}
 		}
 		// Append-only maintenance does not imply append-only visible output for
 		// ORDER BY/LIMIT. Keep the signed visible diff for those global wrappers.
@@ -1987,6 +1980,13 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		if (!retained_publication_scope.rows.empty()) {
 			scope_columns = retained_publication_scope.columns;
+		}
+		if (std::any_of(scope_columns.begin(), scope_columns.end(), [&](const string &column) {
+			    return std::find(publication_columns.begin(), publication_columns.end(), column) ==
+			           publication_columns.end();
+		    })) {
+			// A maintenance-only partition key is absent from both sides of the visible diff.
+			scope_columns.clear();
 		}
 		// Reuse exact row changes where the published output is a row projection.
 		// The existing compiler preserves NULLs and duplicate multiplicities.
