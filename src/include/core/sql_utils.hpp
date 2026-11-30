@@ -7,6 +7,7 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "lpts_pipeline.hpp"
 
+#include <functional>
 #include <string>
 #include <unordered_set>
 
@@ -187,17 +188,32 @@ public:
 // rows. Statements that consolidate or match whole rows (projection deltas, the published table, MV delta compaction)
 // add these keys. Grouping, partition, join and DISTINCT keys keep the view's collation.
 struct RowIdentity {
+	// Quotes a column name for the target dialect; null quotes for DuckDB.
+	using Quote = std::function<string(const string &)>;
 	// The collation the program executes under; empty is binary.
 	string collation;
 	SqlDialect dialect = SqlDialect::DUCKDB;
-	// The view's stored columns and their types, for statements that diff whole stored rows (SelectKeys/RowsDiffer).
+	// The view's stored columns and their types, for statements that diff whole stored rows.
 	vector<string> columns;
 	vector<LogicalType> types;
 	// The byte-wise key of `value`, or empty when SQL equality already compares bytes (and in other dialects, whose
 	// string equality is byte-wise).
 	string KeySQL(const string &value, const LogicalType &type) const;
-	// ", key" per column that needs one, for GROUP BY and PARTITION BY lists; `prefix` qualifies the columns.
-	string GroupKeys(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "") const;
+	// The stored types of `names`.
+	vector<LogicalType> TypesOf(const vector<string> &names) const;
+	// `columns` (the multiplicity skipped) as a comma list for GROUP BY, PARTITION BY or a row tuple, each column
+	// that needs a key replaced by its key: byte equality implies equality under any collation, so the key alone
+	// separates and groups rows, without also evaluating the collation. `prefix` qualifies the columns.
+	string KeyList(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "",
+	               const Quote &quote = nullptr) const;
+	// The SELECT list grouped by KeyList: a replaced column is selected as any_value(column) AS column, which the
+	// byte-wise key makes exact.
+	string GroupedSelect(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "",
+	                     const Quote &quote = nullptr) const;
+	// The null-safe equality of `columns` (the multiplicity skipped) between `left` and `right`, comparing each
+	// column that needs a key by its key instead (SqlUtils::BuildNullSafeMatch otherwise).
+	string Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
+	             const string &right) const;
 	// ", key AS openivm_identity_<i>" per column that needs one, for set operations (EXCEPT ALL) over whole rows.
 	string SelectKeys(const vector<string> &columns, const vector<LogicalType> &types) const;
 	string SelectKeys() const {
@@ -207,11 +223,6 @@ struct RowIdentity {
 	// one is replaced by its key, which compares bytes no slower than the collation; each key column that needs one
 	// gets its key appended, so the keys themselves keep the view's collation for the matching that follows.
 	string DiffSelect(const vector<string> &keys) const;
-	// " OR key(left.col) IS DISTINCT FROM key(right.col)" for each of the stored columns in `present` that needs one.
-	string RowsDiffer(const vector<string> &present, const string &left, const string &right) const;
-	// " AND key(left.col) IS NOT DISTINCT FROM key(right.col)" per column that needs one.
-	string Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
-	             const string &right) const;
 };
 
 // A context's own default_collation: a session value, or none (it then follows the database default).

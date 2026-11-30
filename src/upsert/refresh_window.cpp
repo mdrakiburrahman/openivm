@@ -478,11 +478,11 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	string new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_recompute");
 	string changed_new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new");
 	string insert_columns = SqlUtils::JoinQuotedColumns(visible_columns);
-	// Rows that differ only by case under the view's collation differ too.
-	string distinct_rows = "(" + SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_old") +
-	                       ") IS DISTINCT FROM (" +
-	                       SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new") + ")" +
-	                       identity.RowsDiffer(visible_columns, "openivm_old", "openivm_new");
+	// Rows that differ only by case under the view's collation differ too: compare their bytes (RowIdentity).
+	auto visible_types = identity.TypesOf(visible_columns);
+	string distinct_rows = "(" + identity.KeyList(visible_columns, visible_types, "openivm_old.") +
+	                       ") IS DISTINCT FROM (" + identity.KeyList(visible_columns, visible_types, "openivm_new.") +
+	                       ")";
 
 	// Retain both row images from the diff already required for maintenance.
 	// Publication can then apply the exact signed bag without comparing again.

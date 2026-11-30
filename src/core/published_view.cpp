@@ -202,7 +202,8 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	// retractions and insertions so downstream expressions observe the newly published value. The
 	// replacement below may match more rows than changed; it reinserts those from the new bag.
 	D_ASSERT(columns.size() == column_types.size());
-	string group_list = column_list;
+	// Collation-equal strings group by their bytes instead (RowIdentity), never by the collation as well.
+	string group_list = identity.KeyList(columns, column_types, "", quote);
 	idx_t zero_sign_keys = 0;
 	for (idx_t index = 0; index < columns.size(); index++) {
 		if (column_types[index].IsFloating()) {
@@ -210,11 +211,10 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 			zero_sign_keys++;
 		}
 	}
-	group_list += identity.GroupKeys(columns, column_types);
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu zero-sign grouping keys (collation '%s') for %s\n", zero_sign_keys,
 	                    identity.collation.c_str(), view_name.c_str());
-	sql += create + changes + " AS SELECT " + column_list + ", SUM(" + weight + ") AS " + weight +
-	       " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
+	sql += create + changes + " AS SELECT " + identity.GroupedSelect(columns, column_types, "", quote) + ", SUM(" +
+	       weight + ") AS " + weight + " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
 	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +
 	       " HAVING SUM(" + weight + ") <> 0;\n";
 	if (write_delta) {

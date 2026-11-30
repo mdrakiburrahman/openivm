@@ -1361,7 +1361,6 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	}
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
-	string match_conditions = SqlUtils::BuildNullSafeMatch(data_columns, "v", "d");
 
 	if (insert_only) {
 		// Insert-only fast path: append projected delta rows directly. Do not run the signed net
@@ -1379,8 +1378,10 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	// Separate SQL-equal zero representations and collation-equal strings in both consolidation and
 	// copy deletion. Otherwise a sign- or case-only replacement disappears, or deletes a copy of the
 	// other representation from a mixed bag.
+	// Collation-equal strings compare by their bytes instead (RowIdentity), never by the collation as well.
 	D_ASSERT(column_names.size() == column_types.size());
-	string group_columns = select_columns;
+	string group_columns = identity.KeyList(column_names, column_types);
+	string match_conditions = identity.Match(column_names, column_types, "v", "d");
 	for (idx_t index = 0; index < column_names.size(); index++) {
 		if (column_types[index].IsFloating()) {
 			auto column = SqlUtils::QuoteIdentifier(column_names[index]);
@@ -1389,8 +1390,6 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 			                    SqlUtils::NegativeZeroSQL("d." + column) + ")";
 		}
 	}
-	group_columns += identity.GroupKeys(column_names, column_types);
-	match_conditions += identity.Match(column_names, column_types, "v", "d");
 	OPENIVM_DEBUG_PRINT("[CompileProjectionDelta] Preserving zero signs and string bytes (collation '%s') in tuple "
 	                    "consolidation for %s\n",
 	                    identity.collation.c_str(), data_table.c_str());
@@ -1398,8 +1397,9 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	// Consolidate deltas into net changes per distinct tuple (1 pass over delta_view).
 	// _net > 0 = net insertions, _net < 0 = net deletions. With integer weights this is
 	// just SUM(weight) — no CASE round-trip needed.
-	string cte_body = "SELECT " + select_columns + ",\n    SUM(" + mul + ") AS _net\n  FROM " + delta_view + ts_where +
-	                  "\n  GROUP BY " + group_columns + "\n  HAVING SUM(" + mul + ") != 0";
+	string cte_body = "SELECT " + identity.GroupedSelect(column_names, column_types) + ",\n    SUM(" + mul +
+	                  ") AS _net\n  FROM " + delta_view + ts_where + "\n  GROUP BY " + group_columns +
+	                  "\n  HAVING SUM(" + mul + ") != 0";
 
 	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
 	// negative net tuples to the MV first so duplicate ranking only touches affected

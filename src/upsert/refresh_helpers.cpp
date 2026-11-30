@@ -860,7 +860,9 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
 	string data_select = SqlUtils::JoinQuotedColumns(data_columns);
 	string group_by = data_select;
 	if (column_types.size() == column_names.size()) {
-		group_by += identity.GroupKeys(column_names, column_types);
+		// Collation-equal strings group by their bytes instead (RowIdentity).
+		data_select = identity.GroupedSelect(column_names, column_types);
+		group_by = identity.KeyList(column_names, column_types);
 	}
 
 	string where_clause = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
@@ -1374,13 +1376,15 @@ BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, const string &vi
 	string delta_columns = SqlUtils::JoinQualifiedQuotedColumns(data_columns, "openivm_delta");
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "openivm_target");
 	string match_conditions = SqlUtils::BuildNullSafeMatch(data_columns, "openivm_target", "openivm_net");
-	// Collation-equal values are different rows here too: group, match and rank them by their bytes as well.
-	string delta_identity;
-	string row_identity;
+	// Collation-equal values are different rows here too: group, match and rank them by their bytes instead.
+	string delta_select = delta_columns;
+	string delta_group = delta_columns;
+	string rank_partition = select_columns;
 	if (column_types.size() == column_names.size()) {
-		delta_identity = identity.GroupKeys(column_names, column_types, "openivm_delta.");
-		row_identity = identity.GroupKeys(column_names, column_types);
-		match_conditions += identity.Match(column_names, column_types, "openivm_target", "openivm_net");
+		delta_select = identity.GroupedSelect(column_names, column_types, "openivm_delta.");
+		delta_group = identity.KeyList(column_names, column_types, "openivm_delta.");
+		rank_partition = identity.KeyList(column_names, column_types);
+		match_conditions = identity.Match(column_names, column_types, "openivm_target", "openivm_net");
 	}
 
 	string transition_query;
@@ -1428,9 +1432,9 @@ BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, const string &vi
 	                            ? "openivm_grouped.*, ROW_NUMBER() OVER () AS openivm_net_id"
 	                            : "openivm_grouped.*";
 	sql += "CREATE OR REPLACE TEMP TABLE " + net_table + " AS\nSELECT " + net_projection + " FROM (\nSELECT " +
-	       delta_columns + ", SUM(openivm_delta." + mul + ")::BIGINT AS openivm_net\nFROM " + delta_source +
-	       " openivm_delta" + safe_join + safe_where + "\nGROUP BY " + delta_columns + delta_identity +
-	       "\nHAVING SUM(openivm_delta." + mul + ") <> 0\n) openivm_grouped;\n\n";
+	       delta_select + ", SUM(openivm_delta." + mul + ")::BIGINT AS openivm_net\nFROM " + delta_source +
+	       " openivm_delta" + safe_join + safe_where + "\nGROUP BY " + delta_group + "\nHAVING SUM(openivm_delta." +
+	       mul + ") <> 0\n) openivm_grouped;\n\n";
 	if (nullable_side_quiet) {
 		if (try_exhaustive_delete) {
 			delete_retry_plan->expected_count_statement =
@@ -1468,8 +1472,8 @@ BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, const string &vi
 		       delete_candidate_columns + ", openivm_net.openivm_net\n  FROM " + data_table +
 		       " openivm_target JOIN openivm_delete_net openivm_net ON " + match_conditions +
 		       "\n), openivm_ranked_deletes AS (\n  SELECT rowid, openivm_net, ROW_NUMBER() OVER (PARTITION BY " +
-		       select_columns + row_identity +
-		       " ORDER BY rowid) AS openivm_rn\n  FROM openivm_delete_candidates\n)\nDELETE FROM " + data_table +
+		       rank_partition + " ORDER BY rowid) AS openivm_rn\n  FROM openivm_delete_candidates\n)\nDELETE FROM " +
+		       data_table +
 		       " WHERE rowid IN (SELECT rowid FROM openivm_ranked_deletes WHERE openivm_rn <= -openivm_net);\n\n";
 	}
 	sql += "INSERT INTO " + data_table + " SELECT " + select_columns + " FROM " + net_table +
