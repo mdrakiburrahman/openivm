@@ -4746,6 +4746,23 @@ statement ok
 CREATE MATERIALIZED VIEW mv_wide_cast AS SELECT t.k, CAST(s.v || r.w AS INT) AS g, d.y, MIN(t.k) AS n
 FROM wide_t t JOIN wide_s s USING(k) JOIN wide_r r USING(k) LEFT JOIN wide_d d ON t.k = d.k GROUP BY t.k, g, d.y;
 
+# The stored-SQL path retains scalar macros in the expressions being guarded.
+statement ok
+CREATE MACRO wide_text(s, w) AS s || w;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_wide_cast_stored AS SELECT t.k, CAST(wide_text(s.v, r.w) AS INT) AS g, d.y, MIN(t.k) AS n
+FROM wide_t t JOIN wide_s s USING(k) JOIN wide_r r USING(k) LEFT JOIN wide_d d ON t.k = d.k GROUP BY t.k, g, d.y;
+
+statement ok
+UPDATE openivm_views
+SET sql_string = replace('SELECT t.k, CAST(wide_text(s.v, r.w) AS INT) AS g, d.y, MIN(t.k) AS n,
+    COUNT(*) AS openivm_count_star, COUNT(d.k) AS openivm_match_count
+FROM @catalog@.main.wide_t t JOIN @catalog@.main.wide_s s ON t.k = s.k
+JOIN @catalog@.main.wide_r r ON t.k = r.k LEFT JOIN @catalog@.main.wide_d d ON t.k = d.k
+GROUP BY t.k, g, d.y', '@catalog@', current_database())
+WHERE view_sql_name = 'mv_wide_cast_stored';
+
 statement ok
 INSERT INTO wide_t VALUES (1), (2);
 
@@ -4758,14 +4775,18 @@ DELETE FROM wide_s WHERE k = 1;
 statement ok
 DELETE FROM wide_r WHERE k = 1;
 
+foreach mv mv_wide_cast mv_wide_cast_stored
+
 statement ok
-PRAGMA refresh('mv_wide_cast');
+PRAGMA refresh('{mv}');
 
 query I
-SELECT COUNT(*) FROM ((FROM mv_wide_cast EXCEPT ALL FROM q_wide_cast)
-UNION ALL (FROM q_wide_cast EXCEPT ALL FROM mv_wide_cast));
+SELECT COUNT(*) FROM ((FROM {mv} EXCEPT ALL FROM q_wide_cast)
+UNION ALL (FROM q_wide_cast EXCEPT ALL FROM {mv}));
 ----
 0
+
+endloop
 
 # The null side of the join produces subtotal rows as well as rows carried through from the delta.
 statement ok
@@ -4806,8 +4827,60 @@ UNION ALL (FROM q_subtotal EXCEPT ALL FROM mv_subtotal));
 ----
 0
 
+# A changed DISTINCT ON winner depends on unchanged candidates with the same key.
+statement ok
+CREATE TABLE winner_l(a INT);
+
+statement ok
+CREATE TABLE winner_r(k INT, j INT);
+
+statement ok
+INSERT INTO winner_l VALUES (5), (6);
+
+statement ok
+INSERT INTO winner_r VALUES (5, 3), (6, 8), (6, 9);
+
+statement ok
+CREATE VIEW q_winner AS SELECT l.a, r.j, MIN(l.a) AS n FROM winner_l l
+LEFT JOIN (SELECT DISTINCT ON (k) k, j FROM winner_r ORDER BY k, j) r ON l.a = r.k GROUP BY l.a, r.j;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_winner AS SELECT l.a, r.j, MIN(l.a) AS n FROM winner_l l
+LEFT JOIN (SELECT DISTINCT ON (k) k, j FROM winner_r ORDER BY k, j) r ON l.a = r.k GROUP BY l.a, r.j;
+
+# Older stored SQL can contain DISTINCT ON directly; LPTS currently renders the same choice via ROW_NUMBER.
+statement ok
+UPDATE openivm_views
+SET sql_string = replace('SELECT l.a, r.j, MIN(l.a) AS n,
+    COUNT(*) AS openivm_count_star, COUNT(r.k) AS openivm_match_count
+FROM @catalog@.main.winner_l l LEFT JOIN
+    (SELECT DISTINCT ON (k) k, j FROM @catalog@.main.winner_r ORDER BY k, j) r ON l.a = r.k
+GROUP BY l.a, r.j', '@catalog@', current_database()), group_recompute_affected_query = NULL
+WHERE view_sql_name = 'mv_winner';
+
+statement ok
+INSERT INTO winner_r VALUES (5, 1), (6, 10);
+
+statement ok
+UPDATE winner_r SET j = 7 WHERE k = 6 AND j = 10;
+
+statement ok
+DELETE FROM winner_r WHERE k = 6 AND j = 8;
+
+statement ok
+PRAGMA refresh('mv_winner');
+
+query I
+SELECT COUNT(*) FROM ((FROM mv_winner EXCEPT ALL FROM q_winner)
+UNION ALL (FROM q_winner EXCEPT ALL FROM mv_winner));
+----
+0
+
 query TI
-SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_wide_cast', 'mv_subtotal') ORDER BY 1;
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('mv_wide_cast', 'mv_wide_cast_stored', 'mv_subtotal', 'mv_winner') ORDER BY 1;
 ----
 mv_subtotal	6
 mv_wide_cast	6
+mv_wide_cast_stored	6
+mv_winner	6

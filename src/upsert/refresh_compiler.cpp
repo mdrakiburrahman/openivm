@@ -8,6 +8,8 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -905,6 +907,53 @@ private:
 	vector<bool> pending_markers;
 };
 
+// TRY is scalar and cannot contain a volatile function or a subquery. A macro can
+// stand for any of those, so check its expression and defaults before wrapping it.
+static bool CanGuardExpression(ClientContext &context, const ParsedExpression &expression,
+                               unordered_set<const MacroFunction *> &expanding) {
+	if (expression.IsWindow() || expression.HasSubquery()) {
+		return false;
+	}
+	if (expression.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &call = expression.Cast<FunctionExpression>();
+		EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, call.GetQualifiedName());
+		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+		if (!entry) {
+			return false;
+		}
+		if (entry->type == CatalogType::SCALAR_FUNCTION_ENTRY) {
+			auto &overloads = entry->Cast<ScalarFunctionCatalogEntry>().functions.functions;
+			if (std::any_of(overloads.begin(), overloads.end(), [](const auto &overload) {
+				    return overload->GetStability() == FunctionStability::VOLATILE;
+			    })) {
+				return false;
+			}
+		} else if (entry->type == CatalogType::MACRO_ENTRY) {
+			for (auto &definition : entry->Cast<ScalarMacroCatalogEntry>().macros) {
+				if (!expanding.insert(definition.get()).second) {
+					return false;
+				}
+				auto &macro = definition->Cast<ScalarMacroFunction>();
+				bool safe = CanGuardExpression(context, *macro.expression, expanding);
+				for (auto &parameter : macro.default_parameters) {
+					safe = safe && CanGuardExpression(context, *parameter.second, expanding);
+				}
+				expanding.erase(definition.get());
+				if (!safe) {
+					return false;
+				}
+			}
+		} else {
+			return false;
+		}
+	}
+	bool safe = true;
+	ParsedExpressionIterator::EnumerateChildren(expression, [&](const ParsedExpression &child) {
+		safe = safe && CanGuardExpression(context, child, expanding);
+	});
+	return safe;
+}
+
 // Rows the rewrite adds were never evaluated by the view, so an expression over them may fail
 // (e.g. a cast of a value the view always filtered out). Rows of the view's old or new state
 // evaluate as before; TRY only turns failures on the added rows into NULL.
@@ -917,18 +966,15 @@ static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression>
 		guarded |= GuardExpression(context, child);
 	};
 	auto expression_class = expression->GetExpressionClass();
-	bool may_fail = expression_class == ExpressionClass::CAST && !expression->Cast<CastExpression>().IsTryCast();
-	if (expression_class == ExpressionClass::FUNCTION) {
-		may_fail = AreConsistentScalarFunctions(context, {expression->Cast<FunctionExpression>()});
-	} else if (expression_class == ExpressionClass::SUBQUERY) {
+	bool may_fail = expression_class == ExpressionClass::FUNCTION ||
+	                (expression_class == ExpressionClass::CAST && !expression->Cast<CastExpression>().IsTryCast());
+	if (expression_class == ExpressionClass::SUBQUERY) {
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(*expression->Cast<SubqueryExpression>().Subquery()->node,
 		                                                     guard_child);
 	}
-	// TRY cannot hold an aggregate or a window; their arguments are guarded instead.
 	if (may_fail) {
-		vector<reference<const FunctionExpression>> functions;
-		CollectFunctions(*expression, functions);
-		may_fail = !expression->IsWindow() && AreConsistentScalarFunctions(context, functions);
+		unordered_set<const MacroFunction *> expanding;
+		context.RunFunctionInTransaction([&] { may_fail = CanGuardExpression(context, *expression, expanding); });
 	}
 	if (!may_fail) {
 		ParsedExpressionIterator::EnumerateChildren(*expression, guard_child);
