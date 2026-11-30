@@ -854,6 +854,154 @@ SELECT * FROM mv_plit ORDER BY ALL;
 openivm_affected_delta_probe	openivm_affected_delta_probe	1
 openivm_affected_delta_probe	openivm_affected_delta_probe x	1
 
+# Two sibling SEMI/ANTI/MARK joins under an inner join. A variant for one source must not
+# filter the other branch by its current (or deleted-row widened) right side: that side may
+# have changed in the same batch.
+statement ok
+CREATE TABLE xa(k INT);
+
+statement ok
+CREATE TABLE xb(k INT);
+
+statement ok
+CREATE TABLE xc(k INT);
+
+statement ok
+CREATE TABLE xd(k INT);
+
+statement ok
+INSERT INTO xa VALUES (2), (3);
+
+statement ok
+INSERT INTO xb VALUES (1), (3);
+
+statement ok
+INSERT INTO xc VALUES (1), (2), (3), (4);
+
+statement ok
+INSERT INTO xd VALUES (1), (4);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sib_ne AS SELECT x.k, COUNT(*) AS n FROM (SELECT * FROM xa WHERE NOT EXISTS (SELECT 1 FROM xb WHERE xb.k = xa.k)) x JOIN (SELECT * FROM xc WHERE NOT EXISTS (SELECT 1 FROM xd WHERE xd.k = xc.k)) y ON x.k = y.k GROUP BY x.k;
+
+statement ok
+CREATE VIEW q_sib_ne AS SELECT x.k, COUNT(*) AS n FROM (SELECT * FROM xa WHERE NOT EXISTS (SELECT 1 FROM xb WHERE xb.k = xa.k)) x JOIN (SELECT * FROM xc WHERE NOT EXISTS (SELECT 1 FROM xd WHERE xd.k = xc.k)) y ON x.k = y.k GROUP BY x.k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sib_ni AS SELECT x.k, COUNT(*) AS n FROM (SELECT * FROM xa WHERE k NOT IN (SELECT k FROM xb)) x JOIN (SELECT * FROM xc WHERE k NOT IN (SELECT k FROM xd)) y ON x.k = y.k GROUP BY x.k;
+
+statement ok
+CREATE VIEW q_sib_ni AS SELECT x.k, COUNT(*) AS n FROM (SELECT * FROM xa WHERE k NOT IN (SELECT k FROM xb)) x JOIN (SELECT * FROM xc WHERE k NOT IN (SELECT k FROM xd)) y ON x.k = y.k GROUP BY x.k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_sib_mix AS SELECT x.k, COUNT(*) AS n FROM (SELECT * FROM xa WHERE EXISTS (SELECT 1 FROM xb WHERE xb.k = xa.k)) x JOIN (SELECT * FROM xc WHERE NOT EXISTS (SELECT 1 FROM xd WHERE xd.k = xc.k)) y ON x.k = y.k GROUP BY x.k;
+
+statement ok
+CREATE VIEW q_sib_mix AS SELECT x.k, COUNT(*) AS n FROM (SELECT * FROM xa WHERE EXISTS (SELECT 1 FROM xb WHERE xb.k = xa.k)) x JOIN (SELECT * FROM xc WHERE NOT EXISTS (SELECT 1 FROM xd WHERE xd.k = xc.k)) y ON x.k = y.k GROUP BY x.k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_sib_mix', 'mv_sib_ne', 'mv_sib_ni') ORDER BY 1;
+----
+mv_sib_mix	6
+mv_sib_ne	6
+mv_sib_ni	6
+
+# Review repro: insert a(1) while both right-side rows that excluded k = 1 are deleted.
+statement ok
+INSERT INTO xa VALUES (1);
+
+statement ok
+DELETE FROM xb WHERE k = 1;
+
+statement ok
+DELETE FROM xd WHERE k = 1;
+
+# refresh after deleting from both sibling right sides
+foreach view sib_ne sib_ni sib_mix
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# Insert-only: both right sides gain the row that now excludes k = 2.
+statement ok
+INSERT INTO xb VALUES (2);
+
+statement ok
+INSERT INTO xd VALUES (2);
+
+# refresh after inserting into both sibling right sides
+foreach view sib_ne sib_ni sib_mix
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# Conflicting batch on all four tables.
+statement ok
+DELETE FROM xb WHERE k = 2;
+
+statement ok
+INSERT INTO xb VALUES (4), (2);
+
+statement ok
+DELETE FROM xd WHERE k = 4;
+
+statement ok
+UPDATE xd SET k = 3 WHERE k = 2;
+
+statement ok
+INSERT INTO xa VALUES (4), (4);
+
+statement ok
+DELETE FROM xa WHERE k = 3;
+
+statement ok
+UPDATE xc SET k = 5 WHERE k = 1;
+
+statement ok
+INSERT INTO xc VALUES (1), (3);
+
+# refresh after a conflicting batch on all four tables
+foreach view sib_ne sib_ni sib_mix
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
 # NOT IN over a large left input: the affected-group discovery must stay a hash join on
 # the subquery keys (a nested loop over the left input takes tens of seconds here).
 statement ok
