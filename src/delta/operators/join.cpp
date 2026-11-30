@@ -107,9 +107,19 @@ static column_binding_set_t RenumberBindings(const vector<ColumnBinding> &bindin
 	return result;
 }
 
-// An integer cast either keeps the value exactly or fails, so equal results come from equal inputs.
+// An integer cast into a type covering the whole source range keeps every value, so equal results come from equal
+// inputs. A narrowing cast is not enough: non-ANSI Spark wraps it silently (CAST(4294967297 AS INT) = 1).
 static bool IsExactIntegerCast(const LogicalType &from, const LogicalType &to) {
-	return from.IsIntegral() && to.IsIntegral() && !from.HasAlias() && !to.HasAlias();
+	if (!from.IsIntegral() || !to.IsIntegral() || from.HasAlias() || to.HasAlias()) {
+		return false;
+	}
+	auto from_size = GetTypeIdSize(from.InternalType());
+	auto to_size = GetTypeIdSize(to.InternalType());
+	if (from.IsUnsigned() == to.IsUnsigned()) {
+		return to_size >= from_size;
+	}
+	// Only an unsigned type fits into a strictly wider signed one; a signed type never fits an unsigned one.
+	return from.IsUnsigned() && to_size > from_size;
 }
 
 // The column a join key refers to, looking only through exact casts. FK pruning and the key-domain probe compare the
@@ -1216,12 +1226,43 @@ static vector<FKRelation> DetectCompileFactsFKRelations(const openivm::CompileFa
 ///   Net:              R_old ⋈ ΔS⁺ = ∅  (FK integrity: no old FK row references new PKs)
 ///
 /// Works regardless of whether ΔR is empty or not — the ΔR⋈ΔS⁺ parts cancel exactly.
+///
+/// Combined over a skipped set K, the remaining terms (current K, deltas of the other leaves U) are exact iff the
+/// changes of K joined with the OLD state of U add nothing: every product of the deltas of a nonempty T ⊆ K must
+/// contain the old state of an FK child of one of its parents, which is empty against that parent's new keys. That
+/// fails for a T whose parents keep all their FK children inside T, for example reciprocal FKs a <-> b (the new match
+/// Δa ⋈ Δb survives only in terms containing both). Such a closed set is broken by keeping its last leaf unskipped.
 static uint64_t ComputeSkipBits(const vector<FKRelation> &fk_relations, uint64_t insert_only_mask) {
 	uint64_t skip_bits = 0;
 	for (auto &fk : fk_relations) {
 		if (insert_only_mask & (1ULL << fk.pk_leaf)) {
 			skip_bits |= (1ULL << fk.pk_leaf);
 		}
+	}
+	while (skip_bits) {
+		// The largest subset of skip_bits whose parents keep all their FK children inside it.
+		uint64_t closed = skip_bits;
+		bool shrunk = true;
+		while (shrunk) {
+			shrunk = false;
+			for (auto &fk : fk_relations) {
+				if ((closed & (1ULL << fk.pk_leaf)) && !(closed & (1ULL << fk.fk_leaf))) {
+					closed &= ~(1ULL << fk.pk_leaf);
+					shrunk = true;
+				}
+			}
+		}
+		if (!closed) {
+			break;
+		}
+		// Keep the highest closed leaf's delta terms: the parents it references then have an FK child outside the set.
+		uint64_t keep = closed;
+		while (keep & (keep - 1)) {
+			keep &= keep - 1;
+		}
+		OPENIVM_DEBUG_PRINT("[DeltaJoin] FK cycle: keeping delta terms of leaf mask %llu\n",
+		                    static_cast<unsigned long long>(keep));
+		skip_bits &= ~keep;
 	}
 	return skip_bits;
 }
@@ -1243,6 +1284,23 @@ string FactDeltaShape(const openivm::CompileFacts &facts, TableCatalogEntry &tab
 	return result;
 }
 
+// Whether the leaf's output only gains rows when its table only gains rows: scans, projections and filters do. A
+// LIMIT/TOP_N, aggregate, DISTINCT or window over the table can drop or change existing rows on an insert (a new
+// top-1 row evicts the old one), so an insert-only table does not make such a leaf insert-only.
+static bool LeafPreservesInsertOnly(const JoinLeafInfo &leaf) {
+	for (auto *node = leaf.node; node; node = node->children.empty() ? nullptr : node->children[0].get()) {
+		if (node->type == LogicalOperatorType::LOGICAL_GET) {
+			return true;
+		}
+		if ((node->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		     node->type != LogicalOperatorType::LOGICAL_FILTER) ||
+		    node->children.size() != 1) {
+			return false;
+		}
+	}
+	return false;
+}
+
 static uint64_t ComputeFactsInsertOnlyMask(const openivm::CompileFacts &facts, const vector<JoinLeafInfo> &leaves) {
 	uint64_t mask = 0;
 	for (size_t i = 0; i < leaves.size(); i++) {
@@ -1251,8 +1309,10 @@ static uint64_t ComputeFactsInsertOnlyMask(const openivm::CompileFacts &facts, c
 			continue;
 		}
 		auto shape = facts.assume_insert_only ? string() : FactDeltaShape(facts, *get->GetTable());
-		if (facts.assume_insert_only || StringUtil::CIEquals(shape, "INSERT_ONLY") ||
-		    StringUtil::CIEquals(shape, "UNCHANGED")) {
+		// An unchanged table leaves any leaf over it unchanged; an insert-only one only a row-preserving leaf.
+		if (StringUtil::CIEquals(shape, "UNCHANGED") ||
+		    ((facts.assume_insert_only || StringUtil::CIEquals(shape, "INSERT_ONLY")) &&
+		     LeafPreservesInsertOnly(leaves[i]))) {
 			mask |= (1ULL << i);
 		}
 	}
@@ -1612,8 +1672,16 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 		auto fk_relations = has_compile_fk_facts ? DetectCompileFactsFKRelations(compile_facts, leaves, key_probes)
 		                                         : DetectFKRelations(leaves, key_probes, declarations);
 		if (!fk_relations.empty()) {
-			uint64_t insert_only_mask =
-			    compile_only ? ComputeFactsInsertOnlyMask(compile_facts, leaves) : delta_status.insert_only_mask;
+			uint64_t insert_only_mask = compile_only ? ComputeFactsInsertOnlyMask(compile_facts, leaves)
+			                                         : delta_status.insert_only_mask & delta_status.empty_mask;
+			if (!compile_only) {
+				// A nonempty insert-only delta keeps a leaf insert-only only through row-preserving operators.
+				for (size_t i = 0; i < N; i++) {
+					if ((delta_status.insert_only_mask & (1ULL << i)) && LeafPreservesInsertOnly(leaves[i])) {
+						insert_only_mask |= (1ULL << i);
+					}
+				}
+			}
 			skip_bits = ComputeSkipBits(fk_relations, insert_only_mask);
 		}
 	}

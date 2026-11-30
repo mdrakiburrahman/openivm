@@ -1246,10 +1246,43 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 	return changed ? "INSERT_ONLY" : "UNCHANGED";
 }
 
+// The materialized-view names, read once per transactional refresh program and shared by its nodes: a source that
+// is a materialized view gets its deltas from an earlier node, so its shape is never read in advance. Mirrors
+// FindViewKey: a view without a recorded catalog matches the source's catalog.
+struct MaterializedViewNames {
+	bool loaded = false;
+	bool readable = false;
+	unordered_set<string> keys;
+
+	static string Key(const string &catalog, const string &schema, const string &name) {
+		return StringUtil::Lower(catalog) + '\0' + StringUtil::Lower(schema) + '\0' + StringUtil::Lower(name);
+	}
+	bool Load(Connection &con) {
+		if (!loaded) {
+			loaded = true;
+			auto result = con.Query("SELECT COALESCE(view_catalog, ''), COALESCE(view_schema, 'main'), "
+			                        "COALESCE(view_sql_name, view_name) FROM " +
+			                        string(openivm::VIEWS_TABLE));
+			readable = !result->HasError();
+			if (readable) {
+				for (auto &row : result->Collection().Rows()) {
+					keys.insert(
+					    Key(row.GetValue(0).ToString(), row.GetValue(1).ToString(), row.GetValue(2).ToString()));
+				}
+			}
+		}
+		return readable;
+	}
+	bool Contains(const string &catalog, const string &schema, const string &name) const {
+		return keys.count(Key(catalog, schema, name)) || keys.count(Key("", schema, name));
+	}
+};
+
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
                                                const string &view_catalog_name, const string &view_schema_name,
                                                const string &view_name, const string &attached_db_catalog_name,
-                                               const string &attached_db_schema_name, bool shapes_are_exact) {
+                                               const string &attached_db_schema_name, bool shapes_are_exact,
+                                               MaterializedViewNames &view_names) {
 	RefreshMetadata metadata(metadata_con, &context);
 	auto sources = metadata.GetDeltaSources(view_name);
 	DeltaActivityResult conservative_activity;
@@ -1292,8 +1325,8 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	auto facts = openivm::CompileFacts::Default();
 	facts.compile_only = true;
 	if (shapes_are_exact && has_join) {
-		// Two metadata reads per view, matched here: the view's record (its openivm_delta_tables rows, with the
-		// watermarks) and the materialized-view names.
+		// The view's record (its openivm_delta_tables rows, with the watermarks) and the program's materialized-view
+		// names, matched per source here.
 		RefreshMetadata record_reader(metadata_con);
 		auto record = record_reader.LoadView(view_name);
 		// A full refresh recomputes the view without join terms; its record answers the type without SQL.
@@ -1301,23 +1334,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 		               StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full"))) {
 			record.reset();
 		}
-		unique_ptr<QueryResult> views;
-		if (record) {
-			views = metadata_con.Query("SELECT view_catalog, COALESCE(view_schema, 'main'), "
-			                           "COALESCE(view_sql_name, view_name) FROM " +
-			                           string(openivm::VIEWS_TABLE));
-		}
-		if (views && !views->HasError()) {
-			auto view_rows = views->Collection().GetRows();
-			// Mirrors FindViewKey: a NULL view_catalog matches the source's catalog.
-			auto is_materialized_view = [&](const string &catalog, const string &schema, const string &table) {
-				return std::any_of(view_rows.begin(), view_rows.end(), [&](const ColumnDataRow &row) {
-					auto view_catalog = row.GetValue(0);
-					return (view_catalog.IsNull() || StringUtil::CIEquals(view_catalog.ToString(), catalog)) &&
-					       StringUtil::CIEquals(row.GetValue(1).ToString(), schema) &&
-					       StringUtil::CIEquals(row.GetValue(2).ToString(), table);
-				});
-			};
+		if (record && view_names.Load(metadata_con)) {
 			// Mirrors SourcePredicate: legacy rows without a source catalog or schema belong to the source's.
 			auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
 				for (auto &row : record->deltas) {
@@ -1344,7 +1361,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 				                 ? key.substr(string(openivm::DELTA_PREFIX).size())
 				                 : key;
 				if (StringUtil::CIStartsWith(table, "openivm_") ||
-				    is_materialized_view(source.catalog_name, source.schema_name, table)) {
+				    view_names.Contains(source.catalog_name, source.schema_name, table)) {
 					continue;
 				}
 				auto shape = CallerTransactionDeltaShape(context, source, watermark(source));
@@ -1537,6 +1554,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 
 	// Delta shapes read now hold for a node only while no refresh hook has run before it in the program.
 	bool hook_before = false;
+	MaterializedViewNames view_names;
 	for (auto &entry : ordered_nodes) {
 		auto &node = entry.first;
 		auto &location = entry.second;
@@ -1550,7 +1568,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		if (hook_mode != "replace") {
 			program += BuildTransactionalRefreshViewSQL(context, metadata_con, location.catalog_name,
 			                                            location.schema_name, node, target.attached_db_catalog_name,
-			                                            target.attached_db_schema_name, !hook_before);
+			                                            target.attached_db_schema_name, !hook_before, view_names);
 			program += '\n';
 		}
 		hook_before = hook_before || !hook_sql.empty();
