@@ -34,8 +34,6 @@ public:
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
-	static string ValueIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
-	                               const string &default_collation);
 	// Like ValueIdentitySQL, for values that are only compared or grouped, never stored.
 	static string ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
 	                                    const string &default_collation);

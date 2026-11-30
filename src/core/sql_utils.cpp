@@ -65,29 +65,26 @@ string SqlUtils::ValueIdentitySQL(const string &value, const LogicalType &type, 
 	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
 }
 
-string SqlUtils::ValueIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
-                                  const string &default_collation) {
+string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+                                       const string &default_collation) {
 	if (type.IsFloating()) {
 		return NegativeZeroSQL(value, dialect);
 	}
-	return dialect == SqlDialect::DUCKDB ? ValueIdentitySQL(value, type, default_collation) : "";
-}
-
-string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
-                                       const string &default_collation) {
-	if (dialect == SqlDialect::DUCKDB && IsCollatedString(type, default_collation)) {
+	if (dialect != SqlDialect::DUCKDB) {
+		return "";
+	}
+	if (IsCollatedString(type, default_collation)) {
 		// Byte comparison, without copying the string. Only for comparisons: the type stays VARCHAR.
 		return "(" + value + ") COLLATE \"binary\"";
 	}
-	if (dialect == SqlDialect::DUCKDB && type.id() == LogicalTypeId::LIST &&
-	    ListType::GetChildType(type).IsFloating()) {
+	if (type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).IsFloating()) {
 		// Among SQL-equal lists only the signs of zeros differ.
 		return "list_transform(" + value + ", lambda openivm_element: signbit(openivm_element))";
 	}
-	if (dialect == SqlDialect::DUCKDB && IsTextIdentityType(type)) {
+	if (IsTextIdentityType(type)) {
 		return "CAST(" + value + " AS VARCHAR)";
 	}
-	return ValueIdentitySQL(value, type, dialect, default_collation);
+	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
 }
 
 bool SqlUtils::IsTextIdentityType(const LogicalType &type) {

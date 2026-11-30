@@ -382,7 +382,7 @@ static bool CarriesCollation(const LogicalType &type) {
 	return type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty();
 }
 
-// A NULL whose type carries the collations of `type`, to type a cast_to_type target.
+// A NULL typed with the collations of `type`, at any nesting depth. Array elements keep their stored form.
 static string CollatedNullSQL(const LogicalType &type) {
 	if (!TypeVisitor::Contains(type, CarriesCollation)) {
 		return "NULL::" + type.ToString();
@@ -392,60 +392,22 @@ static string CollatedNullSQL(const LogicalType &type) {
 		return "(NULL::VARCHAR) COLLATE " + KeywordHelper::WriteQuotedAndEscaped(StringType::GetCollation(type), '"');
 	case LogicalTypeId::LIST:
 		return "system.main.list_value(" + CollatedNullSQL(ListType::GetChildType(type)) + ")";
-	case LogicalTypeId::STRUCT: {
-		const auto &fields = StructType::GetChildTypes(type);
-		const bool unnamed = StructType::IsUnnamed(type);
-		vector<string> parts;
-		for (auto &field : fields) {
-			auto child = CollatedNullSQL(field.second);
-			parts.push_back(unnamed ? child : SqlUtils::QuoteIdentifier(field.first) + " := " + child);
-		}
-		return string(unnamed ? "row(" : "system.main.struct_pack(") + StringUtil::Join(parts, ", ") + ")";
-	}
-	default:
-		// No collated witness for this type; its stored form is kept.
-		return "NULL::" + type.ToString();
-	}
-}
-
-// `value` with the collations of `type` applied again, at any nesting depth. Arrays keep their
-// stored form: re-collating their elements would turn them into lists.
-static string RestoreCollationsSQL(const string &value, const LogicalType &type, idx_t depth) {
-	if (!TypeVisitor::Contains(type, CarriesCollation)) {
-		return value;
-	}
-	auto element = "openivm_element_" + to_string(depth);
-	switch (type.id()) {
-	case LogicalTypeId::VARCHAR:
-		return "(" + value + ") COLLATE " + KeywordHelper::WriteQuotedAndEscaped(StringType::GetCollation(type), '"');
-	case LogicalTypeId::LIST:
-		// A lambda result drops collations, so type the list through a collated witness instead.
-		return "system.main.cast_to_type(" + value + ", " + CollatedNullSQL(type) + ")";
 	case LogicalTypeId::MAP:
-		return "system.main.map_from_entries(system.main.list_transform(system.main.map_entries(" + value +
-		       "), lambda " + element + ": {'key': " +
-		       RestoreCollationsSQL("system.main.struct_extract(" + element + ", 'key')", MapType::KeyType(type),
-		                            depth + 1) +
-		       ", 'value': " +
-		       RestoreCollationsSQL("system.main.struct_extract(" + element + ", 'value')", MapType::ValueType(type),
-		                            depth + 1) +
-		       "}))";
+		// An empty map: a NULL key is not a valid entry.
+		return "system.main.map_from_entries(system.main.list_value(system.main.struct_pack(key := " +
+		       CollatedNullSQL(MapType::KeyType(type)) + ", value := " + CollatedNullSQL(MapType::ValueType(type)) +
+		       "))[1:0])";
 	case LogicalTypeId::STRUCT: {
-		const auto &fields = StructType::GetChildTypes(type);
 		const bool unnamed = StructType::IsUnnamed(type);
-		vector<string> parts;
-		for (idx_t i = 0; i < fields.size(); i++) {
-			auto field = "system.main.struct_extract(" + value + ", " +
-			             (unnamed ? to_string(i + 1) : Value(fields[i].first).ToSQLString()) + ")";
-			auto restored = RestoreCollationsSQL(field, fields[i].second, depth + 1);
-			parts.push_back(unnamed ? restored : SqlUtils::QuoteIdentifier(fields[i].first) + " := " + restored);
+		vector<string> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			auto child = CollatedNullSQL(field.second);
+			fields.push_back(unnamed ? child : SqlUtils::QuoteIdentifier(field.first) + " := " + child);
 		}
-		// A NULL struct stays NULL rather than becoming a struct of NULL fields.
-		return "CASE WHEN (" + value + ") IS NULL THEN NULL ELSE " + (unnamed ? "row(" : "system.main.struct_pack(") +
-		       StringUtil::Join(parts, ", ") + ") END";
+		return string(unnamed ? "row(" : "system.main.struct_pack(") + StringUtil::Join(fields, ", ") + ")";
 	}
 	default:
-		return value;
+		return "NULL::" + type.ToString();
 	}
 }
 
@@ -456,8 +418,10 @@ string DuckLakeCollatedOutputsSQL(const vector<string> &column_names, const vect
 		if (!TypeVisitor::Contains(column_types[i], CarriesCollation)) {
 			continue;
 		}
+		// Cast to a collated witness: a lambda over nested values would drop their collations.
 		auto column = SqlUtils::QuoteIdentifier(column_names[i]);
-		replacements.push_back(RestoreCollationsSQL(column, column_types[i], 0) + " AS " + column);
+		replacements.push_back("system.main.cast_to_type(" + column + ", " + CollatedNullSQL(column_types[i]) +
+		                       ") AS " + column);
 	}
 	return replacements.empty() ? "" : " REPLACE (" + StringUtil::Join(replacements, ", ") + ")";
 }
@@ -3227,11 +3191,6 @@ static bool IsInjectiveTextCast(const LogicalType &from, const LogicalType &to) 
 	}
 }
 
-// An integer cast either keeps the value exactly or fails, so every stored result names one input value.
-static bool IsExactIntegerCast(const LogicalType &from, const LogicalType &to) {
-	return from.IsIntegral() && to.IsIntegral() && !from.HasAlias() && !to.HasAlias();
-}
-
 // The window key under an injective cast of a stored output, or nullptr.
 static const Expression *InjectiveKeyCastChild(const Expression &key, const CreateMVPlanFacts &facts) {
 	if (!BoundCastExpression::IsCast(key)) {
@@ -3240,7 +3199,9 @@ static const Expression *InjectiveKeyCastChild(const Expression &key, const Crea
 	const auto &child = BoundCastExpression::Child(key.Cast<BoundFunctionExpression>());
 	const auto &from = child.GetReturnType();
 	const auto &to = key.GetReturnType();
-	return IsInjectiveTextCast(from, to) || IsExactIntegerCast(from, to) ? &WindowKeyExpression(child, facts) : nullptr;
+	// An integer cast either keeps the value exactly or fails, so every stored result names one input value.
+	bool exact_integer = from.IsIntegral() && to.IsIntegral() && !from.HasAlias() && !to.HasAlias();
+	return IsInjectiveTextCast(from, to) || exact_integer ? &WindowKeyExpression(child, facts) : nullptr;
 }
 
 static bool IsDirectWindowKey(const Expression &key, const CreateMVPlanFacts &facts, bool integral_only) {
