@@ -4371,6 +4371,149 @@ SELECT COUNT(*) FROM ((SELECT fs.k, MAX(fd.x) AS m, COUNT(*) AS n FROM fs LEFT J
 ----
 0
 
+# Expressions that fail on a null-extended copy the view never evaluates
+
+statement ok
+CREATE TABLE gt(a INT, fallback VARCHAR);
+
+statement ok
+CREATE TABLE gu(a INT, x VARCHAR);
+
+statement ok
+CREATE TABLE gw(k INT, c INT);
+
+statement ok
+INSERT INTO gt VALUES (1, 'bad'), (2, '7');
+
+statement ok
+INSERT INTO gu VALUES (1, '1');
+
+statement ok
+INSERT INTO gw VALUES (1, 10), (2, 20), (7, 70);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_guard_cast AS SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_guard_cast_join AS SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_guard_cast', 'mv_guard_cast_join') ORDER BY 1;
+----
+mv_guard_cast	6
+mv_guard_cast_join	6
+
+statement ok
+UPDATE gu SET x = '2';
+
+statement ok
+PRAGMA refresh('mv_guard_cast');
+
+statement ok
+PRAGMA refresh('mv_guard_cast_join');
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: mv_guard_cast minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast EXCEPT ALL (SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: query minus mv_guard_cast
+query I
+SELECT COUNT(*) FROM ((SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g) EXCEPT ALL SELECT * FROM mv_guard_cast);
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: mv_guard_cast_join minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast_join EXCEPT ALL (SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, a matched row changes to another match: query minus mv_guard_cast_join
+query I
+SELECT COUNT(*) FROM ((SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c) EXCEPT ALL SELECT * FROM mv_guard_cast_join);
+----
+0
+
+statement ok
+UPDATE gu SET x = '1' WHERE a = 1;
+
+statement ok
+INSERT INTO gu VALUES (1, '7'), (2, '2');
+
+statement ok
+UPDATE gw SET c = c + 1;
+
+statement ok
+INSERT INTO gw VALUES (3, 30);
+
+statement ok
+PRAGMA refresh('mv_guard_cast');
+
+statement ok
+PRAGMA refresh('mv_guard_cast_join');
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: mv_guard_cast minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast EXCEPT ALL (SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: query minus mv_guard_cast
+query I
+SELECT COUNT(*) FROM ((SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g) EXCEPT ALL SELECT * FROM mv_guard_cast);
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: mv_guard_cast_join minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast_join EXCEPT ALL (SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, matches and the join above change together: query minus mv_guard_cast_join
+query I
+SELECT COUNT(*) FROM ((SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c) EXCEPT ALL SELECT * FROM mv_guard_cast_join);
+----
+0
+
+statement ok
+DELETE FROM gu WHERE a = 2;
+
+statement ok
+INSERT INTO gt VALUES (3, '2');
+
+statement ok
+PRAGMA refresh('mv_guard_cast');
+
+statement ok
+PRAGMA refresh('mv_guard_cast_join');
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: mv_guard_cast minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast EXCEPT ALL (SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: query minus mv_guard_cast
+query I
+SELECT COUNT(*) FROM ((SELECT gt.a, CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a GROUP BY gt.a, g) EXCEPT ALL SELECT * FROM mv_guard_cast);
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: mv_guard_cast_join minus query
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_guard_cast_join EXCEPT ALL (SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c));
+----
+0
+
+# Expressions that fail on a null-extended copy the view never evaluates, the preserved row without a match keeps its fallback: query minus mv_guard_cast_join
+query I
+SELECT COUNT(*) FROM ((SELECT CAST(COALESCE(gu.x, gt.fallback) AS INT) AS g, gw.c, COUNT(*) AS n FROM gt LEFT JOIN gu ON gt.a = gu.a LEFT JOIN gw ON CAST(COALESCE(gu.x, gt.fallback) AS INT) = gw.k GROUP BY 1, gw.c) EXCEPT ALL SELECT * FROM mv_guard_cast_join);
+----
+0
+
 # DuckLake sources: the issue repro and a star chain.
 statement ok
 INSTALL ducklake FROM '{BUILD_DIRECTORY}/repository';

@@ -383,6 +383,8 @@ public:
 	bool has_outer_join = false;
 	//! A null-supplying side was rewritten by RewriteNullExtension.
 	bool null_extended = false;
+	//! Conditions of null-extended joins.
+	unordered_set<const ParsedExpression *> null_extended_conditions;
 	//! No subquery expression or non-row-local SELECT below the root.
 	bool row_local_view = true;
 	idx_t rewrites = 0;
@@ -531,6 +533,7 @@ private:
 			}
 		}
 		null_extended = true;
+		null_extended_conditions.insert(join.condition.get());
 		join.type = plan.type;
 		return true;
 	}
@@ -890,6 +893,10 @@ private:
 // (e.g. a cast of a value the view always filtered out). Rows of the view's old or new state
 // evaluate as before; TRY only turns failures on the added rows into NULL.
 static void GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression) {
+	// An expression of constants evaluates the same on every row.
+	if (expression->IsScalar() && !expression->HasSubquery()) {
+		return;
+	}
 	auto expression_class = expression->GetExpressionClass();
 	bool may_fail = expression_class == ExpressionClass::CAST && !expression->Cast<CastExpression>().IsTryCast();
 	if (expression_class == ExpressionClass::FUNCTION) {
@@ -898,6 +905,12 @@ static void GuardExpression(ClientContext &context, unique_ptr<ParsedExpression>
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(
 		    *expression->Cast<SubqueryExpression>().Subquery()->node,
 		    [&](unique_ptr<ParsedExpression> &child) { GuardExpression(context, child); });
+	}
+	// TRY cannot hold an aggregate or a window; their arguments are guarded instead.
+	if (may_fail) {
+		vector<reference<const FunctionExpression>> functions;
+		CollectFunctions(*expression, functions);
+		may_fail = !expression->IsWindow() && AreConsistentScalarFunctions(context, functions);
 	}
 	if (!may_fail) {
 		ParsedExpressionIterator::EnumerateChildren(
@@ -974,13 +987,17 @@ static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &vari
 	}
 	result.has_join = rewriter.has_filtering_join || rewriter.has_outer_join;
 	result.row_local_view = rewriter.row_local_view;
-	if (rewriter.rewrites > 0) {
+	if (rewriter.rewrites > 0 || rewriter.null_extended) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote %llu SEMI/ANTI/MARK joins over a delta\n",
 		                    static_cast<unsigned long long>(rewriter.rewrites));
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    root, [&](unique_ptr<ParsedExpression> &expression) { GuardExpression(context, expression); });
-	}
-	if (rewriter.rewrites > 0 || rewriter.null_extended) {
+		// Both rewrites add rows the view never evaluated (dropped filters, null-extended copies). The
+		// condition of the only rewritten join compares the same row pairs as the view's join.
+		bool exempt = rewriter.rewrites == 0 && rewriter.null_extended_conditions.size() == 1;
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(root, [&](unique_ptr<ParsedExpression> &expression) {
+			if (!exempt || !rewriter.null_extended_conditions.count(expression.get())) {
+				GuardExpression(context, expression);
+			}
+		});
 		ReplaceDeltaProbe(root, delta);
 		variant_sql = variant.ToString();
 	}
