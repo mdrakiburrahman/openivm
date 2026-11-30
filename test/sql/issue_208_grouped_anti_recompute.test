@@ -750,6 +750,110 @@ SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view})
 
 endloop
 
+# Text equal to the internal delta placeholder inside string literals and data must stay
+# untouched when the affected-group query substitutes the delta rows.
+statement ok
+CREATE TABLE pa(k1 INT, v INT, t VARCHAR);
+
+statement ok
+CREATE TABLE pb(k INT);
+
+statement ok
+INSERT INTO pa VALUES (1, 10, 'x'), (2, 20, 'openivm_affected_delta_probe'), (3, 30, 'openivm_affected_delta_probe'), (5, 30, 'openivm_affected_delta_probe x');
+
+statement ok
+INSERT INTO pb VALUES (9), (5);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_plit AS SELECT 'openivm_affected_delta_probe' AS tag, t, COUNT(*) AS n FROM pa WHERE NOT EXISTS (SELECT 1 FROM pb WHERE pb.k = pa.k1) GROUP BY ALL;
+
+statement ok
+CREATE VIEW q_plit AS SELECT 'openivm_affected_delta_probe' AS tag, t, COUNT(*) AS n FROM pa WHERE NOT EXISTS (SELECT 1 FROM pb WHERE pb.k = pa.k1) GROUP BY ALL;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_pcol AS SELECT t, COUNT(*) AS n FROM pa WHERE k1 NOT IN (SELECT k FROM pb) AND t <> 'openivm_affected_delta_probe x' GROUP BY t;
+
+statement ok
+CREATE VIEW q_pcol AS SELECT t, COUNT(*) AS n FROM pa WHERE k1 NOT IN (SELECT k FROM pb) AND t <> 'openivm_affected_delta_probe x' GROUP BY t;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_pex AS SELECT t || '/openivm_affected_delta_probe' AS g, COUNT(*) AS n FROM pa WHERE EXISTS (SELECT 1 FROM pb WHERE pb.k = pa.k1) GROUP BY 1;
+
+statement ok
+CREATE VIEW q_pex AS SELECT t || '/openivm_affected_delta_probe' AS g, COUNT(*) AS n FROM pa WHERE EXISTS (SELECT 1 FROM pb WHERE pb.k = pa.k1) GROUP BY 1;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_pplain AS SELECT 'openivm_affected_delta_probe' AS tag, v, COUNT(*) AS n FROM pa GROUP BY ALL HAVING MAX(k1) > 0;
+
+statement ok
+CREATE VIEW q_pplain AS SELECT 'openivm_affected_delta_probe' AS tag, v, COUNT(*) AS n FROM pa GROUP BY ALL HAVING MAX(k1) > 0;
+
+statement ok
+INSERT INTO pb VALUES (1), (2);
+
+statement ok
+DELETE FROM pb WHERE k = 9;
+
+statement ok
+DELETE FROM pa WHERE k1 = 3;
+
+statement ok
+INSERT INTO pa VALUES (4, 40, 'openivm_affected_delta_probe'), (6, 20, 'y');
+
+statement ok
+UPDATE pa SET t = 'openivm_affected_delta_probe' WHERE k1 = 1;
+
+# refresh with the placeholder text in literals and data
+foreach view plit pcol pex pplain
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM pb WHERE k = 2;
+
+statement ok
+INSERT INTO pb VALUES (4), (6);
+
+statement ok
+UPDATE pa SET k1 = 7 WHERE t = 'openivm_affected_delta_probe x';
+
+# refresh after a second mixed batch
+foreach view plit pcol pex pplain
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+query III
+SELECT * FROM mv_plit ORDER BY ALL;
+----
+openivm_affected_delta_probe	openivm_affected_delta_probe	1
+openivm_affected_delta_probe	openivm_affected_delta_probe x	1
+
 # NOT IN over a large left input: the affected-group discovery must stay a hash join on
 # the subquery keys (a nested loop over the left input takes tens of seconds here).
 statement ok
