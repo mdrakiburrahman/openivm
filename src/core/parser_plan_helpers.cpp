@@ -4538,48 +4538,19 @@ static bool IsReservedMaterializedViewOutputName(const string &name) {
 	       StringUtil::CIStartsWith(name, openivm::RUNNING_INPUT_PREFIX);
 }
 
-// Explicit output aliases the column hider would drop (#193). Source columns passed
-// through unaliased (e.g. SELECT *) stay hidden but stored, as before.
-static void ValidateExplicitOutputAliases(const QueryNode &query) {
-	auto check = [](const Identifier &alias) {
-		if (IncrementalTableNames::IsInternalColumn(alias.GetIdentifierName())) {
-			throw BinderException("Materialized-view output uses reserved OpenIVM column '%s'",
-			                      alias.GetIdentifierName());
-		}
-	};
-	if (query.type == QueryNodeType::SET_OPERATION_NODE) {
-		// The first branch names the outputs; UNION BY NAME takes names from every branch.
-		auto &setop = query.Cast<SetOperationNode>();
-		for (idx_t i = 0; i < setop.children.size(); i++) {
-			if (i == 0 || setop.setop_type == SetOperationType::UNION_BY_NAME) {
-				ValidateExplicitOutputAliases(*setop.children[i]);
-			}
-		}
-	} else if (query.type == QueryNodeType::SELECT_NODE) {
-		for (auto &expression : query.Cast<SelectNode>().select_list) {
-			check(expression->GetAlias());
-			if (expression->GetExpressionClass() == ExpressionClass::STAR) {
-				for (auto &rename : expression->Cast<StarExpression>().RenameList()) {
-					check(rename.second);
-				}
-			}
-		}
-	}
-}
-
-void ValidateMaterializedViewOutputNames(const QueryNode &query, const vector<string> &original_names,
-                                         const vector<string> &output_names, idx_t visible_count) {
-	ValidateExplicitOutputAliases(query);
+void ValidateMaterializedViewOutputNames(const vector<string> &original_names, const vector<string> &output_names,
+                                         idx_t visible_count) {
 	case_insensitive_set_t helper_names;
 	for (idx_t i = visible_count; i < output_names.size(); i++) {
 		helper_names.insert(output_names[i]);
 	}
 	for (idx_t i = 0; i < visible_count; i++) {
-		// Sanitization can turn a visible alias such as "openivm.multiplicity" into a helper name.
+		// Sanitization can turn a visible alias such as "openivm.multiplicity" into a helper name. The
+		// published view drops every output the column hider matches, however it got its name (#193).
 		auto &original = original_names[i];
 		auto &output = output_names[i];
 		if (IsReservedMaterializedViewOutputName(original) || IsReservedMaterializedViewOutputName(output) ||
-		    helper_names.count(output)) {
+		    IncrementalTableNames::IsInternalColumn(output) || helper_names.count(output)) {
 			throw BinderException("Materialized-view output uses reserved OpenIVM column '%s'", original);
 		}
 	}

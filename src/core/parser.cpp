@@ -503,8 +503,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		InjectGroupSignCounts(context, *select_planner.binder, select_plan);
 		InjectHiddenWindowPartitionKeys(*select_plan);
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
-		ValidateMaterializedViewOutputNames(*select_statement.node, select_output_names, output_names,
-		                                    visible_output_count);
+		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
