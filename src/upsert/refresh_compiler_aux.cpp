@@ -2082,6 +2082,8 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	string dright_stats_table = "openivm_saj_dright_stats_" + view_name;
 	string right_stats_table = "openivm_saj_right_stats_" + view_name;
 	string old_table = "openivm_saj_old_" + view_name;
+	// The temp tables this program creates, dropped at its end when it runs in the caller's connection.
+	vector<string> temp_tables;
 	bool null_aware_anti = null_aware && join_type == SemiAntiJoinType::ANTI && !null_aware_left_col.empty() &&
 	                       !null_aware_right_expr.empty();
 	string visible = SemiAntiVisibleExpr(join_type, null_aware_anti, null_aware_left_col, "");
@@ -2130,6 +2132,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	string sql;
 	// A side without changes reads an empty relation instead of a statement-built temp table.
 	if (has_left_delta) {
+		temp_tables.push_back(dleft_table);
 		sql += "CREATE OR REPLACE TEMP TABLE " + dleft_q + " AS\n  SELECT " + left_delta_select + ", SUM(" +
 		       left_alias + "." + mult + ")::BIGINT AS dmult\n  FROM " + left_delta_q + " " + left_alias +
 		       "\n  WHERE " + left_alias + "." + left_ts + left_delta_filter + "\n  GROUP BY " + left_delta_group +
@@ -2138,6 +2141,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 		dleft_q = "(SELECT " + left_cols_csv + ", 0::BIGINT AS dmult FROM " + aux_q + " WHERE false)";
 	}
 	if (has_right_delta) {
+		temp_tables.push_back(dright_table);
 		sql += "CREATE OR REPLACE TEMP TABLE " + dright_q + " AS\n  SELECT " + left_cols_l + ", SUM(" + right_alias +
 		       "." + mult + ")::BIGINT AS dmatch\n  FROM " + aux_q + " " + left_alias + " JOIN " + right_delta_q + " " +
 		       right_alias + " ON " + match_predicate + "\n  WHERE " + right_ts + "\n  GROUP BY " + left_cols_l +
@@ -2152,6 +2156,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	    "SELECT " + left_cols_csv + " FROM " + dleft_q + "\nUNION\nSELECT " + left_cols_csv + " FROM " + dright_q;
 	if (null_aware_anti) {
 		if (correlated_right_filter) {
+			temp_tables.push_back(dright_stats_table);
 			sql += "CREATE OR REPLACE TEMP TABLE " + dright_stats_q + " AS\n  SELECT " + left_cols_l + ", SUM(" +
 			       right_alias + "." + mult + ")::BIGINT AS d_right_count, SUM(CASE WHEN " + null_aware_right_expr +
 			       " IS NULL THEN " + right_alias + "." + mult + " ELSE 0 END)::BIGINT AS d_right_null_count\n  FROM " +
@@ -2161,6 +2166,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 			       mult + " ELSE 0 END) <> 0;\n\n";
 			aff_sources += "\nUNION\nSELECT " + left_cols_csv + " FROM " + dright_stats_q;
 		} else {
+			temp_tables.push_back(dright_stats_table);
 			sql += "CREATE OR REPLACE TEMP TABLE " + dright_stats_q + " AS\n  SELECT COALESCE(SUM(" + right_alias +
 			       "." + mult + "), 0)::BIGINT AS d_right_count, COALESCE(SUM(CASE WHEN " + null_aware_right_expr +
 			       " IS NULL THEN " + right_alias + "." + mult +
@@ -2169,6 +2175,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 			if (stats_table.empty()) {
 				throw InternalException("NOT IN view '%s' has no right-side statistics table", view_name);
 			}
+			temp_tables.push_back(right_stats_table);
 			sql += "CREATE OR REPLACE TEMP TABLE " + right_stats_q +
 			       " AS\n  SELECT _right_count AS _old_right_count, _right_null_count AS _old_right_null_count, "
 			       "_right_count + d_right_count AS _right_count, _right_null_count + d_right_null_count AS "
@@ -2182,6 +2189,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 			               right_stats_q + " rs WHERE " + stats_crossing + ")";
 		}
 	}
+	temp_tables.push_back(old_table);
 	sql += "CREATE OR REPLACE TEMP TABLE " + old_q + " AS SELECT _aux.*, (" +
 	       SemiAntiVisibleExpr(join_type, null_aware_anti, null_aware_left_col, "_aux") + ") AS _visible FROM " +
 	       aux_q + " _aux SEMI JOIN (" + aff_sources + ") _aff ON " +
@@ -2239,6 +2247,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	if (single_action_merge) {
 		// A target whose MERGE takes one action (DuckLake) applies the same changes in steps.
 		string changes_q = SqlUtils::QuoteIdentifier("openivm_saj_changes_" + view_name);
+		temp_tables.push_back("openivm_saj_changes_" + view_name);
 		sql += "CREATE OR REPLACE TEMP TABLE " + changes_q + " AS " + source + ";\n\n";
 		sql += "MERGE INTO " + aux_q + " _aux USING " + changes_q + " _d ON " + aux_match +
 		       "\nWHEN MATCHED THEN UPDATE SET " + set_counts + ";\n\n";
@@ -2259,6 +2268,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 		// Each output of an affected tuple is recomputed from all aux tuples sharing it.
 		string aff_out_q = SqlUtils::QuoteIdentifier("openivm_saj_aff_out_" + view_name);
 		string aff_out_match = SqlUtils::BuildNullSafeMatch(output_cols, "_ao", "_d");
+		temp_tables.push_back("openivm_saj_aff_out_" + view_name);
 		sql += "CREATE OR REPLACE TEMP TABLE " + aff_out_q + " AS\nSELECT " + output_old + " FROM " + old_q +
 		       " _old\nUNION\nSELECT " + output_cur + " FROM " + cur_rows + ";\n\n";
 		sql += "DELETE FROM " + data_table + " AS _d WHERE EXISTS (SELECT 1 FROM " + aff_out_q + " _ao WHERE " +
@@ -2270,6 +2280,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 		       ";\n\n";
 	} else {
 		// The net change of each output: its visible rows now minus before.
+		temp_tables.push_back("openivm_saj_net_" + view_name);
 		sql += "CREATE OR REPLACE TEMP TABLE " + net_q + " AS\nSELECT " + output_cols_csv +
 		       ", SUM(_cnt)::BIGINT AS _cnt FROM (\n  SELECT " + output_old + ", -_old._left_count AS _cnt FROM " +
 		       old_q + " _old WHERE _old._visible AND _old._left_count > 0" + "\n  UNION ALL\n  SELECT " + output_cur +
@@ -2287,9 +2298,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	// A refresh on its own connection ends the temp tables with it; a program that runs in the caller's
 	// connection (transaction, pipeline) drops them.
 	if (drop_temp_tables) {
-		for (auto &name :
-		     {dleft_table, dright_table, dright_stats_table, right_stats_table, old_table,
-		      "openivm_saj_net_" + view_name, "openivm_saj_aff_out_" + view_name, "openivm_saj_changes_" + view_name}) {
+		for (auto &name : temp_tables) {
 			sql += "DROP TABLE IF EXISTS " + SqlUtils::QuoteIdentifier(name) + ";\n";
 		}
 	}

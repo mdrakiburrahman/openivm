@@ -832,7 +832,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto rebuild_aux_state = [&](string &source_sql) {
 		auto query = rebuild_distinct_aux(source_sql);
 		RefreshMetadata::SemiAntiAuxMeta semi_anti;
-		if (!metadata.GetSemiAntiAuxMeta(view_name, semi_anti)) {
+		if (view_query_type != RefreshType::SEMI_ANTI_RECOMPUTE || !metadata.GetSemiAntiAuxMeta(view_name, semi_anti)) {
 			return query;
 		}
 		if (semi_anti_aux_stale) {
