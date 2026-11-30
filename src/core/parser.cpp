@@ -748,9 +748,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		return names;
 	};
-	// Refresh reads each semi/anti relation through its own delta. A plain view's changes are
-	// tracked on its base tables instead, so it is inlined as its query; a materialized view has
-	// its own delta.
+	// A plain view has no delta of its own, so it is inlined as its query; a materialized view has one.
 	auto plain_view_sql = [&](const string &relation, string &view_name) -> string {
 		vector<string> parts;
 		try {
@@ -937,8 +935,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		auto right_shape =
 		    semi_anti.derived_right ? ClassifySemiAntiInput(semi_anti.right_table) : SemiAntiInputShape::LINEAR;
 		semi_anti.left_nonlinear = left_shape == SemiAntiInputShape::NONLINEAR;
-		// The equality joining the key's columns compares values with one collation, which the key
-		// filters must use too; columns of different collations or kinds are not one key.
+		// Key filters compare with the key equality's one collation; mixed collations or kinds are no key.
 		auto scope_collation = [&](const vector<string> &columns, string &collation) {
 			auto leaves = SemiAntiInputSourceNames(semi_anti.left_table);
 			bool strings = false;
@@ -1516,32 +1513,15 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		const auto &meta = view_model.semi_anti_aux;
 		emit_aux("create_mv_semi_anti_aux", meta.aux_table, "semi_anti_aux_meta_json", RefreshMetadata::ToJson(meta),
 		         [&](const string &aux_target) {
-			         auto source = [&](const string &input, bool derived) {
-				         if (!derived) {
-					         return qualify_source(input);
-				         }
-				         vector<SemiAntiInputSource> leaves;
-				         for (auto &leaf : SemiAntiInputSourceNames(input)) {
-					         leaves.push_back({qualify_source(leaf), "", ""});
-				         }
-				         return RenderSemiAntiInput(input, leaves);
-			         };
 			         return BuildSemiAntiAuxStateCreateSQL(
-			             aux_target, source(meta.left_table, meta.derived_left), meta.left_alias,
-			             source(meta.right_table, meta.derived_right), meta.right_alias, meta.predicate,
-			             meta.post_filter, meta.right_filter, meta.left_cols, meta.left_exprs, replace_aux,
-			             meta.null_aware, meta.null_aware_right_expr);
+			             aux_target, SemiAntiInputRelation(meta.left_table, meta.derived_left, qualify_source),
+			             meta.left_alias, SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source),
+			             meta.right_alias, meta.predicate, meta.post_filter, meta.right_filter, meta.left_cols,
+			             meta.left_exprs, replace_aux, meta.null_aware, meta.null_aware_right_expr);
 		         });
 		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
 		if (!stats.empty()) {
-			auto right_source = qualify_source(meta.right_table);
-			if (meta.derived_right) {
-				vector<SemiAntiInputSource> leaves;
-				for (auto &leaf : SemiAntiInputSourceNames(meta.right_table)) {
-					leaves.push_back({qualify_source(leaf), "", ""});
-				}
-				right_source = RenderSemiAntiInput(meta.right_table, leaves);
-			}
+			auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source);
 			ddl.push_back(BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), right_source, meta.right_alias,
 			                                               meta.right_filter, meta.null_aware_right_expr, replace_aux));
 			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(stats));

@@ -197,6 +197,9 @@ vector<string> SemiAntiInputSourceNames(const string &input);
 vector<string> SemiAntiInputColumns(const string &input);
 // The derived input reading each leaf from its resolved current relation.
 string RenderSemiAntiInput(const string &input, const vector<SemiAntiInputSource> &sources);
+// A semi/anti input as a relation: resolve(input) for a plain one, a derived one reading each leaf
+// as resolve(leaf).
+string SemiAntiInputRelation(const string &input, bool derived, const std::function<string(const string &)> &resolve);
 // Restricts a non-linear input to the rows whose key is among values (a SQL list), and NULL keys
 // when with_null: each leaf with a column equated to the key keeps only rows with that column in it.
 struct SemiAntiInputScope {
@@ -209,10 +212,9 @@ struct SemiAntiInputScope {
 // Per leaf, the column equated with the input's column key_col, or empty; all empty when the input's
 // rows can change across keys (see SemiAntiScopeAnalysis).
 vector<string> SemiAntiInputScopeColumns(const string &input, const string &key_col);
-// The signed delta of a derived input with columns cols, openivm_multiplicity and openivm_timestamp
-// (= last_update); empty when no leaf changed. A linear input gets one telescoping term per changed
-// leaf; a non-linear one diffs its current rows against old_rows (SELECT <cols>, -<count>), or when
-// that is empty against the input over the leaves' states before their deltas.
+// The signed delta of a derived input (cols, multiplicity, timestamp = last_update), empty when no leaf
+// changed: one telescoping term per changed leaf when linear; otherwise its current rows diffed against
+// old_rows (SELECT <cols>, -<count>) or, without them, against the leaves' states before their deltas.
 string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
                                const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
                                const string &old_rows = "", const string &catalog_prefix = "",

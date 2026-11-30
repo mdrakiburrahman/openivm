@@ -1564,9 +1564,8 @@ RefreshMetadata::DeltaChangeStats RefreshMetadata::GetStandardDeltaChangeStats(c
 vector<RefreshMetadata::DeltaChangeStats>
 RefreshMetadata::GetStandardDeltaChangeStats(const vector<pair<string, string>> &deltas_and_watermarks) {
 	vector<DeltaChangeStats> stats(deltas_and_watermarks.size());
-	// One UNION ALL of per-delta aggregates, keyed by position. It plans far faster than a scalar
-	// subquery per delta (views over many sources), and unlike a grouped union it never hashes the
-	// pending rows of large deltas.
+	// One UNION ALL of per-delta aggregates keyed by position: it plans far faster than a scalar subquery
+	// per delta, and unlike a grouped union it never hashes the pending rows of large deltas.
 	vector<string> counts;
 	for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
 		auto &delta = deltas_and_watermarks[i];

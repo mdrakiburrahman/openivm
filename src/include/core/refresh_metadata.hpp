@@ -601,9 +601,8 @@ public:
 	static vector<string> ExpectedCountDistinctAuxColumns(const CountDistinctAuxMeta &meta);
 	static vector<string> ExpectedFilteredGroupCountAuxColumns(const FilteredGroupCountAuxMeta &meta);
 	static vector<string> ExpectedSemiAntiAuxColumns(const SemiAntiAuxMeta &meta);
-	// The one-row table holding the right side's exact row and NULL-key counts of an uncorrelated
-	// NOT IN; empty when the view has none. Aux tuples keep those counts as of their last zero
-	// crossing, which is all their visibility depends on.
+	// The one-row table of an uncorrelated NOT IN's exact right row and NULL-key counts, or empty. Aux
+	// tuples keep those counts as of their last zero crossing, all their visibility depends on.
 	static string SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta);
 	// Where a full refresh moves aux state it leaves behind, until the next rebuild drops it.
 	static string StaleAuxTableName(const string &aux_table) {

@@ -801,24 +801,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	// Semi/anti aux state over the current sources. A full recompute rebuilds it too: its watermarks
 	// consume the deltas a later incremental refresh would otherwise apply to the stale state.
-	auto semi_anti_source = [&](const string &input, bool derived) {
-		if (!derived) {
-			return aux_source_table(input);
-		}
-		vector<SemiAntiInputSource> leaves;
-		for (auto &leaf : SemiAntiInputSourceNames(input)) {
-			leaves.push_back({aux_source_table(leaf), "", ""});
-		}
-		return RenderSemiAntiInput(input, leaves);
-	};
 	auto build_semi_anti_aux = [&](const RefreshMetadata::SemiAntiAuxMeta &meta) {
 		RequireMaintainableSemiAntiLeft(metadata, meta, view_name);
-		auto right_source = semi_anti_source(meta.right_table, meta.derived_right);
-		auto sql = BuildSemiAntiAuxStateCreateSQL(aux_table_sql(meta.aux_table),
-		                                          semi_anti_source(meta.left_table, meta.derived_left), meta.left_alias,
-		                                          right_source, meta.right_alias, meta.predicate, meta.post_filter,
-		                                          meta.right_filter, meta.left_cols, meta.left_exprs,
-		                                          /*replace=*/true, meta.null_aware, meta.null_aware_right_expr);
+		auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, aux_source_table);
+		auto sql = BuildSemiAntiAuxStateCreateSQL(
+		    aux_table_sql(meta.aux_table), SemiAntiInputRelation(meta.left_table, meta.derived_left, aux_source_table),
+		    meta.left_alias, right_source, meta.right_alias, meta.predicate, meta.post_filter, meta.right_filter,
+		    meta.left_cols, meta.left_exprs,
+		    /*replace=*/true, meta.null_aware, meta.null_aware_right_expr);
 		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
 		if (!stats.empty()) {
 			sql += ";\n" + BuildSemiAntiRightStatsCreateSQL(aux_table_sql(stats), right_source, meta.right_alias,
@@ -826,9 +816,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		return sql;
 	};
-	// A full recompute leaves the semi/anti aux state behind its new watermarks. It drops the state,
-	// costing what recomputing the view costs; the next refresh finding it missing recomputes the view
-	// again and rebuilds the state with it (semi_anti_aux_stale).
+	// A full recompute leaves the semi/anti aux state behind its new watermarks, so it renames the state
+	// aside (constant time); the next refresh finding it missing recomputes the view again and rebuilds
+	// the state with it (semi_anti_aux_stale), dropping the renamed tables.
 	bool semi_anti_aux_stale = false;
 	auto rebuild_aux_state = [&](string &source_sql) {
 		auto query = rebuild_distinct_aux(source_sql);
@@ -839,24 +829,23 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (semi_anti_aux_stale) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] Rebuilding semi/anti aux state for %s\n", view_name.c_str());
 			query += build_semi_anti_aux(semi_anti) + ";\n";
-			for (auto &table : {semi_anti.aux_table, RefreshMetadata::SemiAntiRightStatsTable(semi_anti)}) {
-				if (!table.empty()) {
-					query += "DROP TABLE IF EXISTS " + aux_table_sql(RefreshMetadata::StaleAuxTableName(table)) + ";\n";
+		}
+		for (auto &table : {semi_anti.aux_table, RefreshMetadata::SemiAntiRightStatsTable(semi_anti)}) {
+			if (!table.empty()) {
+				auto stale = RefreshMetadata::StaleAuxTableName(table);
+				query += "DROP TABLE IF EXISTS " + aux_table_sql(stale) + ";\n";
+				if (!semi_anti_aux_stale) {
+					query += "ALTER TABLE IF EXISTS " + aux_table_sql(table) + " RENAME TO " +
+					         SqlUtils::QuoteIdentifier(stale) + ";\n";
 				}
 			}
+		}
+		if (semi_anti_aux_stale) {
 			// The data table holds exactly the visible aux rows.
 			source_sql = BuildSemiAntiDataRowsSQL(aux_table_sql(semi_anti.aux_table), semi_anti.join_type,
 			                                      semi_anti.output_cols, semi_anti.null_aware,
 			                                      semi_anti.null_aware_left_col, semi_anti.distinct_output);
 			return query;
-		}
-		// Renaming is constant-time; the next rebuild drops the renamed state.
-		for (auto &table : {semi_anti.aux_table, RefreshMetadata::SemiAntiRightStatsTable(semi_anti)}) {
-			if (!table.empty()) {
-				auto stale = RefreshMetadata::StaleAuxTableName(table);
-				query += "DROP TABLE IF EXISTS " + aux_table_sql(stale) + ";\nALTER TABLE IF EXISTS " +
-				         aux_table_sql(table) + " RENAME TO " + SqlUtils::QuoteIdentifier(stale) + ";\n";
-			}
 		}
 		// The stored query can carry hidden columns the semi/anti data table does not have.
 		auto columns = semi_anti.output_cols;
@@ -1727,17 +1716,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                        ", 'epoch'::TIMESTAMP AS " + string(openivm::TIMESTAMP_COL) + " FROM " +
 				                        right_input.table_sql + " openivm_saj_none WHERE false)";
 			}
-			string left_table_sql = left_input.table_sql;
-			string left_delta = left_input.delta_sql;
-			string left_ts = left_input.last_update;
-			if (left_ts.empty()) {
-				left_delta.clear();
-			}
 			upsert_query = CompileSemiAntiRecompute(
-			    view_name, aux_meta.aux_table, aux_meta.join_type, left_table_sql, aux_meta.left_alias,
+			    view_name, aux_meta.aux_table, aux_meta.join_type, left_input.table_sql, aux_meta.left_alias,
 			    right_input.table_sql, aux_meta.right_alias, aux_meta.predicate, aux_meta.post_filter,
-			    aux_meta.right_filter, aux_meta.left_cols, aux_meta.left_exprs, aux_meta.output_cols, left_delta,
-			    right_input.delta_sql, left_ts, right_input.last_update, internal_catalog_prefix, aux_meta.null_aware,
+			    aux_meta.right_filter, aux_meta.left_cols, aux_meta.left_exprs, aux_meta.output_cols,
+			    left_input.last_update.empty() ? "" : left_input.delta_sql, right_input.delta_sql,
+			    left_input.last_update, right_input.last_update, internal_catalog_prefix, aux_meta.null_aware,
 			    aux_meta.null_aware_left_col, aux_meta.null_aware_right_expr, aux_meta.distinct_output,
 			    RefreshMetadata::SemiAntiRightStatsTable(aux_meta), target_is_ducklake, has_right_delta,
 			    active_facts.compile_only);

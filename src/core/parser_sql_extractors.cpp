@@ -156,65 +156,57 @@ static bool ReadsRelations(QueryNode &node) {
 	return reads;
 }
 
-// Every expression of a query node that can hold a subquery, modifiers included.
-static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
-	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
-	    node, [&](unique_ptr<ParsedExpression> &expression) { callback(*expression); });
-	if (node.type != QueryNodeType::SELECT_NODE) {
-		return;
-	}
-	auto &select = node.Cast<SelectNode>();
-	for (auto &expression : select.select_list) {
-		callback(*expression);
-	}
-	for (auto &expression : select.groups.group_expressions) {
-		callback(*expression);
-	}
-	for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
-		if (*clause) {
-			callback(**clause);
+// Calls leaf on every relation slot a query reads, through joins, FROM subqueries, expression
+// subqueries and set operations; leaf may replace the slot. With on_cte, CTE bodies are visited too,
+// each after on_cte receives its name.
+static void ForEachRelation(QueryNode &root, const std::function<void(unique_ptr<TableRef> &)> &leaf,
+                            const std::function<void(const Identifier &)> &on_cte = nullptr) {
+	std::function<void(QueryNode &)> visit_node;
+	std::function<void(unique_ptr<TableRef> &)> visit_ref;
+	auto visit_expression = [&](ParsedExpression &expression) {
+		ParsedExpressionIterator::VisitExpressionClassMutable(
+		    expression, ExpressionClass::SUBQUERY,
+		    [&](ParsedExpression &subquery) { visit_node(*subquery.Cast<SubqueryExpression>().Subquery()->node); });
+	};
+	visit_ref = [&](unique_ptr<TableRef> &ref) {
+		if (ref->type == TableReferenceType::JOIN) {
+			auto &join = ref->Cast<JoinRef>();
+			visit_ref(join.left);
+			visit_ref(join.right);
+			if (join.condition) {
+				visit_expression(*join.condition);
+			}
+		} else if (ref->type == TableReferenceType::SUBQUERY) {
+			visit_node(*ref->Cast<SubqueryRef>().subquery->node);
+		} else {
+			leaf(ref);
 		}
-	}
+	};
+	visit_node = [&](QueryNode &node) {
+		for (auto &entry : node.cte_map.map) {
+			if (on_cte) {
+				on_cte(entry.first);
+				visit_node(*entry.second->query_node);
+			}
+		}
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				visit_node(*child);
+			}
+		} else if (node.type == QueryNodeType::SELECT_NODE) {
+			visit_ref(node.Cast<SelectNode>().from_table);
+		}
+		SqlUtils::ForEachNodeExpression(node, visit_expression);
+	};
+	visit_node(root);
 }
 
 // Replaces each plain DuckDB view a query reads, also in its expression subqueries, with the view's
 // query: refresh reads the deltas of the tables under it, which a view does not have. A chain of
 // views is inlined to its end; `expanding` holds the views on the current chain.
-struct PlainViewInliner {
-	const std::function<string(const string &relation, string &view_name)> &view_sql;
-	case_insensitive_set_t expanding;
-
-	void Inline(ParsedExpression &expression) {
-		ParsedExpressionIterator::VisitExpressionClassMutable(
-		    expression, ExpressionClass::SUBQUERY,
-		    [&](ParsedExpression &subquery) { Inline(*subquery.Cast<SubqueryExpression>().Subquery()->node); });
-	}
-
-	void Inline(QueryNode &node) {
-		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-			for (auto &child : node.Cast<SetOperationNode>().children) {
-				Inline(*child);
-			}
-		} else if (node.type == QueryNodeType::SELECT_NODE) {
-			Inline(node.Cast<SelectNode>().from_table);
-		}
-		ForEachNodeExpression(node, [&](ParsedExpression &expression) { Inline(expression); });
-	}
-
-	void Inline(unique_ptr<TableRef> &ref) {
-		if (ref->type == TableReferenceType::JOIN) {
-			auto &join = ref->Cast<JoinRef>();
-			Inline(join.left);
-			Inline(join.right);
-			if (join.condition) {
-				Inline(*join.condition);
-			}
-			return;
-		}
-		if (ref->type == TableReferenceType::SUBQUERY) {
-			Inline(*ref->Cast<SubqueryRef>().subquery->node);
-			return;
-		}
+static void InlinePlainViews(QueryNode &node, const std::function<string(const string &, string &)> &view_sql,
+                             case_insensitive_set_t &expanding) {
+	ForEachRelation(node, [&](unique_ptr<TableRef> &ref) {
 		if (ref->type != TableReferenceType::BASE_TABLE || !view_sql) {
 			return;
 		}
@@ -235,19 +227,24 @@ struct PlainViewInliner {
 		if (!expanding.insert(view_name).second) {
 			throw BinderException("Plain view '%s' reads itself", view_name);
 		}
-		Inline(*query->node);
+		InlinePlainViews(*query->node, view_sql, expanding);
 		expanding.erase(view_name);
-		auto alias = base.alias.empty() ? base.Table() : base.alias;
-		auto inlined = make_uniq<SubqueryRef>(std::move(query), alias);
+		auto inlined = make_uniq<SubqueryRef>(std::move(query), base.alias.empty() ? base.Table() : base.alias);
 		inlined->column_name_alias = base.column_name_alias;
 		ref = std::move(inlined);
-	}
-};
+	});
+}
+
+static void InlinePlainViews(QueryNode &node, const std::function<string(const string &, string &)> &view_sql) {
+	case_insensitive_set_t expanding;
+	InlinePlainViews(node, view_sql, expanding);
+}
 
 // Whether any expression of a SELECT (not its FROM tree) reads a relation through a subquery.
 static bool ExpressionsReadRelations(SelectNode &select) {
 	bool reads = false;
-	ForEachNodeExpression(select, [&](ParsedExpression &expression) { reads = reads || ReadsRelations(expression); });
+	SqlUtils::ForEachNodeExpression(select,
+	                                [&](ParsedExpression &expression) { reads = reads || ReadsRelations(expression); });
 	return reads;
 }
 
@@ -550,7 +547,7 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 			if (!join.condition && join.using_columns.empty()) {
 				return false;
 			}
-			PlainViewInliner {plain_view_sql, {}}.Inline(*select);
+			InlinePlainViews(*select, plain_view_sql);
 			string table;
 			string alias;
 			// A WHERE that reads other relations makes the left side a derived input over them.
@@ -661,7 +658,7 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	}
 	meta.join_type = anti ? SemiAntiJoinType::ANTI : SemiAntiJoinType::SEMI;
 	meta.post_filter = StringUtil::Join(filters, " AND ");
-	PlainViewInliner {plain_view_sql, {}}.Inline(*select);
+	InlinePlainViews(*select, plain_view_sql);
 	bool right_limited = std::any_of(right->modifiers.begin(), right->modifiers.end(), [](const auto &modifier) {
 		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
 		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER;
@@ -706,9 +703,8 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 		meta.right_table.clear();
 		meta.right_alias = "openivm_right";
 	}
-	// A bare subquery column binds to the right side when it has that column and is correlated
-	// otherwise; qualify it so the extracted predicate is not ambiguous. A derived input exposes
-	// only the columns it projects, so references to its side become those.
+	// Qualify bare subquery columns (right side when it has the column, else correlated) so the predicate
+	// is unambiguous; a derived input exposes only its projected columns, so its references become those.
 	auto right_columns =
 	    right_columns_known ? table_columns(simple_right ? meta.right_table : right_from) : vector<string>();
 	case_insensitive_set_t right_names(right_columns.begin(), right_columns.end());
@@ -900,7 +896,7 @@ struct CteInliner {
 			supported = false;
 			return;
 		}
-		ForEachNodeExpression(node, [&](ParsedExpression &expression) { Inline(expression, scope); });
+		SqlUtils::ForEachNodeExpression(node, [&](ParsedExpression &expression) { Inline(expression, scope); });
 		node.cte_map.map.clear();
 	}
 
@@ -972,62 +968,35 @@ string QualifyRelations(const string &select_sql, const std::function<string(con
 		return select_sql;
 	}
 	case_insensitive_set_t cte_names;
-	std::function<void(QueryNode &)> visit_node;
-	std::function<void(unique_ptr<TableRef> &)> visit_ref;
-	auto visit_expression = [&](ParsedExpression &expression) {
-		ParsedExpressionIterator::VisitExpressionClassMutable(
-		    expression, ExpressionClass::SUBQUERY,
-		    [&](ParsedExpression &subquery) { visit_node(*subquery.Cast<SubqueryExpression>().Subquery()->node); });
-	};
-	visit_ref = [&](unique_ptr<TableRef> &ref) {
-		if (ref->type == TableReferenceType::JOIN) {
-			auto &join = ref->Cast<JoinRef>();
-			visit_ref(join.left);
-			visit_ref(join.right);
-			if (join.condition) {
-				visit_expression(*join.condition);
-			}
-		} else if (ref->type == TableReferenceType::SUBQUERY) {
-			visit_node(*ref->Cast<SubqueryRef>().subquery->node);
-		} else if (ref->type == TableReferenceType::BASE_TABLE) {
-			auto &base = ref->Cast<BaseTableRef>();
-			auto relation = base.Copy();
-			relation->alias = Identifier();
-			relation->column_name_alias.clear();
-			auto &table = relation->Cast<BaseTableRef>();
-			if (table.at_clause ||
-			    (cte_names.count(table.Table().GetIdentifierName()) && table.ToString().find('.') == string::npos)) {
-				return;
-			}
-			auto qualified = qualify(table);
-			vector<string> parts;
-			try {
-				parts = qualified.empty() ? vector<string>() : SqlUtils::ParseQualifiedIdentifier(qualified);
-			} catch (const ParserException &) {
-			}
-			if (parts.size() == 3) {
-				base.SetQualifiedName(Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
-				if (base.alias.empty()) {
-					base.alias = table.Table();
-				}
-			}
-		}
-	};
-	visit_node = [&](QueryNode &node) {
-		for (auto &entry : node.cte_map.map) {
-			cte_names.insert(entry.first.GetIdentifierName());
-			visit_node(*entry.second->query_node);
-		}
-		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-			for (auto &child : node.Cast<SetOperationNode>().children) {
-				visit_node(*child);
-			}
-		} else if (node.type == QueryNodeType::SELECT_NODE) {
-			visit_ref(node.Cast<SelectNode>().from_table);
-		}
-		ForEachNodeExpression(node, visit_expression);
-	};
-	visit_node(*statement->node);
+	ForEachRelation(
+	    *statement->node,
+	    [&](unique_ptr<TableRef> &ref) {
+		    if (ref->type != TableReferenceType::BASE_TABLE) {
+			    return;
+		    }
+		    auto &base = ref->Cast<BaseTableRef>();
+		    auto relation = base.Copy();
+		    relation->alias = Identifier();
+		    relation->column_name_alias.clear();
+		    auto &table = relation->Cast<BaseTableRef>();
+		    if (table.at_clause ||
+		        (cte_names.count(table.Table().GetIdentifierName()) && table.ToString().find('.') == string::npos)) {
+			    return;
+		    }
+		    auto qualified = qualify(table);
+		    vector<string> parts;
+		    try {
+			    parts = qualified.empty() ? vector<string>() : SqlUtils::ParseQualifiedIdentifier(qualified);
+		    } catch (const ParserException &) {
+		    }
+		    if (parts.size() == 3) {
+			    base.SetQualifiedName(Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
+			    if (base.alias.empty()) {
+				    base.alias = table.Table();
+			    }
+		    }
+	    },
+	    [&](const Identifier &name) { cte_names.insert(name.GetIdentifierName()); });
 	return statement->ToString();
 }
 
