@@ -1969,3 +1969,120 @@ SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv}
 endloop
 
 endloop
+
+# SELECT * over an outer join USING a column shows the merged column as DuckDB merges it: the
+# right value for a RIGHT join, the first non-NULL of both for a FULL join.
+statement ok
+CREATE TABLE i225_a (id INT, x INT);
+
+statement ok
+CREATE TABLE i225_c (id INT, z INT);
+
+statement ok
+CREATE TABLE i225_b (id INT);
+
+statement ok
+INSERT INTO i225_c VALUES (2, 20), (NULL, 5);
+
+statement ok
+INSERT INTO i225_b VALUES (2), (4);
+
+statement ok
+CREATE MATERIALIZED VIEW i225_full_using AS
+    SELECT * FROM i225_a FULL OUTER JOIN i225_c USING (id) WHERE i225_c.id IN (SELECT id FROM i225_b);
+
+statement ok
+CREATE VIEW expected_i225_full_using AS
+    SELECT * FROM i225_a FULL OUTER JOIN i225_c USING (id) WHERE i225_c.id IN (SELECT id FROM i225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW i225_full_using_left AS
+    SELECT * FROM i225_a FULL OUTER JOIN i225_c USING (id) WHERE NOT EXISTS (SELECT 1 FROM i225_b b WHERE b.id = i225_a.x);
+
+statement ok
+CREATE VIEW expected_i225_full_using_left AS
+    SELECT * FROM i225_a FULL OUTER JOIN i225_c USING (id) WHERE NOT EXISTS (SELECT 1 FROM i225_b b WHERE b.id = i225_a.x);
+
+statement ok
+CREATE MATERIALIZED VIEW i225_right_using AS
+    SELECT * FROM i225_a RIGHT JOIN i225_c USING (id) WHERE i225_c.id IN (SELECT id FROM i225_b);
+
+statement ok
+CREATE VIEW expected_i225_right_using AS
+    SELECT * FROM i225_a RIGHT JOIN i225_c USING (id) WHERE i225_c.id IN (SELECT id FROM i225_b);
+
+# A correlated NOT IN expression reads the source column even when an output alias shadows it.
+statement ok
+CREATE MATERIALIZED VIEW i225_shadow_not_in AS
+    SELECT coalesce(a.x, 0) AS x FROM i225_a a WHERE a.id NOT IN (SELECT b.id + a.x FROM i225_b b);
+
+statement ok
+CREATE VIEW expected_i225_shadow_not_in AS
+    SELECT coalesce(a.x, 0) AS x FROM i225_a a WHERE a.id NOT IN (SELECT b.id + a.x FROM i225_b b);
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'i225_%' ORDER BY 1;
+----
+i225_full_using	9
+i225_full_using_left	9
+i225_right_using	9
+i225_shadow_not_in	9
+
+foreach mv i225_full_using i225_full_using_left i225_right_using i225_shadow_not_in
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+loop round 0 4
+
+# Round 0 fills the empty left table, 1 changes the joined and subquery tables, 2 all of them,
+# 3 empties the left table again.
+statement ok
+INSERT INTO i225_a SELECT 2, NULL WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO i225_a SELECT 3 + {round}, 1 WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO i225_a SELECT NULL, 2 WHERE {round} = 0;
+
+statement ok
+UPDATE i225_a SET x = x + 1 WHERE id = 3 AND {round} = 2;
+
+statement ok
+INSERT INTO i225_c SELECT 4, 40 + {round} WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM i225_c WHERE id = 2 AND {round} = 1;
+
+statement ok
+INSERT INTO i225_c SELECT 2, 22 WHERE {round} = 2;
+
+statement ok
+INSERT INTO i225_b SELECT 1 + {round} WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM i225_b WHERE id = 4 AND {round} = 2;
+
+statement ok
+DELETE FROM i225_a WHERE {round} = 3;
+
+foreach mv i225_full_using i225_full_using_left i225_right_using i225_shadow_not_in
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+endloop

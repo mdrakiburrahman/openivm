@@ -905,7 +905,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			}
 		}
 		for (auto &rewrite : left_col_rewrites) {
-			for (auto *expression : {&semi_anti.predicate, &semi_anti.post_filter, &semi_anti.right_filter}) {
+			// The NOT IN expression reads the left tuple too when it is correlated.
+			for (auto *expression : {&semi_anti.predicate, &semi_anti.post_filter, &semi_anti.right_filter,
+			                         &semi_anti.null_aware_right_expr}) {
 				SqlUtils::RewriteColumnReferences(*expression, rewrite.first, rewrite.second,
 				                                  {StringUtil::Lower(semi_anti.left_alias)}, false);
 			}

@@ -274,12 +274,27 @@ static bool ExpandStar(TableRef &ref, const std::function<vector<string>(const s
 		    !ExpandStar(*join.right, table_columns, right_exprs, right_names)) {
 			return false;
 		}
+		auto left_count = names.size();
 		for (idx_t i = 0; i < right_names.size(); i++) {
 			if (std::none_of(join.using_columns.begin(), join.using_columns.end(), [&](const Identifier &column) {
 				    return StringUtil::CIEquals(column.GetIdentifierName(), right_names[i]);
 			    })) {
 				exprs.push_back(right_exprs[i]);
 				names.push_back(right_names[i]);
+				continue;
+			}
+			// A USING column appears once, merged as DuckDB merges it: the left value, the right one
+			// for a RIGHT join, and the first non-NULL of both for a FULL join.
+			for (idx_t j = 0; j < left_count; j++) {
+				if (!StringUtil::CIEquals(names[j], right_names[i])) {
+					continue;
+				}
+				if (join.type == JoinType::RIGHT) {
+					exprs[j] = right_exprs[i];
+				} else if (join.type == JoinType::OUTER) {
+					exprs[j] = "COALESCE(" + exprs[j] + ", " + right_exprs[i] + ")";
+				}
+				break;
 			}
 		}
 		return true;
