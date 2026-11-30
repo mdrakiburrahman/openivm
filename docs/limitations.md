@@ -234,7 +234,8 @@ other dialects.
   - The view-matching signature columns are not stored in remote metadata catalogs.
 
 - **Collation.** A view keeps the `default_collation` in effect when it was created
-  (`openivm_views.default_collation`). Every refresh, incremental or full, plans and runs
+  (`openivm_views.default_collation`), captured once: CREATE plans, records and populates the
+  view under that value even if `SET GLOBAL` changes the default meanwhile. Every refresh, incremental or full, plans and runs
   under that collation, pinned at session scope on every connection it uses, whatever the
   refreshing session, the daemon, a cascade or a concurrent `SET GLOBAL` sets,
   so `SET default_collation` never regroups, re-partitions or re-matches the keys of an

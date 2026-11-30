@@ -2176,3 +2176,118 @@ query II
 SELECT (FROM chk('hc_up', 'hc_q')), (FROM chk('hc_down', 'hc_down_q'));
 ----
 0	0
+
+# CREATE captures the collation once: planning, the recorded metadata and the population all use it, even when
+# another connection commits SET GLOBAL default_collation between planning and running the CREATE program.
+statement ok
+SET default_collation = '';
+
+statement ok
+CREATE TABLE cr (id INT, g VARCHAR, v INT);
+
+statement ok
+INSERT INTO cr VALUES (1, 'A', 1), (2, 'a', 2), (3, 'b', 3), (4, 'B', 4);
+
+statement ok
+CREATE VIEW cr_q AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM cr GROUP BY g;
+
+statement ok
+CREATE VIEW cr_wq AS SELECT id, g, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM cr;
+
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL default_collation = ''nocase''';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW cr_b AS SELECT g, SUM(v) AS s, COUNT(*) AS c FROM cr GROUP BY g;
+
+statement ok
+SET openivm_test_fail_point = '';
+
+query T
+SELECT current_setting('default_collation');
+----
+nocase
+
+# The reverse: created under NOCASE while another connection resets the database default.
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL default_collation = ''''';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW cr_nw AS SELECT id, g, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM cr;
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+query TT
+SELECT view_sql_name, default_collation FROM openivm_views WHERE view_sql_name IN ('cr_b', 'cr_nw') ORDER BY 1;
+----
+cr_b	(empty)
+cr_nw	nocase
+
+statement ok
+SET default_collation = '';
+
+query I
+SELECT (FROM chk('cr_b', 'cr_q'));
+----
+0
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE cr_we AS FROM cr_wq;
+
+statement ok
+SET default_collation = '';
+
+query I
+SELECT (FROM chk('cr_nw', 'cr_we'));
+----
+0
+
+statement ok
+SET default_collation = '';
+
+statement ok
+INSERT INTO cr VALUES (5, 'a', 5), (6, 'b', 6);
+
+statement ok
+UPDATE cr SET g = 'A' WHERE id = 2;
+
+statement ok
+DELETE FROM cr WHERE id = 4;
+
+statement ok
+PRAGMA refresh('cr_b');
+
+statement ok
+PRAGMA refresh('cr_nw');
+
+query I
+SELECT (FROM chk('cr_b', 'cr_q'));
+----
+0
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE cr_we AS FROM cr_wq;
+
+statement ok
+SET default_collation = '';
+
+query I
+SELECT (FROM chk('cr_nw', 'cr_we'));
+----
+0

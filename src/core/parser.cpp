@@ -171,6 +171,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Native programs retain this gate until commit/rollback; the staged executor acquires
 	// its re-entrant guard before suspending the caller transaction.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
+	// The view's collation, captured once: planning, the metadata row and every executor of the program use it,
+	// so a concurrent SET GLOBAL default_collation cannot split them.
+	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
+	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
 	auto statement = dynamic_cast<SQLStatement *>(parse_data_ref.statement.get());
 
@@ -1270,7 +1274,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	    group_recompute_mode_val + ", " + group_recompute_source_occurrences_val + ", " +
 	    (analysis.found_full_outer ? "true" : "false") + ", " + full_outer_join_cols_val + ", " +
 	    (internal_schema.empty() ? string("null") : Value(internal_schema).ToSQLString()) + ", " +
-	    Value(Settings::Get<DefaultCollationSetting>(context)).ToSQLString() + ")";
+	    Value(creation_collation).ToSQLString() + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -1711,7 +1715,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			    view_name, internal_catalog_prefix, published_query, visible_columns, visible_types, target_is_ducklake,
 			    SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {}, creation_timestamp,
 			    SqlDialect::DUCKDB, "", "", RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE), false,
-			    false, RowIdentity {Settings::Get<DefaultCollationSetting>(context), SqlDialect::DUCKDB}));
+			    false, RowIdentity {creation_collation, SqlDialect::DUCKDB}));
 		}
 		aux_metadata_ddl.push_back(BuildUpdateViewJsonSQL("published_query", published_query, view_name));
 		ddl.push_back(string(staged_cross_catalog_replace ? "CREATE OR REPLACE VIEW " : "CREATE VIEW ") + qvn +
@@ -2042,6 +2046,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// This replaces the fragile thread-local pending-DDL mechanism.
 	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
 	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
+	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
 	for (auto &q : ddl) {
 		result.parameters.push_back(Value(q));
 	}
@@ -2672,7 +2677,8 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			    .Register(input.context, get.parameters, info.view_key, info.metadata_catalog, info.metadata_schema);
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
-			statement.plan = BindLifecycleProgram(input.context, input.binder, program);
+			statement.plan =
+			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
 			return;
 		}
 	}

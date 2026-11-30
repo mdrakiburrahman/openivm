@@ -19,6 +19,9 @@ static constexpr const char *OPENIVM_DDL_CLEANUP_PREFIX = "openivm_cleanup:";
 static constexpr const char *OPENIVM_DDL_PROFILE_PREFIX = "openivm_profile:";
 static constexpr const char *OPENIVM_DDL_PROFILE_RECORD_PREFIX = "openivm_profile_record:";
 static constexpr const char *OPENIVM_DDL_PROFILE_TABLE_PREFIX = "openivm_profile_table:";
+// The default_collation a CREATE program was planned under (the view metadata records it). Every executor of the
+// program pins it, so a concurrent SET GLOBAL cannot populate the view under another collation.
+static constexpr const char *OPENIVM_DDL_COLLATION_PREFIX = "openivm_creation_collation:";
 static constexpr const char *OPENIVM_DDL_CREATE_DELTA_FROM_DATA_PREFIX = "openivm_create_delta_from_data:";
 static constexpr const char *OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX = "openivm_snapshot_publication:";
 // One statement of a staged program to archive, as compiled. Executor operations
@@ -105,7 +108,10 @@ ScalarFunction SourceWatermarkFunction();
 bool HasDropExecutor(CatalogType type);
 // The executor call for a TABLE, VIEW or SCHEMA drop.
 string BuildDropStatement(const DropInfo &drop_info);
-unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program);
+// The collation a program's OPENIVM_DDL_COLLATION_PREFIX entry records; NULL when it has none.
+Value ProgramCreationCollation(const vector<Value> &parameters);
+unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
+                                                 const Value &creation_collation = Value());
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
                                                  const string &program, bool staged);
 TableFunction DropEntryFunction(CatalogType type);

@@ -140,17 +140,9 @@ static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &con
 // Test-only: at `point` of the first attempt, commit openivm_test_concurrent_sql from another
 // connection, as a concurrent client would.
 static void InjectConcurrentCommit(ClientContext &context, const string &point, idx_t attempt) {
-	if (attempt > 0 || !MetadataLocator::TestPoint(context, point)) {
-		return;
+	if (attempt == 0) {
+		MetadataLocator::ConcurrentCommit(context, point);
 	}
-	Value sql;
-	if (!context.TryGetCurrentSetting(Identifier(openivm::TEST_CONCURRENT_SQL_SETTING), sql) || sql.IsNull() ||
-	    sql.ToString().empty()) {
-		throw InvalidInputException("openivm_test_fail_point '%s' requires openivm_test_concurrent_sql", point);
-	}
-	Connection writer(*context.db.get());
-	TransactionalMVLockState::ShareMutationOwner(context, *writer.context);
-	SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
 }
 
 // Test-only: whether a refresh statement inserts into the view's own delta table (delta_<mv>).

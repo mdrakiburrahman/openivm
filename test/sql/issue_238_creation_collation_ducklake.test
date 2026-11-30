@@ -253,3 +253,50 @@ query II
 SELECT (FROM chk('dl.n_w1', 'q_w1')), (FROM chk('dl.n_w2', 'q_w2'));
 ----
 0	0
+
+# CREATE captures the collation once: a DuckLake window view created under NOCASE while another connection resets the
+# database default between planning and running the staged CREATE program is populated under NOCASE.
+statement ok
+INSERT INTO dl.wt VALUES (8, 1, 'al', 1), (9, 1, 'AL', 1), (10, 2, 'gi', 2);
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+SET openivm_test_concurrent_sql = 'SET GLOBAL default_collation = ''''';
+
+statement ok
+SET openivm_test_fail_point = 'concurrent_commit_before_create';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_cw AS SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+SET openivm_test_fail_point = '';
+
+statement ok
+RESET openivm_test_concurrent_sql;
+
+query T
+SELECT current_setting('default_collation');
+----
+(empty)
+
+query T
+SELECT default_collation FROM openivm_views WHERE view_sql_name = 'n_cw';
+----
+nocase
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE e_cw AS SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+SET default_collation = '';
+
+query I
+FROM chk('dl.n_cw', 'e_cw');
+----
+0
