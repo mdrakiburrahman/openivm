@@ -2774,10 +2774,13 @@ string RefreshMetadata::SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta) {
 	    meta.null_aware_right_expr.empty()) {
 		return "";
 	}
-	if (!meta.right_filter.empty()) {
-		// A right filter that reads the left tuple gives every tuple its own counts.
+	// A right filter or NOT IN expression that reads the left tuple gives every tuple its own counts.
+	for (auto *text : {&meta.right_filter, &meta.null_aware_right_expr}) {
+		if (text->empty()) {
+			continue;
+		}
 		bool correlated = false;
-		for (auto &expression : Parser::GetBuiltinParser().ParseExpressionList(meta.right_filter)) {
+		for (auto &expression : Parser::GetBuiltinParser().ParseExpressionList(*text)) {
 			ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
 			    *expression, [&](const ColumnRefExpression &column) {
 				    correlated = correlated ||

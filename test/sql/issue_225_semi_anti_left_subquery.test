@@ -1798,3 +1798,167 @@ SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv}
 endloop
 
 endloop
+
+# An outer DISTINCT over an explicit SEMI / ANTI JOIN keeps each output once, also through a view.
+statement ok
+CREATE TABLE h225_a (id INT, x INT);
+
+statement ok
+CREATE TABLE h225_b (id INT, w INT);
+
+statement ok
+INSERT INTO h225_a VALUES (1, 10), (2, 10), (3, 20), (4, 30), (5, NULL), (NULL, 10), (6, 0);
+
+statement ok
+INSERT INTO h225_b VALUES (1, 1), (2, 2), (3, 3), (NULL, 4), (7, NULL);
+
+statement ok
+CREATE VIEW h225_av AS SELECT id, x FROM h225_a WHERE id <> 6 OR id IS NULL;
+
+statement ok
+CREATE MATERIALIZED VIEW h225_dsemi AS SELECT DISTINCT a.x FROM h225_a a SEMI JOIN h225_b b ON a.id = b.id;
+
+statement ok
+CREATE VIEW expected_h225_dsemi AS SELECT DISTINCT a.x FROM h225_a a SEMI JOIN h225_b b ON a.id = b.id;
+
+statement ok
+CREATE MATERIALIZED VIEW h225_danti AS SELECT DISTINCT a.x FROM h225_a a ANTI JOIN h225_b b ON a.id = b.id;
+
+statement ok
+CREATE VIEW expected_h225_danti AS SELECT DISTINCT a.x FROM h225_a a ANTI JOIN h225_b b ON a.id = b.id;
+
+statement ok
+CREATE MATERIALIZED VIEW h225_dsemi_view AS SELECT DISTINCT v.x FROM h225_av v SEMI JOIN h225_b b ON v.id = b.id;
+
+statement ok
+CREATE VIEW expected_h225_dsemi_view AS SELECT DISTINCT v.x FROM h225_av v SEMI JOIN h225_b b ON v.id = b.id;
+
+# NOT IN whose subquery expression reads the left tuple: every tuple has its own right counts.
+statement ok
+CREATE MATERIALIZED VIEW h225_corr_expr AS SELECT a.id, a.x FROM h225_a a WHERE a.id NOT IN (SELECT b.id + a.x FROM h225_b b);
+
+statement ok
+CREATE VIEW expected_h225_corr_expr AS SELECT a.id, a.x FROM h225_a a WHERE a.id NOT IN (SELECT b.id + a.x FROM h225_b b);
+
+statement ok
+CREATE MATERIALIZED VIEW h225_corr_expr_filter AS
+    SELECT a.id, a.x FROM h225_a a WHERE a.id NOT IN (SELECT b.id * 10 + a.x FROM h225_b b WHERE b.w < a.x);
+
+statement ok
+CREATE VIEW expected_h225_corr_expr_filter AS
+    SELECT a.id, a.x FROM h225_a a WHERE a.id NOT IN (SELECT b.id * 10 + a.x FROM h225_b b WHERE b.w < a.x);
+
+statement ok
+CREATE MATERIALIZED VIEW h225_corr_expr_derived AS
+    SELECT s.id, s.v FROM (SELECT id, x AS v FROM h225_a WHERE id < 6) s WHERE s.id NOT IN (SELECT b.id + s.v FROM h225_b b);
+
+statement ok
+CREATE VIEW expected_h225_corr_expr_derived AS
+    SELECT s.id, s.v FROM (SELECT id, x AS v FROM h225_a WHERE id < 6) s WHERE s.id NOT IN (SELECT b.id + s.v FROM h225_b b);
+
+# An explicit join whose WHERE reads another relation keeps that relation's changes.
+statement ok
+CREATE TABLE h225_c (z INT);
+
+statement ok
+INSERT INTO h225_c VALUES (10), (30), (NULL);
+
+statement ok
+CREATE MATERIALIZED VIEW h225_where_in AS
+    SELECT a.id, a.x FROM h225_a a SEMI JOIN h225_b b ON a.id = b.id WHERE a.x IN (SELECT z FROM h225_c);
+
+statement ok
+CREATE VIEW expected_h225_where_in AS
+    SELECT a.id, a.x FROM h225_a a SEMI JOIN h225_b b ON a.id = b.id WHERE a.x IN (SELECT z FROM h225_c);
+
+statement ok
+CREATE MATERIALIZED VIEW h225_where_not_exists AS
+    SELECT DISTINCT a.x FROM h225_a a ANTI JOIN h225_b b ON a.id = b.id
+    WHERE NOT EXISTS (SELECT 1 FROM h225_c c WHERE c.z = a.x);
+
+statement ok
+CREATE VIEW expected_h225_where_not_exists AS
+    SELECT DISTINCT a.x FROM h225_a a ANTI JOIN h225_b b ON a.id = b.id
+    WHERE NOT EXISTS (SELECT 1 FROM h225_c c WHERE c.z = a.x);
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'h225_%' ORDER BY 1;
+----
+h225_corr_expr	9
+h225_corr_expr_derived	9
+h225_corr_expr_filter	9
+h225_danti	9
+h225_dsemi	9
+h225_dsemi_view	9
+h225_where_in	9
+h225_where_not_exists	9
+
+foreach mv h225_dsemi h225_danti h225_dsemi_view h225_corr_expr h225_corr_expr_filter h225_corr_expr_derived h225_where_in h225_where_not_exists
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+loop round 0 4
+
+# Round 0 changes the left table, 1 the right tables, 2 all, 3 empties and refills the right side.
+statement ok
+INSERT INTO h225_a SELECT 10 + {round}, 10 WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO h225_a SELECT 2, 20 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+UPDATE h225_a SET x = NULL WHERE id = 3 AND {round} IN (0, 2);
+
+statement ok
+UPDATE h225_a SET x = 1 WHERE id = 5 AND {round} = 2;
+
+statement ok
+DELETE FROM h225_a WHERE id = 1 AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO h225_b SELECT 10 + {round}, {round} WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM h225_b WHERE id IS NULL AND {round} IN (1, 2);
+
+statement ok
+INSERT INTO h225_b SELECT NULL, 9 WHERE {round} = 2;
+
+statement ok
+UPDATE h225_b SET id = id + 1 WHERE id = 2 AND {round} IN (1, 2);
+
+statement ok
+DELETE FROM h225_b WHERE {round} = 3;
+
+statement ok
+INSERT INTO h225_c SELECT 20 + {round} WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM h225_c WHERE z = 10 AND {round} IN (1, 2);
+
+statement ok
+INSERT INTO h225_c SELECT 10 WHERE {round} = 2;
+
+statement ok
+INSERT INTO h225_b SELECT 4, 1 WHERE {round} = 3;
+
+foreach mv h225_dsemi h225_danti h225_dsemi_view h225_corr_expr h225_corr_expr_filter h225_corr_expr_derived h225_where_in h225_where_not_exists
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+endloop

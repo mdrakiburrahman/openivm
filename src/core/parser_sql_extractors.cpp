@@ -520,6 +520,15 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	if (!select || !ReadOutputs(*select, meta.output_cols, out.output_exprs, out.output_refs)) {
 		return false;
 	}
+	// An outer DISTINCT keeps each visible output once, in both the explicit join and the subquery forms.
+	for (auto &modifier : select->modifiers) {
+		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
+				return false;
+			}
+			out.distinct_output = true;
+		}
+	}
 	if (select->from_table->type == TableReferenceType::JOIN) {
 		auto &join = select->from_table->Cast<JoinRef>();
 		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
@@ -529,7 +538,10 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 			PlainViewInliner {plain_view_sql, {}}.Inline(*select);
 			string table;
 			string alias;
-			if (!ReadSource(*join.left, table, alias) || !ReadSource(*join.right, table, alias)) {
+			// A WHERE that reads other relations makes the left side a derived input over them.
+			bool where_reads_relations = select->where_clause && ReadsRelations(*select->where_clause);
+			if (!ReadSource(*join.left, table, alias) || !ReadSource(*join.right, table, alias) ||
+			    where_reads_relations) {
 				// A side that is not one tracked table (an inlined plain view, a subquery or a join)
 				// takes the [NOT] EXISTS form, which maintains derived inputs.
 				case_insensitive_set_t left_aliases;
@@ -553,12 +565,25 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 				auto rewritten = unique_ptr_cast<QueryNode, SelectNode>(select->Copy());
 				auto exists = string(join.type == JoinType::ANTI ? "NOT " : "") + "EXISTS (SELECT 1 FROM " +
 				              join.right->ToString() + " WHERE " + condition + ")";
-				auto where = select->where_clause ? "(" + select->where_clause->ToString() + ") AND " + exists : exists;
+				auto left = join.left->Copy();
+				string where = exists;
+				if (where_reads_relations) {
+					// The filter moves into the left input, under the left side's one name; the outer
+					// WHERE keeps only the [NOT] EXISTS.
+					auto filtered = SqlUtils::TryParseSelect("SELECT * FROM " + join.left->ToString() + " WHERE " +
+					                                         select->where_clause->ToString());
+					if (left_aliases.size() != 1 || !filtered) {
+						return false;
+					}
+					left = make_uniq<SubqueryRef>(std::move(filtered), Identifier(*left_aliases.begin()));
+				} else if (select->where_clause) {
+					where = "(" + select->where_clause->ToString() + ") AND " + exists;
+				}
 				auto filter = SqlUtils::TryParseSelect("SELECT 1 WHERE " + where);
 				if (!filter) {
 					return false;
 				}
-				rewritten->from_table = join.left->Copy();
+				rewritten->from_table = std::move(left);
 				rewritten->where_clause = std::move(filter->node->Cast<SelectNode>().where_clause);
 				OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Explicit join over a derived input as EXISTS: %s\n",
 				                    rewritten->ToString().c_str());
@@ -588,14 +613,6 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	}
 	if (!select->where_clause) {
 		return false;
-	}
-	for (auto &modifier : select->modifiers) {
-		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
-			if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
-				return false;
-			}
-			out.distinct_output = true;
-		}
 	}
 	vector<ParsedExpression *> conjuncts;
 	Conjuncts(*select->where_clause, conjuncts);

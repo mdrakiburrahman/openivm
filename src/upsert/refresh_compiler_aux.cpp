@@ -815,6 +815,17 @@ static bool ReferencesQualifiedAlias(const string &expr, const string &alias) {
 	return VisitQualifiedAlias(*expressions[0], alias, nullptr);
 }
 
+// An uncorrelated NOT IN shares one set of right counts; a right filter or a NOT IN expression that
+// reads the left tuple gives every tuple its own.
+static bool CorrelatedRightCounts(const string &right_filter, const string &right_expr, const string &left_alias) {
+	return ReferencesQualifiedAlias(right_filter, left_alias) || ReferencesQualifiedAlias(right_expr, left_alias);
+}
+
+// expr with the left alias renamed to target_alias; "true" for an empty expr (no condition).
+static string RightConditionFor(const string &expr, const string &left_alias, const string &target_alias) {
+	return expr.empty() ? "true" : RewriteQualifiedAliasPrefix(expr, left_alias, target_alias);
+}
+
 } // namespace
 
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns) {
@@ -1300,16 +1311,18 @@ string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &
 	string match_predicate = predicate + (right_filter.empty() ? "" : " AND (" + right_filter + ")");
 	string right_filter_sql = right_filter.empty() ? "" : " WHERE " + right_filter;
 	bool null_aware_anti = null_aware && !null_aware_right_expr.empty();
-	bool correlated_right_filter = null_aware_anti && ReferencesQualifiedAlias(right_filter, left_alias);
+	bool correlated_right_filter =
+	    null_aware_anti && CorrelatedRightCounts(right_filter, null_aware_right_expr, left_alias);
 	string right_stats_cte;
 	string right_stats_select;
 	string right_stats_from;
 	if (null_aware_anti) {
 		if (correlated_right_filter) {
-			string right_filter_lc = RewriteQualifiedAliasPrefix(right_filter, left_alias, "lc");
+			string right_filter_lc = RightConditionFor(right_filter, left_alias, "lc");
+			string right_expr_lc = RightConditionFor(null_aware_right_expr, left_alias, "lc");
 			right_stats_select = ", (SELECT count(*)::BIGINT FROM " + right_source + " " + right_alias + " WHERE " +
 			                     right_filter_lc + ") AS _right_count, (SELECT count(*) FILTER (WHERE " +
-			                     null_aware_right_expr + " IS NULL)::BIGINT FROM " + right_source + " " + right_alias +
+			                     right_expr_lc + " IS NULL)::BIGINT FROM " + right_source + " " + right_alias +
 			                     " WHERE " + right_filter_lc + ") AS _right_null_count";
 		} else {
 			right_stats_cte = ", right_stats AS (SELECT count(*)::BIGINT AS _right_count, count(*) FILTER (WHERE " +
@@ -2092,7 +2105,8 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	string match_predicate = predicate + (right_filter.empty() ? "" : " AND (" + right_filter + ")");
 	string right_delta_filter = right_filter.empty() ? "" : " AND (" + right_filter + ")";
 	string right_filter_sql = right_filter.empty() ? "" : " WHERE " + right_filter;
-	bool correlated_right_filter = null_aware_anti && ReferencesQualifiedAlias(right_filter, left_alias);
+	bool correlated_right_filter =
+	    null_aware_anti && CorrelatedRightCounts(right_filter, null_aware_right_expr, left_alias);
 
 	string left_cols_csv = SqlUtils::JoinQuotedColumns(left_cols);
 	string output_cols_csv = SqlUtils::JoinQuotedColumns(output_cols);
@@ -2160,10 +2174,10 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 			sql += "CREATE OR REPLACE TEMP TABLE " + dright_stats_q + " AS\n  SELECT " + left_cols_l + ", SUM(" +
 			       right_alias + "." + mult + ")::BIGINT AS d_right_count, SUM(CASE WHEN " + null_aware_right_expr +
 			       " IS NULL THEN " + right_alias + "." + mult + " ELSE 0 END)::BIGINT AS d_right_null_count\n  FROM " +
-			       aux_q + " " + left_alias + " JOIN " + right_delta_q + " " + right_alias + " ON " + right_filter +
-			       "\n  WHERE " + right_ts + "\n  GROUP BY " + left_cols_l + "\n  HAVING SUM(" + right_alias + "." +
-			       mult + ") <> 0 OR SUM(CASE WHEN " + null_aware_right_expr + " IS NULL THEN " + right_alias + "." +
-			       mult + " ELSE 0 END) <> 0;\n\n";
+			       aux_q + " " + left_alias + " JOIN " + right_delta_q + " " + right_alias + " ON " +
+			       (right_filter.empty() ? string("true") : right_filter) + "\n  WHERE " + right_ts + "\n  GROUP BY " +
+			       left_cols_l + "\n  HAVING SUM(" + right_alias + "." + mult + ") <> 0 OR SUM(CASE WHEN " +
+			       null_aware_right_expr + " IS NULL THEN " + right_alias + "." + mult + " ELSE 0 END) <> 0;\n\n";
 			aff_sources += "\nUNION\nSELECT " + left_cols_csv + " FROM " + dright_stats_q;
 		} else {
 			temp_tables.push_back(dright_stats_table);
@@ -2220,10 +2234,11 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 			    "\n  LEFT JOIN " + dright_stats_q + " st ON " + SqlUtils::BuildNullSafeMatch(left_cols, "st", "k");
 			set_stats = ", _right_count = _aux._right_count + COALESCE(_d.d_right_count, 0), _right_null_count = "
 			            "_aux._right_null_count + COALESCE(_d.d_right_null_count, 0)";
-			string right_filter_k = RewriteQualifiedAliasPrefix(right_filter, left_alias, "k");
+			string right_filter_k = RightConditionFor(right_filter, left_alias, "k");
+			string right_expr_k = RightConditionFor(null_aware_right_expr, left_alias, "k");
 			source_stats = ", st.d_right_count, st.d_right_null_count, (SELECT count(*)::BIGINT FROM " + right_table +
 			               " " + right_alias + " WHERE " + right_filter_k +
-			               ") AS new_right_count, (SELECT count(*) FILTER (WHERE " + null_aware_right_expr +
+			               ") AS new_right_count, (SELECT count(*) FILTER (WHERE " + right_expr_k +
 			               " IS NULL)::BIGINT FROM " + right_table + " " + right_alias + " WHERE " + right_filter_k +
 			               ") AS new_right_null_count";
 		} else {
