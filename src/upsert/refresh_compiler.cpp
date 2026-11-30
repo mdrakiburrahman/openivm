@@ -243,9 +243,8 @@ static constexpr const char *EXTEND_FLAG = "openivm_extend";
 static constexpr const char *REWRITTEN_JOINS[] = {"semi join",  "anti join", "(type mark)", "left join",
                                                   "right join", "full join", "outer join"};
 
-// Whether a table reference names a source given by its parsed name parts: its trailing parts match,
-// case-insensitively, as SqlUtils::ReplaceEachTableReference matches them. Parts are compared
-// unescaped, so a quote or a dot inside a quoted name keeps its meaning.
+// Whether a reference names a source: its trailing name parts match the source's parsed parts
+// case-insensitively, as SqlUtils::ReplaceEachTableReference matches them.
 static bool MatchesSourceName(const vector<Identifier> &path, const vector<string> &source_parts) {
 	if (source_parts.empty() || path.size() < source_parts.size()) {
 		return false;
@@ -383,34 +382,27 @@ private:
 		}
 	}
 
-	// How an outer join's affected rows must include every null extension that can differ between
-	// the old and the new view.
 	struct NullExtensionPlan {
 		bool rewrite = false;
 		bool supported = true;
-		//! A null-supplying side that reads the delta: its columns read `CASE WHEN matched THEN col END`.
+		//! Null-supplying sides read `CASE WHEN matched THEN col END`.
 		bool case_left = false;
 		bool case_right = false;
-		//! A preserved side yields the null-extended row of each of its rows, besides its matches.
+		//! Preserved sides also yield each row's null-extended row.
 		bool extend_left = false;
 		bool extend_right = false;
 		JoinType type = JoinType::INVALID;
 	};
 
-	// A change on the null-supplying side D of `P LEFT JOIN D ON c` changes the joined rows of D and
-	// the null extension of the P rows that match it (#204). Substituting the delta for D yields the
-	// former plus a null-extended row for every P row that does not match the delta, never for one
-	// that does. So:
-	// - D reads the delta: D becomes `D CROSS JOIN (VALUES (TRUE), (FALSE)) m(matched)` and its columns
-	//   read `CASE WHEN m.matched THEN col END`, so each P row matching the delta yields its joined rows
-	//   and its null-extended row. The unmatched rows of an untainted P are unchanged, so the join
-	//   stops preserving them (LEFT becomes INNER; FULL keeps the delta side).
-	// - D reads another source with pending changes: its current or widened rows can hide a null
-	//   extension of the old or new view. When P carries the delta, or the join feeds a null-supplying
-	//   input (where a later join would otherwise read P's current null extensions only), P is
-	//   doubled with a flag that only one copy can match (`ON c AND p.extend`), so each P
-	//   row also yields its null-extended row. Otherwise the variant of D's source finds them.
-	// All stay hash joins on c, and only the side that carries the delta is doubled when it does.
+	// Substituting the delta for the null-supplying side D of `P LEFT JOIN D ON c` misses the null
+	// extension of the P rows that match the delta (#204), and other changed sources in D can hide one.
+	// - D reads the delta: D is crossed with `(VALUES (TRUE), (FALSE)) m(matched)` and its columns read
+	//   `CASE WHEN m.matched THEN col END`; an untainted P is no longer preserved, as its unmatched rows
+	//   are unchanged (LEFT becomes INNER, FULL keeps the delta side).
+	// - D reads another changed source, and P carries the delta or the join feeds a null-supplying
+	//   input: P is crossed with `(VALUES (TRUE), (NULL)) e(extend)` and the condition gets `AND
+	//   e.extend`, so its NULL copy is always null-extended. Otherwise D's own variant finds them.
+	// Both stay hash joins on c.
 	NullExtensionPlan PlanNullExtension(JoinRef &join) {
 		NullExtensionPlan plan;
 		bool left_null = IsRightOuterJoin(join.type);
@@ -431,8 +423,7 @@ private:
 		plan.extend_right =
 		    keep_right && left_changes && left == DeltaTaint::NONE && (right != DeltaTaint::NONE || in_null_side);
 		plan.rewrite = plan.case_left || plan.case_right || plan.extend_left || plan.extend_right;
-		// A derived null side (e.g. an aggregate of the delta) does not bound the changed rows, as
-		// for SEMI/ANTI/MARK joins.
+		// As for SEMI/ANTI/MARK joins, a derived null side does not bound the changed rows.
 		bool derived =
 		    (plan.case_left && left == DeltaTaint::DERIVED) || (plan.case_right && right == DeltaTaint::DERIVED);
 		plan.supported = join.ref_type == JoinRefType::REGULAR && join.condition && !derived &&
@@ -453,13 +444,6 @@ private:
 		if (!plan.rewrite || !plan.supported) {
 			return !plan.rewrite;
 		}
-		vector<pair<reference<unique_ptr<TableRef>>, const char *>> case_sides;
-		if (plan.case_left) {
-			case_sides.emplace_back(join.left, "openivm_null_extension_left");
-		}
-		if (plan.case_right) {
-			case_sides.emplace_back(join.right, "openivm_null_extension_right");
-		}
 		vector<Identifier> names;
 		for (auto &expression : select.select_list) {
 			// Keep the output name of a column that becomes a CASE expression.
@@ -468,58 +452,53 @@ private:
 			                : column               ? expression->GetName()
 			                                       : Identifier());
 		}
-		for (auto &side : case_sides) {
-			auto &null_side = *side.first.get();
-			case_insensitive_set_t aliases;
-			CollectAliases(null_side, aliases);
-			optional_ptr<const vector<Identifier>> columns;
-			if (null_side.type == TableReferenceType::BASE_TABLE) {
-				auto &table = null_side.Cast<BaseTableRef>();
-				auto entry = cte_columns.find(table.Table().GetIdentifierName());
-				if (table.GetQualifiedName().Path().size() == 1 && entry != cte_columns.end() &&
-				    !entry->second.empty()) {
-					columns = entry->second;
+		for (auto side : {&join.left, &join.right}) {
+			bool left_side = side == &join.left;
+			if (left_side ? plan.case_left : plan.case_right) {
+				auto flag = left_side ? "openivm_null_extension_left" : "openivm_null_extension_right";
+				case_insensitive_set_t aliases;
+				CollectAliases(**side, aliases);
+				optional_ptr<const vector<Identifier>> columns;
+				if ((*side)->type == TableReferenceType::BASE_TABLE) {
+					auto &table = (*side)->Cast<BaseTableRef>();
+					auto entry = cte_columns.find(table.Table().GetIdentifierName());
+					if (table.GetQualifiedName().Path().size() == 1 && entry != cte_columns.end() &&
+					    !entry->second.empty()) {
+						columns = entry->second;
+					}
 				}
-			}
-			bool supported = true;
-			auto null_extend = [&](unique_ptr<ParsedExpression> &expression) {
-				supported = supported && NullExtendColumns(expression, aliases, columns, side.second);
-			};
-			for (auto &expression : select.select_list) {
-				null_extend(expression);
-			}
-			for (auto &expression : select.groups.group_expressions) {
-				null_extend(expression);
-			}
-			for (auto expression : {&select.where_clause, &select.having, &select.qualify}) {
-				if (*expression) {
-					null_extend(*expression);
+				bool supported = true;
+				auto null_extend = [&](unique_ptr<ParsedExpression> &expression) {
+					supported = supported && NullExtendColumns(expression, aliases, columns, flag);
+				};
+				for (auto &expression : select.select_list) {
+					null_extend(expression);
 				}
+				for (auto &expression : select.groups.group_expressions) {
+					null_extend(expression);
+				}
+				for (auto expression : {&select.where_clause, &select.having, &select.qualify}) {
+					if (*expression) {
+						null_extend(*expression);
+					}
+				}
+				if (!supported) {
+					return false;
+				}
+				*side = CrossJoinValues(std::move(*side), flag, MATCHED_FLAG, "TF");
 			}
-			if (!supported) {
-				return false;
+			if (left_side ? plan.extend_left : plan.extend_right) {
+				auto alias = left_side ? "openivm_extend_left" : "openivm_extend_right";
+				*side = CrossJoinValues(std::move(*side), alias, EXTEND_FLAG, "TN");
+				join.condition = make_uniq<ConjunctionExpression>(
+				    ExpressionType::CONJUNCTION_AND, std::move(join.condition),
+				    make_uniq<ColumnRefExpression>(Identifier(EXTEND_FLAG), Identifier(alias)));
 			}
 		}
 		for (idx_t i = 0; i < names.size(); i++) {
 			if (!names[i].empty()) {
 				select.select_list[i]->SetAlias(names[i]);
 			}
-		}
-		for (auto &side : case_sides) {
-			side.first.get() = CrossJoinValues(std::move(side.first.get()), side.second, MATCHED_FLAG, "TF");
-		}
-		// A NULL flag never passes `ON c AND flag`, so that copy of a row is always null-extended. The
-		// one-sided conjunct stays a hash join condition and leaves the other side unchanged.
-		for (auto side : {&join.left, &join.right}) {
-			bool left_side = side == &join.left;
-			if (!(left_side ? plan.extend_left : plan.extend_right)) {
-				continue;
-			}
-			auto alias = left_side ? "openivm_extend_left" : "openivm_extend_right";
-			*side = CrossJoinValues(std::move(*side), alias, EXTEND_FLAG, "TN");
-			join.condition = make_uniq<ConjunctionExpression>(
-			    ExpressionType::CONJUNCTION_AND, std::move(join.condition),
-			    make_uniq<ColumnRefExpression>(Identifier(EXTEND_FLAG), Identifier(alias)));
 		}
 		changed = true;
 		join.type = plan.type;
@@ -625,9 +604,8 @@ private:
 		}
 	}
 
-	// Reads each column of the null-supplying side as NULL unless the row is matched; the flag is
-	// qualified so that a later pass over the other side does not attribute it. False when a column
-	// cannot be attributed to a side.
+	// Reads each null-side column as NULL unless the row is matched; the qualified flag is not
+	// attributed to the other side by its later pass. False when a column cannot be attributed.
 	static bool NullExtendColumns(unique_ptr<ParsedExpression> &expression, const case_insensitive_set_t &aliases,
 	                              optional_ptr<const vector<Identifier>> columns, const char *flag_alias) {
 		auto expression_class = expression->GetExpressionClass();
@@ -915,10 +893,8 @@ static void ReplaceDeltaProbe(QueryNode &node, TableRef &delta) {
 	    });
 }
 
-// Rewrites a variant given with DELTA_PROBE in place of one source occurrence, then substitutes the
-// delta rows on the parsed query. `variant_sql` is set only when the rewriter changed the variant;
-// otherwise the caller keeps the textual substitution. False when no superset can be derived, so the
-// caller diffs the current view.
+// Rewrites a variant with DELTA_PROBE in place of one source occurrence and substitutes the delta.
+// Sets `variant_sql` only when the rewriter changed it. False when no superset can be derived.
 static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &variant, TableRef &delta,
                                    const vector<vector<string>> &changed_sources, FilteringJoinVariant &result,
                                    string &variant_sql) {
@@ -946,22 +922,21 @@ static bool HasExpressionSubquery(QueryNode &node) {
 	return found;
 }
 
-// The references to a source, in the order SqlUtils::ReplaceEachTableReference numbers them: the
-// text order, which the source-reference visit follows when no expression holds a subquery.
-// `time_travel` is set when one has an AT clause, which the textual substitution keeps beside its
-// replacement, so the caller then parses each textual variant instead.
-static vector<reference<unique_ptr<TableRef>>>
-CollectSourceOccurrences(SelectStatement &statement, const vector<string> &source_parts, bool &time_travel) {
+// A source's references in the text order SqlUtils::ReplaceEachTableReference numbers them, which
+// the visit follows when no expression holds a subquery. Empty when one has an AT clause, which the
+// textual substitution keeps beside its replacement.
+static vector<reference<unique_ptr<TableRef>>> CollectSourceOccurrences(SelectStatement &statement,
+                                                                        const vector<string> &source_parts) {
 	vector<reference<unique_ptr<TableRef>>> occurrences;
+	bool time_travel = false;
 	SqlUtils::RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) {
 		auto &table = ref->Cast<BaseTableRef>();
-		if (!MatchesSourceName(table.GetQualifiedName().Path(), source_parts)) {
-			return;
+		if (MatchesSourceName(table.GetQualifiedName().Path(), source_parts)) {
+			time_travel = time_travel || table.at_clause;
+			occurrences.emplace_back(ref);
 		}
-		time_travel = time_travel || table.at_clause != nullptr;
-		occurrences.emplace_back(ref);
 	});
-	return occurrences;
+	return time_travel ? vector<reference<unique_ptr<TableRef>>>() : occurrences;
 }
 
 // `(SELECT * FROM DELTA_PROBE) AS <alias>`, keeping the reference's alias or implicit alias.
@@ -2280,18 +2255,15 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	for (const auto &spec : delta_table_specs) {
 		changed_sources.push_back(SqlUtils::ParseQualifiedIdentifier(spec.source_sql));
 	}
-	// For each source table T_i, build a "view query restricted to T_i's delta" variant by
-	// substituting the qualified `cat.schema.<base>` reference with a delta-filtered subquery,
-	// then project DISTINCT group_columns. Union across sources gives the affected-keys set.
+	// For each source, the view over its delta rows (one variant per occurrence) yields the affected keys.
 	auto current_diff = [&](const char *reason) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys: %s\n", reason);
 		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, catalog_prefix,
 		                                         emit_cascade_delta);
 	};
 	bool needs_deleted_rows = has_source_deletes && EstimateGroupRecomputeAffectedVariants(delta_table_specs) > 1;
-	// With a SEMI/ANTI/MARK or outer join, the view is parsed once per refresh. When no variant can need
-	// the affected-row rewriter (no filtering join, and no outer join with a changed null-supplying
-	// side), every variant keeps the textual substitution; otherwise each is a copy of this tree.
+	// With a SEMI/ANTI/MARK or outer join, the view is parsed once; each variant needing the rewriter
+	// is a copy of it, and the others keep the textual substitution.
 	unique_ptr<SelectStatement> view_tree;
 	bool rewrite_variants = false;
 	bool parse_each_variant = false;
@@ -2302,20 +2274,18 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		if (!view_tree) {
 			return current_diff("the view does not parse");
 		}
-		// A subquery expression's references precede the FROM clause in the text but not in the
-		// structural visit, so its numbering could differ, and NeedsRewrite does not look into it:
-		// such views (LPTS decorrelates subqueries, so only original-SQL views) parse each variant.
+		// Subquery expressions (only in original-SQL views) can reorder occurrences and hide joins from
+		// NeedsRewrite, so such views parse each textual variant.
 		parse_each_variant = HasExpressionSubquery(*view_tree->node);
 		FilteringJoinAffectedRewriter analysis(context, changed_sources);
 		rewrite_variants = parse_each_variant || analysis.NeedsRewrite(*view_tree->node);
 		if (!rewrite_variants) {
 			// Nothing changes, so the plain view gives the join flags for widening.
-			FilteringJoinAffectedRewriter flags(context, changed_sources);
-			if (!flags.Rewrite(*view_tree->node, true)) {
+			if (!analysis.Rewrite(*view_tree->node, true)) {
 				return current_diff("no affected-row superset through a SEMI/ANTI/MARK or outer join");
 			}
-			view_joins.has_join = flags.has_filtering_join || flags.has_outer_join;
-			view_joins.row_local_view = flags.row_local_view;
+			view_joins.has_join = analysis.has_filtering_join || analysis.has_outer_join;
+			view_joins.row_local_view = analysis.row_local_view;
 			if (needs_deleted_rows && view_joins.has_join && !view_joins.row_local_view && !include_deleted_join_rows) {
 				return current_diff("deleted rows through a join over a non-row-local input");
 			}
@@ -2382,11 +2352,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			auto &delta = *delta_statement->node->Cast<SelectNode>().from_table;
 			const auto &source_parts = changed_sources[i];
 			string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
-			bool time_travel = false;
-			bool structural =
-			    !parse_each_variant &&
-			    CollectSourceOccurrences(*view_tree, source_parts, time_travel).size() == filtered_variants.size() &&
-			    !time_travel;
+			bool structural = !parse_each_variant &&
+			                  CollectSourceOccurrences(*view_tree, source_parts).size() == filtered_variants.size();
 			vector<string> probe_variants;
 			if (!structural) {
 				probe_variants = SqlUtils::ReplaceEachTableReference(affected_view_query_sql, spec.source_sql, probe);
@@ -2396,8 +2363,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 				if (structural) {
 					// A copy of the view parsed once, with this occurrence as the delta probe.
 					variant = unique_ptr_cast<SQLStatement, SelectStatement>(view_tree->Copy());
-					auto occurrences = CollectSourceOccurrences(*variant, source_parts, time_travel);
-					ReplaceWithDeltaProbe(occurrences[occurrence].get());
+					ReplaceWithDeltaProbe(CollectSourceOccurrences(*variant, source_parts)[occurrence].get());
 #ifdef DEBUG
 					auto text_variant = SqlUtils::TryParseSelect(SqlUtils::ReplaceEachTableReference(
 					    affected_view_query_sql, spec.source_sql, probe)[occurrence]);
