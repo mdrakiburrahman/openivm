@@ -4884,3 +4884,44 @@ mv_subtotal	6
 mv_wide_cast	6
 mv_wide_cast_stored	6
 mv_winner	6
+
+# A guarded GROUP BY expression must still bind inside a larger select expression.
+statement ok
+CREATE TABLE guard_group_l(a INT);
+CREATE TABLE guard_group_r(a INT, x VARCHAR);
+INSERT INTO guard_group_l VALUES (1), (2);
+INSERT INTO guard_group_r VALUES (1, '7'), (2, '8');
+
+statement ok
+CREATE VIEW q_guard_group AS
+SELECT l.a, CAST(r.x AS INT) AS g, CAST(r.x AS INT) * 10 AS g10, MIN(l.a) AS n
+FROM guard_group_l l LEFT JOIN guard_group_r r ON l.a = r.a GROUP BY l.a, CAST(r.x AS INT);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_guard_group AS
+SELECT l.a, CAST(r.x AS INT) AS g, CAST(r.x AS INT) * 10 AS g10, MIN(l.a) AS n
+FROM guard_group_l l LEFT JOIN guard_group_r r ON l.a = r.a GROUP BY l.a, CAST(r.x AS INT);
+
+# Exercise persisted source-delta discovery with original SQL and its backing columns.
+statement ok
+UPDATE openivm_views
+SET sql_string = replace('SELECT l.a, CAST(r.x AS INT) AS g, CAST(r.x AS INT) * 10 AS g10, MIN(l.a) AS n,
+    COUNT(*) AS openivm_count_star, COUNT(r.a) AS openivm_match_count
+FROM @catalog@.main.guard_group_l l LEFT JOIN @catalog@.main.guard_group_r r ON l.a = r.a
+GROUP BY l.a, CAST(r.x AS INT)', '@catalog@', current_database()),
+    group_recompute_affected_mode = 'source_delta'
+WHERE view_sql_name = 'mv_guard_group';
+
+statement ok
+INSERT INTO guard_group_r VALUES (1, '9'), (2, '10'), (3, '11');
+UPDATE guard_group_r SET x = '12' WHERE a = 1 AND x = '9';
+DELETE FROM guard_group_r WHERE x IN ('7', '10', '11');
+
+statement ok
+PRAGMA refresh('mv_guard_group');
+
+query I
+SELECT COUNT(*) FROM ((FROM mv_guard_group EXCEPT ALL FROM q_guard_group)
+UNION ALL (FROM q_guard_group EXCEPT ALL FROM mv_guard_group));
+----
+0

@@ -350,6 +350,7 @@ public:
 			select.modifiers.clear();
 			select.groups = GroupByNode();
 		}
+		has_group_expressions |= !select.groups.group_expressions.empty();
 		idx_t pending_before = pending_markers.size();
 		idx_t before = rewrites;
 		if (select.from_table && !Rewrite(select.from_table, true)) {
@@ -390,6 +391,7 @@ public:
 		return select.from_table && NeedsRewrite(*select.from_table);
 	}
 
+	bool has_group_expressions = false;
 	bool has_filtering_join = false;
 	bool uses_mark_probe = false;
 	bool has_outer_join = false;
@@ -957,13 +959,13 @@ static bool CanGuardExpression(ClientContext &context, const ParsedExpression &e
 // Rows the rewrite adds were never evaluated by the view, so an expression over them may fail
 // (e.g. a cast of a value the view always filtered out). Rows of the view's old or new state
 // evaluate as before; TRY only turns failures on the added rows into NULL.
-static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression) {
+static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression> &expression, bool guard_groups) {
 	if (expression->IsScalar() && !expression->HasSubquery()) {
 		return false;
 	}
 	bool guarded = false;
 	auto guard_child = [&](unique_ptr<ParsedExpression> &child) {
-		guarded |= GuardExpression(context, child);
+		guarded |= GuardExpression(context, child, guard_groups);
 	};
 	auto expression_class = expression->GetExpressionClass();
 	bool may_fail = expression_class == ExpressionClass::FUNCTION ||
@@ -979,6 +981,11 @@ static bool GuardExpression(ClientContext &context, unique_ptr<ParsedExpression>
 	if (!may_fail) {
 		ParsedExpressionIterator::EnumerateChildren(*expression, guard_child);
 		return guarded;
+	}
+	if (guard_groups) {
+		// A group expression can also be a subtree of a larger SELECT expression.
+		// Guard both occurrences the same way so the binder can still match them.
+		ParsedExpressionIterator::EnumerateChildren(*expression, guard_child);
 	}
 	// Keep the output name; GROUP BY matches select-list expressions regardless of alias.
 	auto name = expression->GetName();
@@ -1062,7 +1069,7 @@ static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &vari
 		bool exempt = !widens && rewriter.rewrites == 0 && rewriter.null_extended_conditions.size() == 1;
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(root, [&](unique_ptr<ParsedExpression> &expression) {
 			if (!exempt || !rewriter.null_extended_conditions.count(expression.get())) {
-				guarded |= GuardExpression(context, expression);
+				guarded |= GuardExpression(context, expression, rewriter.has_group_expressions);
 			}
 		});
 		if (guarded && dialect == SqlDialect::SPARK) {
