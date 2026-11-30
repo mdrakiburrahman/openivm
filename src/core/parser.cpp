@@ -1,3 +1,7 @@
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
@@ -777,36 +781,23 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		view_name = SqlUtils::FullName(parts[0], parts[1], parts[2]);
 		auto &view = entry->Cast<ViewCatalogEntry>();
-		// The view binds its relations in its own catalog and schema first, as DuckDB does.
-		auto sql = QualifyRelations(view.query->ToString(), [&](const string &inner) -> string {
-			vector<string> inner_parts;
-			try {
-				inner_parts = SqlUtils::ParseQualifiedIdentifier(inner);
-			} catch (const ParserException &) {
-				return "";
-			}
-			vector<pair<string, string>> scopes;
-			if (inner_parts.size() == 1) {
-				scopes = {{parts[0], parts[1]}, {parts[0], DEFAULT_SCHEMA}};
-			} else if (inner_parts.size() == 2) {
-				scopes = {{parts[0], inner_parts[0]}};
-			}
-			for (auto &scope : scopes) {
-				QueryErrorContext inner_context;
-				auto found =
-				    Catalog::GetEntry(context,
-				                      SqlUtils::QualifyLookup(
-				                          EntryLookupInfo(CatalogType::TABLE_ENTRY,
-				                                          QualifiedName(Identifier(inner_parts.back())), inner_context),
-				                          Identifier(scope.first), Identifier(scope.second)),
-				                      OnEntryNotFound::RETURN_NULL);
-				if (found) {
-					return SqlUtils::FullName(found->ParentCatalog().GetName(), found->ParentSchema().name,
-					                          found->name);
-				}
-			}
-			return "";
-		});
+		// Resolve each relation the view reads as DuckDB binds the view: its catalog and schema first,
+		// then its catalog, then the session's search path (Binder::GetSearchPath for a view).
+		CatalogEntryRetriever retriever(context);
+		retriever.SetSearchPath(
+		    {CatalogSearchEntry(Identifier(view.ParentCatalog().GetName()), view.ParentSchema().name),
+		     CatalogSearchEntry(Identifier(view.ParentCatalog().GetName()), Identifier(INVALID_SCHEMA), true)});
+		auto sql = QualifyRelations(
+		    InlineCommonTableExpressions(view.query->ToString()), [&](const BaseTableRef &inner) -> string {
+			    QueryErrorContext inner_context;
+			    EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(inner.Table()), inner_context);
+			    auto found = retriever.GetEntry(
+			        EntryLookupInfo(lookup, Binder::BindTableName(retriever, inner.GetQualifiedName())),
+			        OnEntryNotFound::RETURN_NULL);
+			    return found ? SqlUtils::FullName(found->ParentCatalog().GetName(), found->ParentSchema().name,
+			                                      found->name)
+			                 : "";
+		    });
 		if (!view.aliases.empty()) {
 			vector<string> aliases;
 			for (auto &alias : view.aliases) {

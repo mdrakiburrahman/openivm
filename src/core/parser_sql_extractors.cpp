@@ -16,6 +16,8 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/common_table_expression_info.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 
 namespace duckdb {
@@ -838,7 +840,101 @@ bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
 	return true;
 }
 
-string QualifyRelations(const string &select_sql, const std::function<string(const string &relation)> &qualify) {
+// Replaces each reference to a CTE with the CTE's query, as a subquery under the reference's name.
+// A CTE is visible to the query and to later CTEs, not to its own body; inner WITHs shadow outer ones.
+struct CteInliner {
+	using Scope = case_insensitive_map_t<reference<CommonTableExpressionInfo>>;
+	bool supported = true;
+
+	void Inline(QueryNode &node, Scope scope) {
+		for (auto &entry : node.cte_map.map) {
+			auto &info = *entry.second;
+			if (!info.query_node || info.query_node->type == QueryNodeType::RECURSIVE_CTE_NODE ||
+			    !info.key_targets.empty() || !info.payload_aggregates.empty()) {
+				supported = false;
+				return;
+			}
+			Inline(*info.query_node, scope);
+			scope.erase(entry.first.GetIdentifierName());
+			scope.emplace(entry.first.GetIdentifierName(), info);
+		}
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				Inline(*child, scope);
+			}
+		} else if (node.type == QueryNodeType::SELECT_NODE) {
+			Inline(node.Cast<SelectNode>().from_table, scope);
+		} else {
+			supported = false;
+			return;
+		}
+		ForEachNodeExpression(node, [&](ParsedExpression &expression) { Inline(expression, scope); });
+		node.cte_map.map.clear();
+	}
+
+	void Inline(ParsedExpression &expression, const Scope &scope) {
+		ParsedExpressionIterator::VisitExpressionClassMutable(
+		    expression, ExpressionClass::SUBQUERY,
+		    [&](ParsedExpression &subquery) { Inline(*subquery.Cast<SubqueryExpression>().Subquery()->node, scope); });
+	}
+
+	void Inline(unique_ptr<TableRef> &ref, const Scope &scope) {
+		if (ref->type == TableReferenceType::JOIN) {
+			auto &join = ref->Cast<JoinRef>();
+			Inline(join.left, scope);
+			Inline(join.right, scope);
+			if (join.condition) {
+				Inline(*join.condition, scope);
+			}
+			return;
+		}
+		if (ref->type == TableReferenceType::SUBQUERY) {
+			Inline(*ref->Cast<SubqueryRef>().subquery->node, scope);
+			return;
+		}
+		if (ref->type == TableReferenceType::TABLE_FUNCTION) {
+			auto &function = ref->Cast<TableFunctionRef>();
+			if (function.function) {
+				Inline(*function.function, scope);
+			}
+			return;
+		}
+		if (ref->type != TableReferenceType::BASE_TABLE) {
+			return;
+		}
+		auto &base = ref->Cast<BaseTableRef>();
+		auto entry = scope.find(base.Table().GetIdentifierName());
+		if (!base.GetQualifiedName().Catalog().empty() || !base.GetQualifiedName().Schema().empty() ||
+		    entry == scope.end()) {
+			return;
+		}
+		auto &info = entry->second.get();
+		auto query = make_uniq<SelectStatement>();
+		query->node = info.query_node->Copy();
+		auto inlined = make_uniq<SubqueryRef>(std::move(query), base.alias.empty() ? base.Table() : base.alias);
+		inlined->column_name_alias = info.aliases;
+		for (idx_t i = 0; i < base.column_name_alias.size(); i++) {
+			if (i < inlined->column_name_alias.size()) {
+				inlined->column_name_alias[i] = base.column_name_alias[i];
+			} else {
+				inlined->column_name_alias.push_back(base.column_name_alias[i]);
+			}
+		}
+		ref = std::move(inlined);
+	}
+};
+
+string InlineCommonTableExpressions(const string &select_sql) {
+	auto statement = SqlUtils::TryParseSelect(select_sql);
+	if (!statement) {
+		return select_sql;
+	}
+	CteInliner inliner;
+	inliner.Inline(*statement->node, {});
+	return inliner.supported ? statement->ToString() : select_sql;
+}
+
+string QualifyRelations(const string &select_sql, const std::function<string(const BaseTableRef &relation)> &qualify) {
 	auto statement = SqlUtils::TryParseSelect(select_sql);
 	if (!statement) {
 		return select_sql;
@@ -871,8 +967,7 @@ string QualifyRelations(const string &select_sql, const std::function<string(con
 			    (cte_names.count(table.Table().GetIdentifierName()) && table.ToString().find('.') == string::npos)) {
 				return;
 			}
-			table.at_clause.reset();
-			auto qualified = qualify(table.ToString());
+			auto qualified = qualify(table);
 			vector<string> parts;
 			try {
 				parts = qualified.empty() ? vector<string>() : SqlUtils::ParseQualifiedIdentifier(qualified);

@@ -15,6 +15,9 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
@@ -1377,6 +1380,30 @@ static bool CollectSemiAntiLeaves(unique_ptr<TableRef> &slot, vector<SemiAntiLea
 	}
 	case TableReferenceType::EMPTY_FROM:
 		return true;
+	case TableReferenceType::EXPRESSION_LIST: {
+		// A VALUES list is a constant relation; it has no delta.
+		vector<SemiAntiLeafSlot> inner;
+		for (auto &row : slot->Cast<ExpressionListRef>().values) {
+			for (auto &value : row) {
+				if (!CollectSemiAntiLeaves(*value, inner) || !inner.empty()) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+	case TableReferenceType::TABLE_FUNCTION: {
+		// A series of constants (range, generate_series, unnest of constants) has no delta either.
+		auto &function = slot->Cast<TableFunctionRef>();
+		if (!function.function || function.function->GetExpressionType() != ExpressionType::FUNCTION ||
+		    function.subquery) {
+			return false;
+		}
+		auto &call = function.function->Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(call.FunctionName().GetIdentifierName());
+		return call.GetQualifiedName().Catalog().empty() && call.GetQualifiedName().Schema().empty() &&
+		       (name == "range" || name == "generate_series" || name == "unnest") && !call.HasSubquery();
+	}
 	case TableReferenceType::JOIN: {
 		auto &join = slot->Cast<JoinRef>();
 		bool supported = join.ref_type == JoinRefType::REGULAR || join.ref_type == JoinRefType::CROSS ||

@@ -1582,3 +1582,219 @@ SELECT (SELECT count(*) FROM openivm_delta_cl_t), (SELECT count(*) FROM openivm_
 0	0
 
 endloop
+
+# A plain view reads exactly the relations DuckDB binds for it in the creating session: its own
+# catalog and schema, then its catalog, then the session's search path.
+statement ok
+ATTACH ':memory:' AS g225_db;
+
+statement ok
+CREATE SCHEMA g225_db.s2;
+
+statement ok
+CREATE TABLE g225_db.main.g225_t (id INT, x INT);
+
+statement ok
+CREATE TABLE memory.main.g225_t (id INT, x INT);
+
+statement ok
+CREATE TABLE g225_db.main.g225_w (id INT, x INT);
+
+statement ok
+CREATE TABLE memory.main.g225_w (id INT, x INT);
+
+statement ok
+CREATE TABLE g225_b (id INT);
+
+statement ok
+INSERT INTO g225_db.main.g225_t VALUES (1, 1), (2, 2);
+
+statement ok
+INSERT INTO memory.main.g225_t VALUES (1, 100), (2, 200);
+
+statement ok
+INSERT INTO g225_db.main.g225_w VALUES (1, 1), (2, 2);
+
+statement ok
+INSERT INTO memory.main.g225_w VALUES (1, 100), (2, 200);
+
+statement ok
+INSERT INTO g225_b VALUES (1), (2), (3);
+
+statement ok
+USE g225_db.s2;
+
+statement ok
+CREATE VIEW g225_db.s2.g225_v AS SELECT id, x FROM g225_t;
+
+statement ok
+USE memory.main;
+
+statement ok
+CREATE MATERIALIZED VIEW memory.main.g225_fallback AS
+    SELECT v.id, v.x FROM g225_db.s2.g225_v v WHERE v.id IN (SELECT id FROM memory.main.g225_b);
+
+statement ok
+CREATE SCHEMA g225_s;
+
+statement ok
+SET search_path = 'g225_db.main,memory.main';
+
+statement ok
+CREATE VIEW memory.g225_s.g225_sv AS SELECT id, x FROM g225_w;
+
+statement ok
+CREATE MATERIALIZED VIEW memory.main.g225_search_path AS
+    SELECT v.id, v.x FROM memory.g225_s.g225_sv v WHERE v.id IN (SELECT id FROM memory.main.g225_b);
+
+statement ok
+RESET search_path;
+
+statement ok
+CREATE VIEW expected_g225_fallback AS
+    SELECT v.id, v.x FROM g225_db.s2.g225_v v WHERE v.id IN (SELECT id FROM memory.main.g225_b);
+
+statement ok
+CREATE VIEW expected_g225_search_path AS
+    SELECT w.id, w.x FROM g225_db.main.g225_w w WHERE w.id IN (SELECT id FROM memory.main.g225_b);
+
+# A view with CTEs (shadowing a table, reading an earlier CTE, with column aliases) or table functions.
+statement ok
+CREATE TABLE g225_a (id INT, x INT);
+
+statement ok
+INSERT INTO g225_a SELECT i, i FROM range(8) r(i);
+
+statement ok
+CREATE VIEW g225_cte AS WITH q AS (SELECT id, x FROM g225_a WHERE x > 0) SELECT id, x FROM q;
+
+statement ok
+CREATE VIEW g225_cte_shadow AS
+    WITH g225_a AS (SELECT id, x * 10 AS x FROM memory.main.g225_a),
+         r(rid, rx) AS (SELECT id, x + 1 FROM g225_a)
+    SELECT rid AS id, rx AS x FROM r;
+
+statement ok
+CREATE VIEW g225_tf_join AS SELECT t.id, t.x FROM g225_a t JOIN range(5) r(i) ON t.id = r.i;
+
+statement ok
+CREATE VIEW g225_tf AS SELECT range::INT AS id FROM range(4);
+
+statement ok
+CREATE VIEW g225_values AS SELECT id FROM (VALUES (1), (3), (5)) v(id);
+
+statement ok
+CREATE MATERIALIZED VIEW g225_mv_cte AS SELECT v.id, v.x FROM g225_cte v WHERE v.id IN (SELECT id FROM g225_b);
+
+statement ok
+CREATE VIEW expected_g225_mv_cte AS SELECT v.id, v.x FROM g225_cte v WHERE v.id IN (SELECT id FROM g225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW g225_mv_cte_shadow AS
+    SELECT v.id, v.x FROM g225_cte_shadow v WHERE NOT EXISTS (SELECT 1 FROM g225_b b WHERE b.id = v.id);
+
+statement ok
+CREATE VIEW expected_g225_mv_cte_shadow AS
+    SELECT v.id, v.x FROM g225_cte_shadow v WHERE NOT EXISTS (SELECT 1 FROM g225_b b WHERE b.id = v.id);
+
+statement ok
+CREATE MATERIALIZED VIEW g225_mv_tf_join AS SELECT v.id, v.x FROM g225_tf_join v WHERE v.id IN (SELECT id FROM g225_b);
+
+statement ok
+CREATE VIEW expected_g225_mv_tf_join AS SELECT v.id, v.x FROM g225_tf_join v WHERE v.id IN (SELECT id FROM g225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW g225_mv_tf AS SELECT v.id FROM g225_tf v WHERE v.id IN (SELECT id FROM g225_b);
+
+statement ok
+CREATE VIEW expected_g225_mv_tf AS SELECT v.id FROM g225_tf v WHERE v.id IN (SELECT id FROM g225_b);
+
+statement ok
+CREATE MATERIALIZED VIEW g225_mv_tf_right AS SELECT id, x FROM g225_a WHERE id NOT IN (SELECT id FROM g225_tf);
+
+statement ok
+CREATE VIEW expected_g225_mv_tf_right AS SELECT id, x FROM g225_a WHERE id NOT IN (SELECT id FROM g225_tf);
+
+statement ok
+CREATE MATERIALIZED VIEW g225_mv_values AS SELECT v.id FROM g225_values v WHERE NOT EXISTS (SELECT 1 FROM g225_b b WHERE b.id = v.id);
+
+statement ok
+CREATE VIEW expected_g225_mv_values AS SELECT v.id FROM g225_values v WHERE NOT EXISTS (SELECT 1 FROM g225_b b WHERE b.id = v.id);
+
+# A VALUES relation under NOT EXISTS is maintained by group recompute (6), as on main, with or without a view.
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name LIKE 'g225_%' ORDER BY 1;
+----
+g225_fallback	9
+g225_mv_cte	9
+g225_mv_cte_shadow	9
+g225_mv_tf	9
+g225_mv_tf_join	9
+g225_mv_tf_right	9
+g225_mv_values	6
+g225_search_path	9
+
+foreach mv g225_fallback g225_search_path g225_mv_cte g225_mv_cte_shadow g225_mv_tf_join g225_mv_tf g225_mv_tf_right g225_mv_values
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+loop round 0 3
+
+# Round 0 changes the viewed tables, 1 the subquery table, 2 all of them; the same-named tables
+# the views must not read change too.
+statement ok
+INSERT INTO g225_db.main.g225_t SELECT 1, 11 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+UPDATE g225_db.main.g225_t SET x = x + 5 WHERE id = 2 AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO memory.main.g225_t SELECT 3, 300 WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO g225_db.main.g225_w SELECT 3, 33 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+DELETE FROM g225_db.main.g225_w WHERE id = 1 AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO memory.main.g225_w SELECT 1, 111 WHERE {round} IN (0, 2);
+
+statement ok
+INSERT INTO g225_a SELECT 2, 2 + {round} WHERE {round} IN (0, 2);
+
+statement ok
+DELETE FROM g225_a WHERE id = 3 + {round} AND {round} IN (0, 2);
+
+statement ok
+UPDATE g225_a SET x = x - 1 WHERE id = 1 AND {round} IN (0, 2);
+
+statement ok
+INSERT INTO g225_b SELECT 4 + {round} WHERE {round} IN (1, 2);
+
+statement ok
+DELETE FROM g225_b WHERE id = 1 + {round} AND {round} IN (1, 2);
+
+statement ok
+INSERT INTO g225_b SELECT 2 WHERE {round} = 1;
+
+foreach mv g225_fallback g225_search_path g225_mv_cte g225_mv_cte_shadow g225_mv_tf_join g225_mv_tf g225_mv_tf_right g225_mv_values
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv}));
+----
+0
+
+endloop
+
+endloop
