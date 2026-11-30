@@ -1385,6 +1385,18 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		}
 		auto column = SqlUtils::QuoteIdentifier(column_names[index]);
 		const auto &type = column_types[index];
+		if (native && SqlUtils::IsCollatedString(type, default_collation)) {
+			// Group, match and rank collated strings by their bytes alone. This keeps distinct spellings apart
+			// and avoids applying the collation to every row of the view while joining it.
+			auto binary = [](const string &value) {
+				return "(" + value + ") COLLATE \"binary\"";
+			};
+			net_columns.push_back(binary(column) + " AS " + column);
+			group_keys.push_back(binary(column));
+			row_keys.push_back(binary(column));
+			match_keys.push_back(binary("v." + column) + " IS NOT DISTINCT FROM " + binary("d." + column));
+			continue;
+		}
 		net_columns.push_back(column);
 		group_keys.push_back(column);
 		row_keys.push_back(column);

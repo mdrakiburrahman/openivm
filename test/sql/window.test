@@ -2339,7 +2339,7 @@ SELECT count(*) FROM (
 
 # A correlated EXISTS whose subquery table has an unrelated column named like the window
 # key. Scoping by that delta column (as main did) misses the partitions the subquery admits
-# or drops; the result diff keeps the view exact.
+# or drops; lineage follows the correlation column instead.
 statement ok
 CREATE TABLE exists_key_t (id INT, g INT, v INT);
 CREATE TABLE exists_key_d (k INT, g INT, w INT);
@@ -2368,3 +2368,54 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# Correlated EXISTS and NOT EXISTS windows scope by lineage traced through the decorrelated
+# subquery: the correlation equality names the subquery column whose changes matter,
+# whether or not it shares the window key's name.
+statement ok
+CREATE VIEW exists_named_expected AS
+    SELECT t.id, t.g, t.v, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM exists_key_t t WHERE EXISTS (SELECT 1 FROM exists_key_d d WHERE d.g = t.g);
+CREATE VIEW not_exists_key_expected AS
+    SELECT t.id, t.g, t.v, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM exists_key_t t WHERE NOT EXISTS (SELECT 1 FROM exists_key_d d WHERE d.k = t.g);
+CREATE MATERIALIZED VIEW exists_named_mv AS
+    SELECT t.id, t.g, t.v, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM exists_key_t t WHERE EXISTS (SELECT 1 FROM exists_key_d d WHERE d.g = t.g);
+CREATE MATERIALIZED VIEW not_exists_key_mv AS
+    SELECT t.id, t.g, t.v, row_number() OVER (PARTITION BY t.g ORDER BY t.v, t.id) AS rn
+    FROM exists_key_t t WHERE NOT EXISTS (SELECT 1 FROM exists_key_d d WHERE d.k = t.g);
+
+statement ok
+INSERT INTO exists_key_d VALUES (2, 2, 7), (NULL, 6, 8);
+UPDATE exists_key_d SET g = 1 WHERE k = 5;
+DELETE FROM exists_key_d WHERE k = 1;
+INSERT INTO exists_key_t VALUES (1002, 2, 3), (1003, 6, 4);
+DELETE FROM exists_key_t WHERE id IN (9, 1003);
+UPDATE exists_key_t SET g = 4 WHERE id = 11;
+
+foreach mv exists_key_mv exists_named_mv not_exists_key_mv
+
+query I
+SELECT bool_or(contains(sql, 'openivm_changed_partitions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
+FROM openivm_compile_with_facts('{mv}', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+endloop
+
+statement ok
+PRAGMA refresh('exists_key_mv');
+PRAGMA refresh('exists_named_mv');
+PRAGMA refresh('not_exists_key_mv');
+
+query III
+SELECT (SELECT count(*) FROM ((FROM exists_key_mv EXCEPT ALL FROM exists_key_expected)
+                              UNION ALL (FROM exists_key_expected EXCEPT ALL FROM exists_key_mv))),
+       (SELECT count(*) FROM ((FROM exists_named_mv EXCEPT ALL FROM exists_named_expected)
+                              UNION ALL (FROM exists_named_expected EXCEPT ALL FROM exists_named_mv))),
+       (SELECT count(*) FROM ((FROM not_exists_key_mv EXCEPT ALL FROM not_exists_key_expected)
+                              UNION ALL (FROM not_exists_key_expected EXCEPT ALL FROM not_exists_key_mv)));
+----
+0	0	0

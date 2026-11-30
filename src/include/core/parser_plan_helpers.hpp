@@ -108,6 +108,9 @@ struct CreateMVPlanFacts {
 };
 
 void PreserveBinaryCollationsForSerialization(LogicalOperator &plan);
+// ` REPLACE (...)` for a star projection over a DuckLake table that re-applies the collations
+// DuckLake storage drops, at any nesting depth; empty when no output is collated.
+string DuckLakeCollatedOutputsSQL(const vector<string> &column_names, const vector<LogicalType> &column_types);
 string DuckLakeInitialLoadQuery(string query, const vector<string> &column_names,
                                 const vector<LogicalType> &column_types);
 void StripPublicationModifiers(ClientContext &context, unique_ptr<LogicalOperator> &plan, vector<string> &output_names,

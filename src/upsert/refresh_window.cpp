@@ -498,11 +498,27 @@ struct WindowOutput {
 		return "";
 	}
 
-	vector<string> Identities(const string &prefix = "") const {
+	bool IsCollated(idx_t index) const {
+		return dialect == SqlDialect::DUCKDB && SqlUtils::IsCollatedString(column_types[index], default_collation);
+	}
+
+	// A column as compared in a row diff: collated strings compare their bytes.
+	string ComparedColumn(const string &prefix, const string &column) const {
+		auto value = prefix + SqlUtils::QuoteIdentifier(column);
+		for (idx_t i = 0; i < column_names.size(); i++) {
+			if (StringUtil::CIEquals(column_names[i], column) && IsCollated(i)) {
+				return "(" + value + ") COLLATE \"binary\"";
+			}
+		}
+		return value;
+	}
+
+	// skip_collated leaves out collated strings that ComparedColumn already compares by their bytes.
+	vector<string> Identities(const string &prefix = "", bool skip_collated = false) const {
 		D_ASSERT(column_names.size() == column_types.size());
 		vector<string> identities;
 		for (idx_t i = 0; i < column_names.size(); i++) {
-			if (IncrementalTableNames::IsInternalColumn(column_names[i])) {
+			if (IncrementalTableNames::IsInternalColumn(column_names[i]) || (skip_collated && IsCollated(i))) {
 				continue;
 			}
 			auto identity = SqlUtils::ComparisonIdentitySQL(prefix + SqlUtils::QuoteIdentifier(column_names[i]),
@@ -548,11 +564,14 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	string new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_recompute");
 	string changed_new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new");
 	string insert_columns = SqlUtils::JoinQuotedColumns(visible_columns);
-	string distinct_rows = "(" + SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_old") +
-	                       ") IS DISTINCT FROM (" +
-	                       SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new") + ")";
-	auto old_identities = output.Identities("openivm_old.");
-	auto new_identities = output.Identities("openivm_new.");
+	auto compared_columns = [&](const string &prefix) {
+		return StringUtil::Join(visible_columns, visible_columns.size(), ", ",
+		                        [&](const string &column) { return output.ComparedColumn(prefix, column); });
+	};
+	string distinct_rows =
+	    "(" + compared_columns("openivm_old.") + ") IS DISTINCT FROM (" + compared_columns("openivm_new.") + ")";
+	auto old_identities = output.Identities("openivm_old.", true);
+	auto new_identities = output.Identities("openivm_new.", true);
 	for (idx_t i = 0; i < old_identities.size(); i++) {
 		distinct_rows += " OR ((" + old_identities[i] + ") IS DISTINCT FROM (" + new_identities[i] + "))";
 	}

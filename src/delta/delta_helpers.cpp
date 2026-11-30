@@ -122,8 +122,10 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 		return nullptr;
 	}
 	if (SqlUtils::IsCollatedString(type, Settings::Get<DefaultCollationSetting>(context))) {
-		return optimizer.BindScalarFunction(Identifier("unhex"),
-		                                    optimizer.BindScalarFunction(Identifier("hex"), std::move(value)));
+		// The bytes under a binary collation, without copying the string through hex(). The no-op cast lets the
+		// rendered SQL carry COLLATE "binary" (see PreserveBinaryCollationsForSerialization).
+		return BoundCastExpression::CreateDefault(std::move(value), LogicalType::VARCHAR_COLLATION("binary"),
+		                                          DefaultCasts::NopCast);
 	}
 	if (SqlUtils::IsTextIdentityType(type)) {
 		// Grouped next to the value itself, so the text form only has to tell apart SQL-equal values.

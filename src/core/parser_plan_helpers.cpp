@@ -367,14 +367,99 @@ string DuckLakeInitialLoadQuery(string query, const vector<string> &column_names
 			continue;
 		}
 		auto column = SqlUtils::QuoteIdentifier(column_names[i]);
-		// The SQL type spelling omits collations, including in nested types.
-		// cast_to_type preserves the requested type even for a no-op cast.
+		// DuckLake storage rejects collated columns, so the initial load strips them: the
+		// type spelling carries no collation, and cast_to_type applies even a no-op cast.
+		// The user-facing view restores them (DuckLakeCollatedOutputsSQL).
 		replacements.push_back("system.main.cast_to_type(" + column + ", NULL::" + type.ToString() + ") AS " + column);
 	}
 	if (replacements.empty()) {
 		return query;
 	}
 	return "SELECT * REPLACE (" + StringUtil::Join(replacements, ", ") + ") FROM (" + query + ") openivm_initial";
+}
+
+static bool CarriesCollation(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty();
+}
+
+// A NULL whose type carries the collations of `type`, to type a cast_to_type target.
+static string CollatedNullSQL(const LogicalType &type) {
+	if (!TypeVisitor::Contains(type, CarriesCollation)) {
+		return "NULL::" + type.ToString();
+	}
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return "(NULL::VARCHAR) COLLATE " + KeywordHelper::WriteQuotedAndEscaped(StringType::GetCollation(type), '"');
+	case LogicalTypeId::LIST:
+		return "system.main.list_value(" + CollatedNullSQL(ListType::GetChildType(type)) + ")";
+	case LogicalTypeId::STRUCT: {
+		const auto &fields = StructType::GetChildTypes(type);
+		const bool unnamed = StructType::IsUnnamed(type);
+		vector<string> parts;
+		for (auto &field : fields) {
+			auto child = CollatedNullSQL(field.second);
+			parts.push_back(unnamed ? child : SqlUtils::QuoteIdentifier(field.first) + " := " + child);
+		}
+		return string(unnamed ? "row(" : "system.main.struct_pack(") + StringUtil::Join(parts, ", ") + ")";
+	}
+	default:
+		// No collated witness for this type; its stored form is kept.
+		return "NULL::" + type.ToString();
+	}
+}
+
+// `value` with the collations of `type` applied again, at any nesting depth. Arrays keep their
+// stored form: re-collating their elements would turn them into lists.
+static string RestoreCollationsSQL(const string &value, const LogicalType &type, idx_t depth) {
+	if (!TypeVisitor::Contains(type, CarriesCollation)) {
+		return value;
+	}
+	auto element = "openivm_element_" + to_string(depth);
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return "(" + value + ") COLLATE " + KeywordHelper::WriteQuotedAndEscaped(StringType::GetCollation(type), '"');
+	case LogicalTypeId::LIST:
+		// A lambda result drops collations, so type the list through a collated witness instead.
+		return "system.main.cast_to_type(" + value + ", " + CollatedNullSQL(type) + ")";
+	case LogicalTypeId::MAP:
+		return "system.main.map_from_entries(system.main.list_transform(system.main.map_entries(" + value +
+		       "), lambda " + element + ": {'key': " +
+		       RestoreCollationsSQL("system.main.struct_extract(" + element + ", 'key')", MapType::KeyType(type),
+		                            depth + 1) +
+		       ", 'value': " +
+		       RestoreCollationsSQL("system.main.struct_extract(" + element + ", 'value')", MapType::ValueType(type),
+		                            depth + 1) +
+		       "}))";
+	case LogicalTypeId::STRUCT: {
+		const auto &fields = StructType::GetChildTypes(type);
+		const bool unnamed = StructType::IsUnnamed(type);
+		vector<string> parts;
+		for (idx_t i = 0; i < fields.size(); i++) {
+			auto field = "system.main.struct_extract(" + value + ", " +
+			             (unnamed ? to_string(i + 1) : Value(fields[i].first).ToSQLString()) + ")";
+			auto restored = RestoreCollationsSQL(field, fields[i].second, depth + 1);
+			parts.push_back(unnamed ? restored : SqlUtils::QuoteIdentifier(fields[i].first) + " := " + restored);
+		}
+		// A NULL struct stays NULL rather than becoming a struct of NULL fields.
+		return "CASE WHEN (" + value + ") IS NULL THEN NULL ELSE " + (unnamed ? "row(" : "system.main.struct_pack(") +
+		       StringUtil::Join(parts, ", ") + ") END";
+	}
+	default:
+		return value;
+	}
+}
+
+string DuckLakeCollatedOutputsSQL(const vector<string> &column_names, const vector<LogicalType> &column_types) {
+	D_ASSERT(column_names.size() == column_types.size());
+	vector<string> replacements;
+	for (idx_t i = 0; i < column_names.size(); i++) {
+		if (!TypeVisitor::Contains(column_types[i], CarriesCollation)) {
+			continue;
+		}
+		auto column = SqlUtils::QuoteIdentifier(column_names[i]);
+		replacements.push_back(RestoreCollationsSQL(column, column_types[i], 0) + " AS " + column);
+	}
+	return replacements.empty() ? "" : " REPLACE (" + StringUtil::Join(replacements, ", ") + ")";
 }
 
 void StripPublicationModifiers(ClientContext &context, unique_ptr<LogicalOperator> &plan, vector<string> &output_names,
@@ -2207,9 +2292,12 @@ string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<s
 static BoundColumnRefExpression *NullableTrimLookupRef(Expression &expr, string &spec);
 
 // allow_seed_normalization also follows NULLIF(TRIM(col), '') projections (requires cast_type).
+// through_shared also follows CTE scans to their definition and the plain group keys of an aggregate, which carry
+// the values they read. Window lineage uses it to trace keys through decorrelated subqueries.
 static bool ResolveBindingToGetColumn(ColumnBinding binding, const CreateMVPlanFacts &facts, LogicalGet *&get,
                                       string &column, ProjectionIndex *base_column = nullptr,
-                                      string *cast_type = nullptr, bool allow_seed_normalization = false) {
+                                      string *cast_type = nullptr, bool allow_seed_normalization = false,
+                                      bool through_shared = false) {
 	auto next_ref = [&](Expression &expr) {
 		string projection_cast;
 		auto *next = GetColumnRefThroughCasts(&expr, cast_type ? &projection_cast : nullptr);
@@ -2222,12 +2310,49 @@ static bool ResolveBindingToGetColumn(ColumnBinding binding, const CreateMVPlanF
 		return next;
 	};
 	Expression *definition;
-	if (!ChaseProjectionBinding(binding, facts, BASE_BINDING_DEPTH, definition, next_ref) || definition) {
-		return false;
-	}
-	auto it = facts.gets_by_index.find(binding.table_index);
-	if (it == facts.gets_by_index.end()) {
-		return false;
+	auto it = facts.gets_by_index.end();
+	for (idx_t depth = 0;; depth++) {
+		if (depth >= BASE_BINDING_DEPTH ||
+		    !ChaseProjectionBinding(binding, facts, BASE_BINDING_DEPTH, definition, next_ref) || definition) {
+			return false;
+		}
+		it = facts.gets_by_index.find(binding.table_index);
+		if (it != facts.gets_by_index.end()) {
+			break;
+		}
+		if (!through_shared) {
+			return false;
+		}
+		auto cte_ref = facts.cte_refs_by_table_index.find(binding.table_index);
+		if (cte_ref != facts.cte_refs_by_table_index.end()) {
+			auto cte_def = facts.cte_defs_by_index.find(cte_ref->second->cte_index);
+			if (cte_def == facts.cte_defs_by_index.end()) {
+				return false;
+			}
+			auto outputs = cte_def->second->GetColumnBindings();
+			if (binding.column_index >= outputs.size()) {
+				return false;
+			}
+			binding = outputs[binding.column_index];
+			continue;
+		}
+		// Search every node: the DISTINCT that decorrelation adds is not among facts.aggregates.
+		LogicalAggregate *aggregate = nullptr;
+		for (const auto &node : facts.plan_nodes_post_order) {
+			if (node.plan_node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+			    node.plan_node->Cast<LogicalAggregate>().group_index == binding.table_index) {
+				aggregate = &node.plan_node->Cast<LogicalAggregate>();
+				break;
+			}
+		}
+		if (!aggregate || aggregate->grouping_sets.size() > 1 || binding.column_index >= aggregate->groups.size()) {
+			return false;
+		}
+		auto *group = next_ref(*aggregate->groups[binding.column_index]);
+		if (!group || group->Depth() != 0) {
+			return false;
+		}
+		binding = group->Binding();
 	}
 	get = it->second;
 	if (base_column) {
@@ -2308,11 +2433,11 @@ static BoundColumnRefExpression *NullableTrimLookupRef(Expression &expr, string 
 static bool ResolveBindingToOccurrenceRefWithCast(ColumnBinding binding, const CreateMVPlanFacts &facts,
                                                   OccurrenceColumnRef &out, string &cast_type,
                                                   const LogicalType &expression_type,
-                                                  bool allow_seed_normalization = false) {
+                                                  bool allow_seed_normalization = false, bool through_shared = false) {
 	LogicalGet *get = nullptr;
 	ProjectionIndex base_column;
-	if (!ResolveBindingToGetColumn(binding, facts, get, out.column, &base_column, &cast_type,
-	                               allow_seed_normalization) ||
+	if (!ResolveBindingToGetColumn(binding, facts, get, out.column, &base_column, &cast_type, allow_seed_normalization,
+	                               through_shared) ||
 	    !SetOccurrenceRef(*get, facts, out)) {
 		return false;
 	}
@@ -2751,15 +2876,15 @@ static void AddUniqueOccurrenceRef(vector<OccurrenceColumnRef> &refs, const Occu
 
 static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const CreateMVPlanFacts &facts,
                                                    vector<OccurrenceColumnRef> &out, int depth,
-                                                   bool direct_only = false) {
+                                                   bool direct_only = false, bool through_shared = false) {
 	if (depth >= 16) {
 		return false;
 	}
 	OccurrenceColumnRef direct_ref;
 	LogicalGet *get = nullptr;
 	string cast_type;
-	if (ResolveBindingToGetColumn(binding, facts, get, direct_ref.column, nullptr,
-	                              direct_only ? &cast_type : nullptr) &&
+	if (ResolveBindingToGetColumn(binding, facts, get, direct_ref.column, nullptr, direct_only ? &cast_type : nullptr,
+	                              false, through_shared) &&
 	    cast_type.empty() && SetOccurrenceRef(*get, facts, direct_ref)) {
 		AddUniqueOccurrenceRef(out, direct_ref);
 		return true;
@@ -2772,7 +2897,8 @@ static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const 
 		for (auto &child : setop->second->children) {
 			auto bindings = child->GetColumnBindings();
 			if (binding.column_index >= bindings.size() ||
-			    !ResolveBindingToOccurrenceRefsInternal(bindings[binding.column_index], facts, arms, depth + 1, true)) {
+			    !ResolveBindingToOccurrenceRefsInternal(bindings[binding.column_index], facts, arms, depth + 1, true,
+			                                            through_shared)) {
 				return false;
 			}
 		}
@@ -2793,7 +2919,7 @@ static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const 
 	if (direct_only) {
 		return expression.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 		       ResolveBindingToOccurrenceRefsInternal(expression.Cast<BoundColumnRefExpression>().Binding(), facts, out,
-		                                              depth + 1, true);
+		                                              depth + 1, true, through_shared);
 	}
 	vector<ColumnBinding> child_bindings;
 	CollectLeafColumnBindings(&expression, child_bindings);
@@ -2802,15 +2928,15 @@ static bool ResolveBindingToOccurrenceRefsInternal(ColumnBinding binding, const 
 		if (child_binding.table_index == binding.table_index && child_binding.column_index == binding.column_index) {
 			continue;
 		}
-		found |= ResolveBindingToOccurrenceRefsInternal(child_binding, facts, out, depth + 1);
+		found |= ResolveBindingToOccurrenceRefsInternal(child_binding, facts, out, depth + 1, false, through_shared);
 	}
 	return found;
 }
 
 static bool ResolveBindingToOccurrenceRefs(ColumnBinding binding, const CreateMVPlanFacts &facts,
-                                           vector<OccurrenceColumnRef> &out) {
+                                           vector<OccurrenceColumnRef> &out, bool through_shared = false) {
 	out.clear();
-	return ResolveBindingToOccurrenceRefsInternal(binding, facts, out, 0);
+	return ResolveBindingToOccurrenceRefsInternal(binding, facts, out, 0, false, through_shared);
 }
 
 static bool IsDirectWindowKey(const Expression &key, const CreateMVPlanFacts &facts, bool integral_only = false);
@@ -2847,9 +2973,10 @@ static void CollectWindowConditionEdges(Expression &left_expr, Expression &right
 		return;
 	}
 	OccurrenceColumnRef left_ref, right_ref;
-	if (!ResolveBindingToOccurrenceRefWithCast(left->Binding(), facts, left_ref, left_cast, left->GetReturnType()) ||
+	if (!ResolveBindingToOccurrenceRefWithCast(left->Binding(), facts, left_ref, left_cast, left->GetReturnType(),
+	                                           false, true) ||
 	    !ResolveBindingToOccurrenceRefWithCast(right->Binding(), facts, right_ref, right_cast, right->GetReturnType(),
-	                                           allow_seed_normalization && join_type == JoinType::LEFT)) {
+	                                           allow_seed_normalization && join_type == JoinType::LEFT, true)) {
 		return;
 	}
 	if (join_type == JoinType::SEMI) {
@@ -2916,7 +3043,10 @@ static bool MarkFilteredDirectlyAbove(const LogicalComparisonJoin &join, const C
 	// Projections can carry the marker to the filter; no other operator may see it first.
 	const LogicalOperator *current = &join;
 	auto *parent = parent_of(*current);
-	while (parent && parent->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+	// A materialized CTE passes the rows of its body, its last child, through unchanged.
+	while (parent && (parent->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	                  (parent->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+	                   parent->children.back().get() == current))) {
 		current = parent;
 		parent = parent_of(*current);
 	}
@@ -3131,9 +3261,9 @@ struct WindowKeyEquality {
 		OccurrenceColumnRef first, last;
 		string left_cast, right_cast;
 		if (!ResolveBindingToOccurrenceRefWithCast(left.Cast<BoundColumnRefExpression>().Binding(), facts, first,
-		                                           left_cast, left.GetReturnType()) ||
+		                                           left_cast, left.GetReturnType(), false, true) ||
 		    !ResolveBindingToOccurrenceRefWithCast(right.Cast<BoundColumnRefExpression>().Binding(), facts, last,
-		                                           right_cast, right.GetReturnType()) ||
+		                                           right_cast, right.GetReturnType(), false, true) ||
 		    !left_cast.empty() || !right_cast.empty() || nullable_sources.count(OccurrenceKey(first))) {
 			return false;
 		}
@@ -3214,12 +3344,12 @@ static void CollectWindowPartitionRefs(LogicalWindow &window, const CreateMVPlan
 				OccurrenceColumnRef direct;
 				auto source_cast = partition_cast;
 				if (ResolveBindingToOccurrenceRefWithCast(column_ref->Binding(), facts, direct, source_cast,
-				                                          column_ref->GetReturnType())) {
+				                                          column_ref->GetReturnType(), false, true)) {
 					partition_cast = std::move(source_cast);
 					refs.push_back(std::move(direct));
 				}
 			}
-			if (refs.empty() && !ResolveBindingToOccurrenceRefs(column_ref->Binding(), facts, refs)) {
+			if (refs.empty() && !ResolveBindingToOccurrenceRefs(column_ref->Binding(), facts, refs, true)) {
 				continue;
 			}
 			for (auto &ref : refs) {
