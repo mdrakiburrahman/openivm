@@ -452,7 +452,8 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
                                                    const string &view_query_sql, const string &affected_keys_sql,
                                                    const vector<string> &partition_cols,
                                                    const vector<string> &order_cols, const vector<string> &column_names,
-                                                   RefreshPublicationScope *publication_scope) {
+                                                   RefreshPublicationScope *publication_scope,
+                                                   const RowIdentity &identity) {
 	vector<string> visible_columns;
 	for (auto &column : column_names) {
 		if (!IncrementalTableNames::IsInternalColumn(column)) {
@@ -477,9 +478,11 @@ static string BuildDuckLakeWindowRowDiffRefreshSQL(const string &view_name, cons
 	string new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_recompute");
 	string changed_new_columns = SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new");
 	string insert_columns = SqlUtils::JoinQuotedColumns(visible_columns);
+	// Rows that differ only by case under the view's collation differ too.
 	string distinct_rows = "(" + SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_old") +
 	                       ") IS DISTINCT FROM (" +
-	                       SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new") + ")";
+	                       SqlUtils::JoinQualifiedQuotedColumns(visible_columns, "openivm_new") + ")" +
+	                       identity.RowsDiffer(visible_columns, "openivm_old", "openivm_new");
 
 	// Retain both row images from the diff already required for maintenance.
 	// Publication can then apply the exact signed bag without comparing again.
@@ -578,7 +581,7 @@ static string BuildSingleSourceDuckLakeWindowRefresh(
     const vector<string> &partition_cols, const vector<string> &order_cols, const vector<string> &column_names,
     const string &data_table, const string &view_catalog_name, const string &view_schema_name,
     const string &attached_db_catalog_name, const string &attached_db_schema_name, const string &base_name,
-    RefreshPublicationScope *publication_scope) {
+    RefreshPublicationScope *publication_scope, const RowIdentity &identity) {
 	int64_t old_snap = metadata.GetLastSnapshotId(view_name, base_name);
 	auto loc = ResolveDuckLakeSourceLocation(con, view_name, base_name, view_catalog_name, view_schema_name,
 	                                         attached_db_catalog_name, attached_db_schema_name);
@@ -600,7 +603,7 @@ static string BuildSingleSourceDuckLakeWindowRefresh(
 	if (!order_cols.empty()) {
 		auto compact_diff =
 		    BuildDuckLakeWindowRowDiffRefreshSQL(view_name, data_table, view_query_sql, affected_keys, partition_cols,
-		                                         order_cols, column_names, publication_scope);
+		                                         order_cols, column_names, publication_scope, identity);
 		if (!compact_diff.empty()) {
 			return compact_diff;
 		}
@@ -617,7 +620,7 @@ static string BuildMultiSourceDuckLakeWindowRefresh(
     RefreshMetadata &metadata, Connection &con, const string &view_name, const string &view_query_sql,
     const vector<string> &delta_table_names, const vector<string> &partition_cols, const string &data_table,
     const string &view_catalog_name, const string &view_schema_name, const string &attached_db_catalog_name,
-    const string &attached_db_schema_name, RefreshPublicationScope *publication_scope) {
+    const string &attached_db_schema_name, RefreshPublicationScope *publication_scope, const RowIdentity &identity) {
 	string affected_keys;
 	string qtemp_affected = AffectedPartitionsTempTable(view_name);
 	if (BuildLineageDuckLakeAffectedKeysSQL(metadata, con, view_name, delta_table_names, partition_cols,
@@ -633,10 +636,12 @@ static string BuildMultiSourceDuckLakeWindowRefresh(
 	}
 
 	auto key_cols = SqlUtils::JoinQuotedColumns(PartitionOutputColumns(partition_cols));
-	string current_rows = "SELECT * FROM (" + view_query_sql + ") openivm_current_rows";
+	// Rows that differ only by case under the view's collation differ too.
+	auto diff_select = identity.DiffSelect(PartitionOutputColumns(partition_cols));
+	string current_rows = diff_select + " FROM (" + view_query_sql + ") openivm_current_rows";
 	// At refresh start the MV data table is the last committed result. Diffing against it
 	// avoids replaying every DuckLake source at its previous snapshot just to find changed partitions.
-	string old_rows = "SELECT * FROM " + data_table + " openivm_old_rows";
+	string old_rows = diff_select + " FROM " + data_table + " openivm_old_rows";
 	string changed_rows = "((" + current_rows + ") EXCEPT ALL (" + old_rows + ")) UNION ALL ((" + old_rows +
 	                      ") EXCEPT ALL (" + current_rows + "))";
 	string fallback_affected_keys = "SELECT DISTINCT " + key_cols + " FROM (" + changed_rows + ") openivm_changed_rows";
@@ -656,7 +661,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    const string &view_catalog_name, const string &view_schema_name,
                                    const string &attached_db_catalog_name, const string &attached_db_schema_name,
                                    bool cross_system, bool emit_cascade_delta, bool running_window_incremental,
-                                   bool *uses_running_suffix, RefreshPublicationScope *publication_scope) {
+                                   bool *uses_running_suffix, RefreshPublicationScope *publication_scope,
+                                   const RowIdentity &identity) {
 	if (uses_running_suffix) {
 		*uses_running_suffix = false;
 	}
@@ -672,11 +678,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			return BuildSingleSourceDuckLakeWindowRefresh(
 			    metadata, con, view_name, view_query_sql, partition_cols, order_cols, column_names, data_table,
 			    view_catalog_name, view_schema_name, attached_db_catalog_name, attached_db_schema_name,
-			    delta_table_names[0], publication_scope);
+			    delta_table_names[0], publication_scope, identity);
 		}
 		return BuildMultiSourceDuckLakeWindowRefresh(
 		    metadata, con, view_name, view_query_sql, delta_table_names, partition_cols, data_table, view_catalog_name,
-		    view_schema_name, attached_db_catalog_name, attached_db_schema_name, publication_scope);
+		    view_schema_name, attached_db_catalog_name, attached_db_schema_name, publication_scope, identity);
 	}
 	auto partition_delta_specs =
 	    BuildWindowPartitionDeltaSpecs(metadata, con, view_name, delta_table_names, partition_cols);

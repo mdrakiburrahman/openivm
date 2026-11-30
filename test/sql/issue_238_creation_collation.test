@@ -1851,3 +1851,128 @@ query III
 SELECT (FROM chk('fr_proj', 'fr_e')), (FROM chk('fr_full', 'fr_e')), (FROM chk('fr_down', 'fr_down_q'));
 ----
 0	0	0
+
+# Group-recompute views that find changed groups by diffing the recomputed rows against the stored ones
+# (current-diff mode: an aggregate FILTER over a join, an ASOF join) compare those rows byte for byte, so a
+# case-only change of a non-key output (here arg_max's string) recomputes its group.
+statement ok
+CREATE TABLE gt (id INT, k INT, name VARCHAR, v INT, j INT);
+
+statement ok
+CREATE TABLE gd (j INT, w INT);
+
+statement ok
+INSERT INTO gt VALUES (1, 1, 'bob', 10, 1), (2, 1, 'al', 5, 1), (3, 2, 'cy', 7, 2), (4, 2, 'Di', 9, 2), (5, 3, 'ed', 1, 1);
+
+statement ok
+INSERT INTO gd VALUES (1, 100), (2, 200);
+
+statement ok
+CREATE VIEW g_cd_q AS SELECT gt.k, arg_max(gt.name, gt.v) FILTER (WHERE gt.v > 0) AS nm, count(*) AS c FROM gt JOIN gd ON gt.j = gd.j GROUP BY gt.k;
+
+statement ok
+CREATE VIEW g_asof_q AS SELECT gt.k, arg_max(gt.name, gt.v) AS nm, count(*) AS c FROM gt ASOF JOIN gd ON gt.j >= gd.j GROUP BY gt.k;
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW g_cd AS SELECT gt.k, arg_max(gt.name, gt.v) FILTER (WHERE gt.v > 0) AS nm, count(*) AS c FROM gt JOIN gd ON gt.j = gd.j GROUP BY gt.k;
+
+statement ok
+CREATE MATERIALIZED VIEW g_asof AS SELECT gt.k, arg_max(gt.name, gt.v) AS nm, count(*) AS c FROM gt ASOF JOIN gd ON gt.j >= gd.j GROUP BY gt.k;
+
+statement ok
+RESET default_collation;
+
+query TIT
+SELECT view_sql_name, type, group_recompute_affected_mode FROM openivm_views
+WHERE view_sql_name IN ('g_cd', 'g_asof') ORDER BY 1;
+----
+g_asof	6	current_diff
+g_cd	6	current_diff
+
+statement ok
+SET default_collation = '';
+
+statement ok
+UPDATE gt SET name = 'BOB' WHERE id = 1;
+
+statement ok
+UPDATE gt SET name = 'di' WHERE id = 4;
+
+statement ok
+INSERT INTO gt VALUES (6, 3, 'zz', 0, 1);
+
+statement ok
+DELETE FROM gt WHERE id = 6;
+
+statement ok
+UPDATE gt SET v = 2 WHERE id = 5;
+
+statement ok
+INSERT INTO gd VALUES (3, 300);
+
+statement ok
+PRAGMA refresh('g_cd');
+
+statement ok
+PRAGMA refresh('g_asof');
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE g_cd_e AS FROM g_cd_q;
+
+statement ok
+CREATE OR REPLACE TABLE g_asof_e AS FROM g_asof_q;
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('g_cd', 'g_cd_e')), (FROM chk('g_asof', 'g_asof_e'));
+----
+0	0
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+UPDATE gt SET name = 'Bob' WHERE id = 1;
+
+statement ok
+UPDATE gt SET name = 'CY', v = 20 WHERE id = 3;
+
+statement ok
+INSERT INTO gt VALUES (7, 4, 'fe', 3, 3);
+
+statement ok
+UPDATE gt SET name = 'FE' WHERE id = 7;
+
+statement ok
+DELETE FROM gt WHERE id = 2;
+
+statement ok
+PRAGMA refresh('g_cd');
+
+statement ok
+PRAGMA refresh('g_asof');
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE OR REPLACE TABLE g_cd_e AS FROM g_cd_q;
+
+statement ok
+CREATE OR REPLACE TABLE g_asof_e AS FROM g_asof_q;
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('g_cd', 'g_cd_e')), (FROM chk('g_asof', 'g_asof_e'));
+----
+0	0

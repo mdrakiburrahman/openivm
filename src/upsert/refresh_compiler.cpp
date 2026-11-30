@@ -235,13 +235,15 @@ static string BuildAffectedGroupCascadeSQL(const string &view_name, const string
 
 static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const string &data_table,
                                                 const string &view_query_sql, const vector<string> &group_columns,
-                                                const string &catalog_prefix = "", bool emit_cascade_delta = false) {
+                                                const RowIdentity &identity, const string &catalog_prefix = "",
+                                                bool emit_cascade_delta = false) {
 	string current_temp = SqlUtils::QuoteIdentifier("openivm_current_" + view_name);
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
-	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) +
-	                        "\nFROM (\n  (SELECT * FROM " + current_temp + " EXCEPT ALL SELECT * FROM " + data_table +
-	                        ")\n  UNION ALL\n  (SELECT * FROM " + data_table + " EXCEPT ALL SELECT * FROM " +
-	                        current_temp + ")\n) openivm_changed";
+	// A group whose stored row differs only by case under the view's collation has still changed.
+	string rows = identity.DiffSelect(group_columns) + " FROM ";
+	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) + "\nFROM (\n  (" + rows +
+	                        current_temp + " EXCEPT ALL " + rows + data_table + ")\n  UNION ALL\n  (" + rows +
+	                        data_table + " EXCEPT ALL " + rows + current_temp + ")\n) openivm_changed";
 	string current_rows = "SELECT * FROM " + current_temp;
 	string sql = "CREATE OR REPLACE TEMP TABLE " + current_temp + " AS\n" + view_query_sql + ";\n\n";
 	if (emit_cascade_delta) {
@@ -807,7 +809,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			return CompileGroupRecompute(*options.cascade_context, view_name, options.view_query_sql,
 			                             options.group_column_names, *options.cascade_delta_specs,
 			                             options.catalog_prefix,
-			                             /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA);
+			                             /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "", "",
+			                             true, options.row_identity);
 		}
 		// Group-recompute strategy: delete affected groups, re-insert from original query.
 		// Always triggered by non-summable columns (LIST aggregates, VARCHAR literals,
@@ -820,7 +823,9 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] using current-diff "
 			                    "affected keys for '%s'\n",
 			                    view_name.c_str());
-			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, options.view_query_sql, keys) + sign_fixup;
+			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, options.view_query_sql, keys,
+			                                         options.row_identity) +
+			       sign_fixup;
 		}
 		string keys_tuple = SqlUtils::JoinQuotedColumns(keys);
 		string match_delete = SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_tgt.");
@@ -1469,7 +1474,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const vector<GroupRecomputeDeltaSpec> &delta_table_specs, const string &catalog_prefix,
                              bool emit_cascade_delta, GroupRecomputeAffectedMode affected_mode,
                              const string &additional_affected_groups, const string &affected_query_sql,
-                             bool has_source_deletes) {
+                             bool has_source_deletes, const RowIdentity &identity) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
@@ -1487,14 +1492,14 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	    ShouldUseCurrentDiffGroupRecompute(view_query_sql, delta_table_specs)) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected "
 		                    "keys for large affected query\n");
-		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, catalog_prefix,
-		                                         emit_cascade_delta);
+		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, identity,
+		                                         catalog_prefix, emit_cascade_delta);
 	}
 	if (affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected "
 		                    "keys from model metadata\n");
-		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, catalog_prefix,
-		                                         emit_cascade_delta);
+		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, identity,
+		                                         catalog_prefix, emit_cascade_delta);
 	}
 	string affected_view_query_sql = affected_query_sql.empty() ? view_query_sql : affected_query_sql;
 	if (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER &&
@@ -1502,8 +1507,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected "
 		                    "keys; aggregate filter relaxation "
 		                    "was ambiguous\n");
-		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, catalog_prefix,
-		                                         emit_cascade_delta);
+		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, identity,
+		                                         catalog_prefix, emit_cascade_delta);
 	}
 
 	const bool include_deleted_join_rows =

@@ -190,6 +190,9 @@ struct RowIdentity {
 	// The collation the program executes under; empty is binary.
 	string collation;
 	SqlDialect dialect = SqlDialect::DUCKDB;
+	// The view's stored columns and their types, for statements that diff whole stored rows (SelectKeys/RowsDiffer).
+	vector<string> columns;
+	vector<LogicalType> types;
 	// The byte-wise key of `value`, or empty when SQL equality already compares bytes (and in other dialects, whose
 	// string equality is byte-wise).
 	string KeySQL(const string &value, const LogicalType &type) const;
@@ -197,6 +200,15 @@ struct RowIdentity {
 	string GroupKeys(const vector<string> &columns, const vector<LogicalType> &types, const string &prefix = "") const;
 	// ", key AS openivm_identity_<i>" per column that needs one, for set operations (EXCEPT ALL) over whole rows.
 	string SelectKeys(const vector<string> &columns, const vector<LogicalType> &types) const;
+	string SelectKeys() const {
+		return SelectKeys(columns, types);
+	}
+	// "SELECT *" for a whole-row diff (EXCEPT ALL) that only finds changed `keys`: each other stored column that needs
+	// one is replaced by its key, which compares bytes no slower than the collation; each key column that needs one
+	// gets its key appended, so the keys themselves keep the view's collation for the matching that follows.
+	string DiffSelect(const vector<string> &keys) const;
+	// " OR key(left.col) IS DISTINCT FROM key(right.col)" for each of the stored columns in `present` that needs one.
+	string RowsDiffer(const vector<string> &present, const string &left, const string &right) const;
 	// " AND key(left.col) IS NOT DISTINCT FROM key(right.col)" per column that needs one.
 	string Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
 	             const string &right) const;

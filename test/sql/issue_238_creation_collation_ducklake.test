@@ -153,3 +153,103 @@ query II
 SELECT (FROM chk('dl.n_proj', 'q_proj')), (FROM chk('dl.n_lj', 'q_lj'));
 ----
 0	0
+
+# Window views over DuckLake compare old and recomputed rows to find what changed: the single-source compact row
+# diff, and the multi-source view diff used when partition lineage is unavailable (here a join on an expression).
+# Both compare rows byte for byte, so a case-only change of a non-key column is applied.
+statement ok
+CREATE TABLE dl.wt (id INT, k INT, name VARCHAR, j INT);
+
+statement ok
+CREATE TABLE dl.wd (j INT, lbl VARCHAR);
+
+statement ok
+INSERT INTO dl.wt VALUES (1, 1, 'bob', 1), (2, 1, 'al', 1), (3, 2, 'cy', 2), (4, 2, 'Di', 2), (5, 3, 'ed', 1);
+
+statement ok
+INSERT INTO dl.wd VALUES (1, 'x'), (2, 'y');
+
+statement ok
+CREATE VIEW q_w1 AS SELECT id, k, name, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+CREATE VIEW q_w2 AS SELECT t.id, t.k, t.name, d.lbl, row_number() OVER (PARTITION BY t.k ORDER BY t.id) AS rn
+    FROM dl.wt t JOIN dl.wd d ON t.j = d.j + 0;
+
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_w1 AS SELECT id, k, name, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.wt;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.n_w2 AS SELECT t.id, t.k, t.name, d.lbl, row_number() OVER (PARTITION BY t.k ORDER BY t.id) AS rn
+    FROM dl.wt t JOIN dl.wd d ON t.j = d.j + 0;
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_w1', 'q_w1')), (FROM chk('dl.n_w2', 'q_w2'));
+----
+0	0
+
+# Refreshed under the binary default.
+statement ok
+UPDATE dl.wt SET name = 'BOB' WHERE id = 1;
+
+statement ok
+UPDATE dl.wt SET name = 'di' WHERE id = 4;
+
+statement ok
+UPDATE dl.wd SET lbl = 'Y' WHERE j = 2;
+
+statement ok
+INSERT INTO dl.wt VALUES (6, 3, 'zz', 1);
+
+statement ok
+DELETE FROM dl.wt WHERE id = 6;
+
+statement ok
+PRAGMA refresh('dl.n_w1');
+
+statement ok
+PRAGMA refresh('dl.n_w2');
+
+query II
+SELECT (FROM chk('dl.n_w1', 'q_w1')), (FROM chk('dl.n_w2', 'q_w2'));
+----
+0	0
+
+# Refreshed under NOCASE.
+statement ok
+SET default_collation = 'nocase';
+
+statement ok
+UPDATE dl.wt SET name = 'Al' WHERE id = 2;
+
+statement ok
+UPDATE dl.wd SET lbl = 'X' WHERE j = 1;
+
+statement ok
+INSERT INTO dl.wt VALUES (7, 2, 'gi', 2);
+
+statement ok
+UPDATE dl.wt SET name = 'GI' WHERE id = 7;
+
+statement ok
+DELETE FROM dl.wt WHERE id = 3;
+
+statement ok
+PRAGMA refresh('dl.n_w1');
+
+statement ok
+PRAGMA refresh('dl.n_w2');
+
+statement ok
+SET default_collation = '';
+
+query II
+SELECT (FROM chk('dl.n_w1', 'q_w1')), (FROM chk('dl.n_w2', 'q_w2'));
+----
+0	0

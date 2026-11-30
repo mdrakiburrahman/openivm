@@ -311,7 +311,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    const string &attached_db_catalog_name, const string &attached_db_schema_name,
                                    bool cross_system, bool emit_cascade_delta = false,
                                    bool running_window_incremental = false, bool *uses_running_suffix = nullptr,
-                                   RefreshPublicationScope *publication_scope = nullptr);
+                                   RefreshPublicationScope *publication_scope = nullptr,
+                                   const RowIdentity &identity = {});
 string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
                           const string &view_name, bool cross_system, const string &attached_db_catalog_name,
                           const string &attached_db_schema_name, string *out_pre_meta = nullptr,

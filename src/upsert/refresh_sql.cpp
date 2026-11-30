@@ -574,8 +574,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
 	// The collation the program executes under; row-identity statements compare strings byte-wise beyond it.
-	const RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context),
-	                                active_facts.target_dialect};
+	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), active_facts.target_dialect};
 	auto delta_metadata_tables = active_facts.target_dialect == SqlDialect::DUCKDB
 	                                 ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)
 	                                 : vector<string>();
@@ -1048,6 +1047,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			column_types.erase(column_types.begin() + offset);
 		}
 	}
+	row_identity.columns = column_names;
+	row_identity.types = column_types;
 	add_profile_step("generate_refresh_sql.column_metadata", column_metadata_start,
 	                 "columns=" + to_string(column_names.size()));
 
@@ -1170,6 +1171,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.render_derived_output = render_derived_output;
 		options.derived_output_expressions_complete = derived_output_info.complete;
 		options.column_types = column_types;
+		options.row_identity = row_identity;
 		options.dialect = active_facts.target_dialect;
 		return options;
 	};
@@ -1417,7 +1419,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    metadata, con, view_name, view_query_sql, delta_table_names, column_names, data_table, delta_ts_filter,
 		    internal_catalog_prefix, view_catalog_name, view_schema_name, attached_db_catalog_name,
 		    attached_db_schema_name, cross_system, emit_cascade_delta_for_recompute, running_window_incremental,
-		    &window_uses_suffix, publication_scope);
+		    &window_uses_suffix, publication_scope, row_identity);
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
@@ -1582,7 +1584,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		upsert_query = CompileGroupRecompute(*con.context, view_name, view_query_sql, group_cols, delta_specs,
 		                                     internal_catalog_prefix, emit_cascade_delta_for_recompute, affected_mode,
 		                                     unmatched_groups, metadata.GetGroupRecomputeAffectedQuery(view_name),
-		                                     has_source_deletes);
+		                                     has_source_deletes, row_identity);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: GROUP_RECOMPUTE "
 		                    "(%zu group cols, %zu sources, "
 		                    "affected_mode=%s)\n",
@@ -1668,8 +1670,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		auto rows = BuildSignedRowLists(column_names);
 		string snapshot = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 		// The diff compares whole rows: a case-only change under the view's collation is still a change.
-		string user_cols = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names)) +
-		                   row_identity.SelectKeys(column_names, column_types);
+		string user_cols =
+		    SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names)) + row_identity.SelectKeys();
 		pre_companion = "CREATE OR REPLACE TEMP TABLE " + snapshot + " AS SELECT * FROM " + data_table + ";\n";
 		post_companion = BuildDeltaResetSQL(delta_view_name, delta_ts_filter) + "INSERT INTO " + delta_view_name +
 		                 " (" + rows.columns + ") SELECT " + rows.old_rows + " FROM (SELECT " + user_cols + " FROM " +

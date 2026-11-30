@@ -128,6 +128,44 @@ string RowIdentity::SelectKeys(const vector<string> &columns, const vector<Logic
 	return keys;
 }
 
+string RowIdentity::DiffSelect(const vector<string> &keys) const {
+	D_ASSERT(columns.size() == types.size());
+	vector<string> replaced;
+	string appended;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		auto column = SqlUtils::QuoteIdentifier(columns[i]);
+		auto key = KeySQL(column, types[i]);
+		if (key.empty()) {
+			continue;
+		}
+		bool is_key = std::any_of(keys.begin(), keys.end(),
+		                          [&](const string &name) { return StringUtil::CIEquals(name, columns[i]); });
+		if (is_key) {
+			appended += ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+		} else {
+			replaced.push_back(key + " AS " + column);
+		}
+	}
+	return "SELECT *" + (replaced.empty() ? string() : " REPLACE (" + StringUtil::Join(replaced, ", ") + ")") +
+	       appended;
+}
+
+string RowIdentity::RowsDiffer(const vector<string> &present, const string &left, const string &right) const {
+	D_ASSERT(columns.size() == types.size());
+	string differ;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		if (std::find(present.begin(), present.end(), columns[i]) == present.end()) {
+			continue;
+		}
+		auto column = SqlUtils::QuoteIdentifier(columns[i]);
+		auto key = KeySQL(left + "." + column, types[i]);
+		if (!key.empty()) {
+			differ += " OR " + key + " IS DISTINCT FROM " + KeySQL(right + "." + column, types[i]);
+		}
+	}
+	return differ;
+}
+
 string RowIdentity::Match(const vector<string> &columns, const vector<LogicalType> &types, const string &left,
                           const string &right) const {
 	D_ASSERT(columns.size() == types.size());
