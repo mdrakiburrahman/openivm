@@ -994,3 +994,52 @@ SELECT count(*) FROM ((SELECT * FROM sph_dim_first_mv
         EXCEPT ALL SELECT * FROM sph_dim_first_mv));
 ----
 0
+
+# An empty shape is unknown, so it outranks UNCHANGED for the same table whatever order the facts are read in: the
+# table's delta terms stay in the program (aggregate: inclusion-exclusion; projection: N-term telescoping).
+statement ok
+CREATE TABLE sph_shape_a(id INT, k INT, v INT);
+
+statement ok
+CREATE TABLE sph_shape_b(id INT, k INT, v INT);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_shape_agg AS
+SELECT sph_shape_b.k, COUNT(*) AS n FROM sph_shape_a JOIN sph_shape_b ON sph_shape_a.k = sph_shape_b.id
+GROUP BY sph_shape_b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_shape_proj AS
+SELECT sph_shape_a.id, sph_shape_b.v FROM sph_shape_a JOIN sph_shape_b ON sph_shape_a.k = sph_shape_b.id;
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_agg',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"main.sph_shape_a":"","sph_shape_a":"UNCHANGED","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_agg',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_shape_a":"UNCHANGED","main.sph_shape_a":"","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_proj',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"main.sph_shape_a":"","sph_shape_a":"UNCHANGED","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_proj',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_shape_a":"UNCHANGED","main.sph_shape_a":"","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true

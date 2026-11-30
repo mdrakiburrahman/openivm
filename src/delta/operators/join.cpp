@@ -1267,11 +1267,14 @@ string FactDeltaShape(const openivm::CompileFacts &facts, TableCatalogEntry &tab
 	auto rank = [](const string &shape) {
 		return StringUtil::CIEquals(shape, "UNCHANGED") ? 1 : StringUtil::CIEquals(shape, "INSERT_ONLY") ? 2 : 3;
 	};
+	// An empty shape is unknown (rank 3) too, so a separate flag marks the first match.
 	string result;
+	bool found = false;
 	for (auto &entry : facts.delta_shape) {
-		if (SourceFactMatches(entry.first, table) && (result.empty() || rank(entry.second) > rank(result) ||
+		if (SourceFactMatches(entry.first, table) && (!found || rank(entry.second) > rank(result) ||
 		                                              (rank(entry.second) == rank(result) && entry.second > result))) {
 			result = entry.second;
+			found = true;
 		}
 	}
 	return result;

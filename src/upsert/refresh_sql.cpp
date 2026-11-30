@@ -398,8 +398,10 @@ static bool AmbiguousDeltaShapeSource(const string &key, const vector<RefreshMet
 		if (parts.size() == 2 && !StringUtil::CIEquals(parts.front(), source.schema_name)) {
 			continue;
 		}
-		auto name = BaseTableNameFromDeltaKey(
-		    RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name));
+		// Native metadata keys name the delta table; DuckLake ones name the source itself.
+		auto key_name = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
+		auto name =
+		    StringUtil::CIEquals(source.catalog_type, "ducklake") ? key_name : BaseTableNameFromDeltaKey(key_name);
 		if (!StringUtil::CIEquals(parts.back(), name)) {
 			continue;
 		}
