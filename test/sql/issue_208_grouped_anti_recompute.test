@@ -1002,6 +1002,449 @@ SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view})
 
 endloop
 
+# A SEMI/ANTI/MARK join under the null-supplying side of an outer join: its superset rows
+# would hide the null-extended rows, so the NULL group must still be replaced.
+statement ok
+CREATE TABLE np(id INT);
+
+statement ok
+CREATE TABLE na(id INT, v INT);
+
+statement ok
+CREATE TABLE nb(v INT);
+
+statement ok
+INSERT INTO np VALUES (1), (2);
+
+statement ok
+INSERT INTO na VALUES (1, 7);
+
+statement ok
+INSERT INTO nb VALUES (8);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_nl AS SELECT x.v, COUNT(*) AS n FROM np LEFT JOIN (SELECT * FROM na WHERE NOT EXISTS (SELECT 1 FROM nb WHERE nb.v = na.v)) x ON np.id = x.id GROUP BY x.v;
+
+statement ok
+CREATE VIEW q_nl AS SELECT x.v, COUNT(*) AS n FROM np LEFT JOIN (SELECT * FROM na WHERE NOT EXISTS (SELECT 1 FROM nb WHERE nb.v = na.v)) x ON np.id = x.id GROUP BY x.v;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_nl_in AS SELECT x.v, COUNT(*) AS n FROM np LEFT JOIN (SELECT * FROM na WHERE v NOT IN (SELECT v FROM nb)) x ON np.id = x.id GROUP BY x.v;
+
+statement ok
+CREATE VIEW q_nl_in AS SELECT x.v, COUNT(*) AS n FROM np LEFT JOIN (SELECT * FROM na WHERE v NOT IN (SELECT v FROM nb)) x ON np.id = x.id GROUP BY x.v;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_nl', 'mv_nl_in') ORDER BY 1;
+----
+mv_nl	6
+mv_nl_in	6
+
+# Review repro: move the only matching row onto a key the subquery excludes.
+statement ok
+UPDATE na SET id = 2, v = 8 WHERE id = 1;
+
+# refresh after moving a row into the excluded set
+foreach view nl nl_in
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO nb VALUES (5), (7);
+
+statement ok
+DELETE FROM nb WHERE v = 8;
+
+statement ok
+INSERT INTO np VALUES (3), (4);
+
+statement ok
+INSERT INTO na VALUES (1, 7), (4, 5), (3, 9);
+
+statement ok
+UPDATE na SET v = 5 WHERE id = 2;
+
+# refresh after a mixed batch on both sides of the outer join
+foreach view nl nl_in
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# Joined inputs filtered by an aggregate subquery: deleting both rows of a joined tuple in
+# one batch must still replace its group, although deleted rows cannot widen the aggregate.
+statement ok
+CREATE TABLE wa(k INT, x INT);
+
+statement ok
+CREATE TABLE wc(k INT, y INT);
+
+statement ok
+CREATE TABLE wb(n INT, g INT);
+
+statement ok
+INSERT INTO wa VALUES (1, 2), (2, 1), (3, 0);
+
+statement ok
+INSERT INTO wc VALUES (1, 3), (2, 4), (3, 9);
+
+statement ok
+INSERT INTO wb VALUES (5, 1), (9, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_wj AS SELECT wa.k, COUNT(*) AS n FROM wa JOIN wc USING (k) WHERE wa.x + wc.y IN (SELECT MAX(n) FROM wb GROUP BY g) GROUP BY wa.k;
+
+statement ok
+CREATE VIEW q_wj AS SELECT wa.k, COUNT(*) AS n FROM wa JOIN wc USING (k) WHERE wa.x + wc.y IN (SELECT MAX(n) FROM wb GROUP BY g) GROUP BY wa.k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_wjc AS SELECT wa.k, COUNT(*) AS n FROM wa JOIN wc USING (k) WHERE EXISTS (SELECT 1 FROM (SELECT MAX(n) AS m FROM wb GROUP BY g) w WHERE w.m = wa.x + wc.y) GROUP BY wa.k;
+
+statement ok
+CREATE VIEW q_wjc AS SELECT wa.k, COUNT(*) AS n FROM wa JOIN wc USING (k) WHERE EXISTS (SELECT 1 FROM (SELECT MAX(n) AS m FROM wb GROUP BY g) w WHERE w.m = wa.x + wc.y) GROUP BY wa.k;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_wj', 'mv_wjc') ORDER BY 1;
+----
+mv_wj	6
+mv_wjc	6
+
+statement ok
+DELETE FROM wa WHERE k = 1;
+
+statement ok
+DELETE FROM wc WHERE k = 1;
+
+statement ok
+INSERT INTO wa VALUES (4, 1);
+
+statement ok
+INSERT INTO wc VALUES (4, 4);
+
+# refresh after deleting both rows of a joined tuple
+foreach view wj wjc
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+DELETE FROM wb WHERE n = 9;
+
+statement ok
+DELETE FROM wa WHERE k = 2;
+
+statement ok
+UPDATE wc SET y = 4 WHERE k = 2;
+
+statement ok
+INSERT INTO wb VALUES (3, 3);
+
+# refresh after a mixed batch on all three tables
+foreach view wj wjc
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# Key expressions that fail on rows the view never evaluates: the discovery query must not
+# fail on them (a SEMI join over an unchanged subquery stays, a changed one is guarded).
+statement ok
+CREATE TABLE ca(id INT, t VARCHAR);
+
+statement ok
+CREATE TABLE cb(id INT);
+
+statement ok
+CREATE TABLE cc(id INT);
+
+statement ok
+INSERT INTO ca VALUES (1, '5'), (2, '6');
+
+statement ok
+INSERT INTO cb VALUES (1);
+
+statement ok
+INSERT INTO cc VALUES (7);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_cs AS SELECT CAST(ca.t AS INT) AS g, COUNT(*) AS n FROM ca WHERE EXISTS (SELECT 1 FROM cb WHERE cb.id = ca.id) GROUP BY g;
+
+statement ok
+CREATE VIEW q_cs AS SELECT CAST(ca.t AS INT) AS g, COUNT(*) AS n FROM ca WHERE EXISTS (SELECT 1 FROM cb WHERE cb.id = ca.id) GROUP BY g;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_cn AS SELECT CAST(ca.t AS INT) % 3 AS g, COUNT(*) AS n FROM ca WHERE ca.id NOT IN (SELECT id FROM cc) GROUP BY g;
+
+statement ok
+CREATE VIEW q_cn AS SELECT CAST(ca.t AS INT) % 3 AS g, COUNT(*) AS n FROM ca WHERE ca.id NOT IN (SELECT id FROM cc) GROUP BY g;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_cn', 'mv_cs') ORDER BY 1;
+----
+mv_cn	6
+mv_cs	6
+
+# Review repro for the SEMI view: only the left side changes. The NOT IN view excludes the
+# new row through a subquery table that changes in the same batch.
+statement ok
+INSERT INTO ca VALUES (3, 'bad');
+
+statement ok
+INSERT INTO cc VALUES (3);
+
+# refresh after inserting rows the views never cast
+foreach view cs cn
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO ca VALUES (4, 'worse'), (5, '8');
+
+statement ok
+INSERT INTO cb VALUES (5), (6);
+
+statement ok
+DELETE FROM cb WHERE id = 1;
+
+statement ok
+INSERT INTO cc VALUES (4), (1);
+
+statement ok
+DELETE FROM cc WHERE id = 7;
+
+statement ok
+UPDATE ca SET t = '9' WHERE id = 2;
+
+# refresh after a mixed batch with a changed subquery table
+foreach view cs cn
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+# A change only in the sign of zero must replace the stored group (-0.0 = 0.0 under EXCEPT ALL).
+statement ok
+CREATE TABLE za(g INT, k INT, v DOUBLE);
+
+statement ok
+CREATE TABLE zb(k INT, part INT);
+
+statement ok
+INSERT INTO za VALUES (7, 1, '-0'::DOUBLE), (7, 2, '0'::DOUBLE), (8, 3, 1.5);
+
+statement ok
+INSERT INTO zb VALUES (1, 1), (3, 2);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_zm AS SELECT g, MAX(v) AS m FROM za WHERE k IN (SELECT MAX(k) FROM zb GROUP BY part) GROUP BY g;
+
+statement ok
+CREATE VIEW q_zm AS SELECT g, MAX(v) AS m FROM za WHERE k IN (SELECT MAX(k) FROM zb GROUP BY part) GROUP BY g;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_zm') ORDER BY 1;
+----
+mv_zm	6
+
+query IRT
+SELECT g, m, signbit(m) FROM mv_zm ORDER BY g;
+----
+7	-0.0	true
+8	1.5	false
+
+statement ok
+UPDATE zb SET k = 2 WHERE k = 1;
+
+statement ok
+INSERT INTO za VALUES (8, 3, -2.0);
+
+# refresh after the sign of a zero maximum changes
+foreach view zm
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+query IRT
+SELECT g, m, signbit(m) FROM mv_zm ORDER BY g;
+----
+7	0.0	false
+8	1.5	false
+
+# Nested negation: the inner join's right side changes while the outer join's own input does
+# not. A deleted outer row must still reach its group although the inner filter is dropped.
+statement ok
+CREATE TABLE ea2(k1 INT, v INT);
+
+statement ok
+CREATE TABLE eb2(k INT, j INT);
+
+statement ok
+CREATE TABLE ec2(k INT);
+
+statement ok
+INSERT INTO ea2 VALUES (2, 7), (3, 8), (4, 9);
+
+statement ok
+INSERT INTO eb2 VALUES (2, 4), (4, 5);
+
+statement ok
+INSERT INTO ec2 VALUES (4);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_en_ni AS SELECT v, COUNT(*) AS n FROM ea2 WHERE NOT EXISTS (SELECT 1 FROM eb2 WHERE eb2.k = ea2.k1 AND eb2.j NOT IN (SELECT k FROM ec2)) GROUP BY v;
+
+statement ok
+CREATE VIEW q_en_ni AS SELECT v, COUNT(*) AS n FROM ea2 WHERE NOT EXISTS (SELECT 1 FROM eb2 WHERE eb2.k = ea2.k1 AND eb2.j NOT IN (SELECT k FROM ec2)) GROUP BY v;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_en_ne AS SELECT v, COUNT(*) AS n FROM ea2 WHERE NOT EXISTS (SELECT 1 FROM eb2 WHERE eb2.k = ea2.k1 AND NOT EXISTS (SELECT 1 FROM ec2 WHERE ec2.k = eb2.j)) GROUP BY v;
+
+statement ok
+CREATE VIEW q_en_ne AS SELECT v, COUNT(*) AS n FROM ea2 WHERE NOT EXISTS (SELECT 1 FROM eb2 WHERE eb2.k = ea2.k1 AND NOT EXISTS (SELECT 1 FROM ec2 WHERE ec2.k = eb2.j)) GROUP BY v;
+
+query II
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_en_ne', 'mv_en_ni') ORDER BY 1;
+----
+mv_en_ne	6
+mv_en_ni	6
+
+statement ok
+DELETE FROM ea2 WHERE k1 = 2;
+
+statement ok
+INSERT INTO ec2 VALUES (6);
+
+# refresh after deleting an outer row while only the inner right side changes
+foreach view en_ni en_ne
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
+statement ok
+INSERT INTO ea2 VALUES (2, 7), (5, 7);
+
+statement ok
+DELETE FROM ec2 WHERE k = 4;
+
+statement ok
+INSERT INTO ec2 VALUES (5);
+
+statement ok
+UPDATE eb2 SET j = 6 WHERE k = 4;
+
+# refresh after a mixed batch on all three tables
+foreach view en_ni en_ne
+
+statement ok
+PRAGMA refresh('mv_{view}');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_{view} EXCEPT ALL SELECT * FROM q_{view});
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view});
+----
+0
+
+endloop
+
 # NOT IN over a large left input: the affected-group discovery must stay a hash join on
 # the subquery keys (a nested loop over the left input takes tens of seconds here).
 statement ok
@@ -1045,6 +1488,9 @@ statement ok
 DELETE FROM sa WHERE k1 % 100003 = 0;
 
 statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
 SET GLOBAL max_execution_time = 10000;
 
 # refresh large NOT IN views within the time limit
@@ -1064,6 +1510,48 @@ SELECT COUNT(*) FROM (SELECT * FROM q_{view} EXCEPT ALL SELECT * FROM mv_{view})
 0
 
 endloop
+
+# Both refreshes found affected groups from the deltas, not from a diff of the whole view.
+query II
+SELECT p.view_sql_name, bool_or(contains(s.sql, 'openivm_current_')) OR NOT bool_or(contains(s.sql, 'openivm_affected_') AND contains(s.sql, 'openivm_delta_sb'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.view_sql_name IN ('mv_sni', 'mv_scor') AND p.operation = 'refresh'
+  AND p.version = (SELECT max(version) FROM openivm_compiled_programs WHERE view_name = p.view_name AND operation = 'refresh')
+GROUP BY ALL ORDER BY 1;
+----
+mv_scor	false
+mv_sni	false
+
+# Positive control: an aggregate in the subquery makes a subquery-table change use the diff.
+statement ok
+CREATE MATERIALIZED VIEW mv_sagg AS SELECT v, COUNT(*) AS n FROM sa WHERE k1 NOT IN (SELECT MAX(k2) FROM sb GROUP BY g) GROUP BY v;
+
+statement ok
+CREATE VIEW q_sagg AS SELECT v, COUNT(*) AS n FROM sa WHERE k1 NOT IN (SELECT MAX(k2) FROM sb GROUP BY g) GROUP BY v;
+
+statement ok
+DELETE FROM sb WHERE k2 = (SELECT MAX(k2) FROM sb WHERE g = 3);
+
+statement ok
+PRAGMA refresh('mv_sagg');
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM mv_sagg EXCEPT ALL SELECT * FROM q_sagg);
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT * FROM q_sagg EXCEPT ALL SELECT * FROM mv_sagg);
+----
+0
+
+query I
+SELECT bool_or(contains(s.sql, 'openivm_current_'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.view_sql_name = 'mv_sagg' AND p.operation = 'refresh'
+  AND p.version = (SELECT max(version) FROM openivm_compiled_programs WHERE view_sql_name = 'mv_sagg' AND operation = 'refresh');
+----
+true
 
 statement ok
 SET GLOBAL max_execution_time = 0;
