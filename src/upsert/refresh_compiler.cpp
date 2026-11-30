@@ -23,6 +23,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
@@ -739,12 +740,17 @@ private:
 
 	// Each output row depends on one input row only (DISTINCT and key-only GROUP BY deduplicate).
 	bool IsRowLocal(SelectNode &select) {
-		if (select.having || select.qualify || select.sample || HasSubquery(select)) {
+		auto &grouping_sets = select.groups.grouping_sets;
+		bool row_local_groups = grouping_sets.empty() || (grouping_sets.size() == 1 && !grouping_sets.front().empty());
+		if (select.having || select.qualify || select.sample || !row_local_groups || HasSubquery(select)) {
 			return false;
 		}
 		for (auto &modifier : select.modifiers) {
-			if (modifier->type != ResultModifierType::DISTINCT_MODIFIER &&
-			    modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+				if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
+					return false;
+				}
+			} else if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
 				return false;
 			}
 		}
@@ -2412,7 +2418,6 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	unique_ptr<SelectStatement> view_tree;
 	bool rewrite_variants = false;
 	bool parse_each_variant = false;
-	FilteringJoinVariant view_joins;
 	if (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	    MayHaveRewrittenJoin(affected_view_query_sql)) {
 		view_tree = SqlUtils::TryParseSelect(affected_view_query_sql);
@@ -2429,10 +2434,14 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 			if (!analysis.Rewrite(*view_tree->node, true)) {
 				return current_diff();
 			}
-			view_joins.has_join = analysis.has_filtering_join || analysis.has_outer_join;
-			view_joins.row_local_view = analysis.row_local_view;
-			if (needs_deleted_rows && view_joins.has_join && !view_joins.row_local_view && !include_deleted_join_rows) {
-				return current_diff();
+			if (needs_deleted_rows && (analysis.has_filtering_join || analysis.has_outer_join) &&
+			    !include_deleted_join_rows) {
+				if (!analysis.row_local_view) {
+					return current_diff();
+				}
+				// Widened variants can reach tuples absent from both complete snapshots.
+				// Pass them through the same expression guards as null-extension rewrites.
+				rewrite_variants = true;
 			}
 		}
 	}
@@ -2486,7 +2495,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		auto widen = [&](const FilteringJoinVariant &joins) {
 			return needs_deleted_rows && joins.has_join && joins.row_local_view;
 		};
-		bool widen_deleted = include_deleted_join_rows || (!rewrite_variants && widen(view_joins));
+		bool widen_deleted = include_deleted_join_rows;
 		if (view_tree && rewrite_variants) {
 			auto delta = ParseTableRef(delta_subselect);
 			if (!delta) {

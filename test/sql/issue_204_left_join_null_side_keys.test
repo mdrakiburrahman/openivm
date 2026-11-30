@@ -4714,3 +4714,100 @@ query I
 SELECT COUNT(*) FROM (SELECT * FROM q_scale_max EXCEPT ALL SELECT * FROM mv_scale_max);
 ----
 0
+
+# A changed preserved-side join can widen with deleted rows even when the null side is unchanged.
+# A widened tuple that qualified in neither snapshot must not fail the view's CAST.
+statement ok
+CREATE TABLE wide_t(k INT);
+
+statement ok
+CREATE TABLE wide_s(k INT, v VARCHAR);
+
+statement ok
+CREATE TABLE wide_r(k INT, w VARCHAR);
+
+statement ok
+CREATE TABLE wide_d(k INT, y INT);
+
+statement ok
+INSERT INTO wide_s VALUES (1, '1'), (2, '2');
+
+statement ok
+INSERT INTO wide_r VALUES (1, 'x'), (2, '0');
+
+statement ok
+INSERT INTO wide_d VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE VIEW q_wide_cast AS SELECT t.k, CAST(s.v || r.w AS INT) AS g, d.y, MIN(t.k) AS n
+FROM wide_t t JOIN wide_s s USING(k) JOIN wide_r r USING(k) LEFT JOIN wide_d d ON t.k = d.k GROUP BY t.k, g, d.y;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_wide_cast AS SELECT t.k, CAST(s.v || r.w AS INT) AS g, d.y, MIN(t.k) AS n
+FROM wide_t t JOIN wide_s s USING(k) JOIN wide_r r USING(k) LEFT JOIN wide_d d ON t.k = d.k GROUP BY t.k, g, d.y;
+
+statement ok
+INSERT INTO wide_t VALUES (1), (2);
+
+statement ok
+UPDATE wide_s SET v = '3' WHERE k = 2;
+
+statement ok
+DELETE FROM wide_s WHERE k = 1;
+
+statement ok
+DELETE FROM wide_r WHERE k = 1;
+
+statement ok
+PRAGMA refresh('mv_wide_cast');
+
+query I
+SELECT COUNT(*) FROM ((FROM mv_wide_cast EXCEPT ALL FROM q_wide_cast)
+UNION ALL (FROM q_wide_cast EXCEPT ALL FROM mv_wide_cast));
+----
+0
+
+# The null side of the join produces subtotal rows as well as rows carried through from the delta.
+statement ok
+CREATE TABLE subtotal_l(a INT);
+
+statement ok
+CREATE TABLE subtotal_r(k INT, j INT);
+
+statement ok
+INSERT INTO subtotal_l VALUES (5), (6);
+
+statement ok
+INSERT INTO subtotal_r VALUES (6, 8), (6, 9);
+
+statement ok
+CREATE VIEW q_subtotal AS SELECT DISTINCT l.a, r.k, r.j FROM subtotal_l l
+LEFT JOIN (SELECT k, j FROM subtotal_r GROUP BY ROLLUP(k, j)) r ON l.a = r.k;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_subtotal AS SELECT DISTINCT l.a, r.k, r.j FROM subtotal_l l
+LEFT JOIN (SELECT k, j FROM subtotal_r GROUP BY ROLLUP(k, j)) r ON l.a = r.k;
+
+statement ok
+INSERT INTO subtotal_r VALUES (5, 7), (6, 10);
+
+statement ok
+UPDATE subtotal_r SET k = 5, j = 11 WHERE j = 8;
+
+statement ok
+DELETE FROM subtotal_r WHERE k = 6;
+
+statement ok
+PRAGMA refresh('mv_subtotal');
+
+query I
+SELECT COUNT(*) FROM ((FROM mv_subtotal EXCEPT ALL FROM q_subtotal)
+UNION ALL (FROM q_subtotal EXCEPT ALL FROM mv_subtotal));
+----
+0
+
+query TI
+SELECT view_sql_name, type FROM openivm_views WHERE view_sql_name IN ('mv_wide_cast', 'mv_subtotal') ORDER BY 1;
+----
+mv_subtotal	6
+mv_wide_cast	6
