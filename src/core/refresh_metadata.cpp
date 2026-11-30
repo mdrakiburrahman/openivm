@@ -2360,6 +2360,7 @@ template <class IO>
 static void Fields(IO &io, typename IO::template Field<RefreshMetadata::GroupRecomputeSourceOccurrence> &m) {
 	io.Str("table", m.table_name);
 	io.Index("count", m.count);
+	io.Str("source_key", m.source_key, Presence::OPTIONAL);
 }
 
 template <class IO>
