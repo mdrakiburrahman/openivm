@@ -236,8 +236,9 @@ struct SessionCollation {
 // Plans or runs a materialized view's maintenance under the default_collation the view was created with
 // (openivm_views.default_collation), so a later SET default_collation cannot change its grouping, DISTINCT,
 // partitioning or key matching. Session scope: neither the database default nor other connections change.
-// A NULL collation (a view created before it was recorded) keeps the context's current collation. The
-// context's own session value returns on destruction, unless something else changed it meanwhile.
+// A NULL collation (a view created before it was recorded) keeps the context's current collation. The value is
+// pinned at session scope even when it is already the effective one, so a concurrent SET GLOBAL cannot change it.
+// The context's own session value returns on destruction, unless something else changed it meanwhile.
 class ScopedDefaultCollation {
 public:
 	ScopedDefaultCollation(ClientContext &context, const Value &collation);

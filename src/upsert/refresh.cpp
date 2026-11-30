@@ -1192,7 +1192,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	RefreshMetadata metadata(metadata_con, &context);
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
-	creation_collation = metadata.GetDefaultCollation(view_name);
+	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	auto sources = metadata.GetDeltaSources(view_name);
 	DeltaActivityResult conservative_activity;
 	conservative_activity.has_join = metadata.HasJoin(view_name) || sources.size() > 1;
@@ -1393,11 +1393,13 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		refresh_order = metadata.CascadeOrder(target.view_name, cascade_mode);
 	}
 
-	// Each view's statements run under the collation it was created with, then under the caller's again. Hooks are
-	// user SQL and keep the caller's.
+	// Each view's statements run under the collation it was created with, then under the session's again. Hooks are
+	// user SQL and keep the session's. The switch is decided when it executes: a hook before it may have changed the
+	// session's collation, and a session that does not pin the view's collation could see a concurrent SET GLOBAL.
 	auto caller_collation = SessionCollation::Capture(context);
 	auto &lock_state = TransactionalMVLockState::Get(context);
-	vector<idx_t> collation_restores;
+	vector<pair<idx_t, string>> collation_switches;
+	bool hooks_emitted = false;
 	string program;
 	unordered_set<string> seen;
 	vector<pair<string, ViewLocation>> ordered_nodes;
@@ -1422,41 +1424,40 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		ReadRefreshHook(metadata_con, node, hook_sql, hook_mode);
 		if (!hook_sql.empty() && hook_mode == "before") {
 			program += hook_sql + ";\n";
+			hooks_emitted = true;
 		}
 		if (hook_mode != "replace") {
 			Value creation_collation;
 			auto node_program = BuildTransactionalRefreshViewSQL(
 			    context, metadata_con, location.catalog_name, location.schema_name, node,
 			    target.attached_db_catalog_name, target.attached_db_schema_name, creation_collation);
+			// Skipped only when the session already pins the view's collation and no hook ran before.
 			bool switch_collation =
-			    !creation_collation.IsNull() && creation_collation.ToString() != caller_collation.value;
+			    hooks_emitted || !caller_collation.is_set || caller_collation.value != creation_collation.ToString();
+			string toggle;
 			if (switch_collation) {
-				program += "SET SESSION default_collation = " + creation_collation.ToSQLString() + ";\n";
+				collation_switches.emplace_back(lock_state.NextCollationSwitch(), creation_collation.ToString());
+				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " +
+				         to_string(collation_switches.back().first) + ";\n";
 			}
-			program += node_program;
-			program += '\n';
-			if (switch_collation) {
-				collation_restores.push_back(lock_state.NextCollationRestore());
-				program += "SET SESSION " + string(RESTORE_COLLATION_SETTING) + " = " +
-				           to_string(collation_restores.back()) + ";\n";
-			}
+			program += toggle + node_program + '\n' + toggle;
 		}
 		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
 			program += hook_sql + ";\n";
+			hooks_emitted = true;
 		}
 	}
 	// Registered once the whole program compiled: a program that never runs leaves nothing to restore.
-	for (auto id : collation_restores) {
-		lock_state.DeferCollationRestore(id, caller_collation);
+	for (auto &entry : collation_switches) {
+		lock_state.DeferCollationSwitch(entry.first, std::move(entry.second));
 	}
 	program += "SELECT true AS Success";
 	return program;
 }
 
-void RestoreCollationSetting(ClientContext &context, SetScope scope, Value &parameter) {
-	if (parameter.IsNull() ||
-	    !TransactionalMVLockState::Get(context).RestoreCollation(parameter.GetValue<uint64_t>())) {
-		throw InvalidInputException("%s is internal to OpenIVM refresh programs", RESTORE_COLLATION_SETTING);
+void RefreshCollationSetting(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull() || !TransactionalMVLockState::Get(context).ToggleCollation(parameter.GetValue<uint64_t>())) {
+		throw InvalidInputException("%s is internal to OpenIVM refresh programs", REFRESH_COLLATION_SETTING);
 	}
 }
 

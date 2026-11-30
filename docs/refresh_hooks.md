@@ -52,7 +52,8 @@ The examples below register hooks by selecting the key this way. A hook row whos
 - **Collation:** a view's own statements run under the `default_collation` it was created with
   (see [limitations](limitations.md#other-limitations)). Hooks are user SQL and always run under
   the refreshing session's collation, in every mode, in autocommit and inside explicit
-  transactions.
+  transactions. A hook that changes the session's collation (`SET SESSION default_collation`)
+  does not change how any view in the refresh is maintained.
 
 ## Examples
 

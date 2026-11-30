@@ -235,7 +235,8 @@ other dialects.
 
 - **Collation.** A view keeps the `default_collation` in effect when it was created
   (`openivm_views.default_collation`). Every refresh, incremental or full, plans and runs
-  under that collation, whatever the refreshing session, the daemon or a cascade has set,
+  under that collation, pinned at session scope on every connection it uses, whatever the
+  refreshing session, the daemon, a cascade or a concurrent `SET GLOBAL` sets,
   so `SET default_collation` never regroups, re-partitions or re-matches the keys of an
   existing view. `openivm_compile_with_facts` plans under it too and returns it in its
   `default_collation` column; an external executor must run the compiled program under that
@@ -247,9 +248,11 @@ other dialects.
   and get no such keys. To change a view's collation,
   recreate it (`CREATE OR REPLACE`). A refresh
   inside an explicit transaction runs each view's statements in the caller's connection
-  under the view's collation and then restores the caller's (through the internal, hidden
-  session option `openivm_internal_restore_collation`, which rejects any other use); it is also
-  restored if the transaction ends early. Views created by a release that did not record the collation
+  under the view's collation and then restores the session's (through the internal, hidden
+  session option `openivm_internal_refresh_collation`, which rejects any other use). The switch
+  happens when those statements execute, so a hook earlier in the program that sets the
+  session's collation affects neither them nor later nodes; it is also restored if the
+  transaction ends early. Views created by a release that did not record the collation
   (NULL) keep refreshing under the refreshing session's current collation, including one only
   its session sets (`SET SESSION`). Parts of the user-facing
   view evaluated at read time (a HAVING predicate, an `ORDER BY ... LIMIT` wrapper) follow

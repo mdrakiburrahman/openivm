@@ -749,37 +749,47 @@ void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context) 
 	refresh_optimizers = make_uniq<ScopedDisabledOptimizers>(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
 }
 
-idx_t TransactionalMVLockState::NextCollationRestore() {
+idx_t TransactionalMVLockState::NextCollationSwitch() {
 	lock_guard<mutex> guard(state_lock);
-	return next_collation_restore++;
+	return next_collation_switch++;
 }
 
-void TransactionalMVLockState::DeferCollationRestore(idx_t id, SessionCollation caller) {
+void TransactionalMVLockState::DeferCollationSwitch(idx_t id, string collation) {
 	lock_guard<mutex> guard(state_lock);
-	collation_restores.emplace_back(id, std::move(caller));
+	collation_switches.push_back({id, std::move(collation)});
 }
 
-bool TransactionalMVLockState::RestoreCollation(idx_t id) {
+bool TransactionalMVLockState::ToggleCollation(idx_t id) {
 	lock_guard<mutex> guard(state_lock);
-	for (auto it = collation_restores.begin(); it != collation_restores.end(); ++it) {
-		if (it->first == id) {
-			it->second.Restore(owner);
-			collation_restores.erase(it);
-			return true;
+	for (auto it = collation_switches.begin(); it != collation_switches.end(); ++it) {
+		if (it->id != id) {
+			continue;
 		}
+		if (!it->switched) {
+			it->caller = SessionCollation::Capture(owner);
+			Settings::Set<DefaultCollationSetting>(owner, SetScope::SESSION, Value(it->collation));
+			it->switched = true;
+			OPENIVM_DEBUG_PRINT("[COLLATION] Refresh program switched to '%s'\n", it->collation.c_str());
+		} else {
+			it->caller.Restore(owner);
+			collation_switches.erase(it);
+		}
+		return true;
 	}
 	return false;
 }
 
 void TransactionalMVLockState::RestorePendingCollation() {
 	lock_guard<mutex> guard(state_lock);
-	if (collation_restores.empty()) {
-		return;
+	// A program stops at most once: only the switch it stopped in is still switched.
+	for (auto &entry : collation_switches) {
+		if (entry.switched) {
+			OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");
+			entry.caller.Restore(owner);
+			break;
+		}
 	}
-	// The first pending switch is where a program stopped; nothing after it ran.
-	OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");
-	collation_restores.front().second.Restore(owner);
-	collation_restores.clear();
+	collation_switches.clear();
 }
 
 void TransactionalMVLockState::Release() {

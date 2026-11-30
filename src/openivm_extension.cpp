@@ -268,12 +268,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	{
 		// Internal: hidden from duckdb_settings() like debug options, session-only, and its callback rejects any
 		// value other than a restore the running refresh program registered.
-		ExtensionOption restore_collation("internal: a transactional refresh program returns to the caller's "
-		                                  "default_collation",
-		                                  LogicalType::UBIGINT, RestoreCollationSetting, Value(), SetScope::SESSION,
+		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
+		                                  "default_collation and back",
+		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
 		                                  /*is_debug=*/true, /*is_deprecated=*/false);
-		restore_collation.supports_global = false;
-		db_config.AddExtensionOption(Identifier(RESTORE_COLLATION_SETTING), std::move(restore_collation));
+		refresh_collation.supports_global = false;
+		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
 	}
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.

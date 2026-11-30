@@ -191,13 +191,14 @@ public:
 	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
 	//! the refresh optimizer overrides until that transaction ends.
 	void DisableRefreshOptimizers(ClientContext &context);
-	//! Such a program also runs a view's statements under the view's creation-time collation, then returns to the
-	//! caller's with SET openivm_internal_restore_collation = id, which calls RestoreCollation(id). Restores a
-	//! program did not reach (it stopped in between) run when the transaction ends.
-	idx_t NextCollationRestore();
-	void DeferCollationRestore(idx_t id, SessionCollation caller);
-	//! False when no program registered `id` (or it already returned).
-	bool RestoreCollation(idx_t id);
+	//! Such a program also runs each view's statements between two SET openivm_internal_refresh_collation = id,
+	//! which call ToggleCollation(id): the first captures the session's collation as it is then (after any hook)
+	//! and pins the view's; the second restores the captured one. Switches a program did not switch back (it stopped
+	//! in between) are restored when the transaction ends.
+	idx_t NextCollationSwitch();
+	void DeferCollationSwitch(idx_t id, string collation);
+	//! False when no program registered `id` (or it already switched back).
+	bool ToggleCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
 	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source);
@@ -248,9 +249,15 @@ private:
 	const void *mutation_owner;
 	vector<string> deferred_delta_cleanup;
 	unique_ptr<ScopedDisabledOptimizers> refresh_optimizers;
-	// Each switch of a refresh program to a view's collation, with the caller's collation to return to.
-	vector<pair<idx_t, SessionCollation>> collation_restores;
-	idx_t next_collation_restore = 0;
+	// Each switch of a refresh program to a view's collation, and the session's collation it returns to.
+	struct CollationSwitch {
+		idx_t id;
+		string collation;
+		bool switched = false;
+		SessionCollation caller;
+	};
+	vector<CollationSwitch> collation_switches;
+	idx_t next_collation_switch = 0;
 	vector<RefreshMetadata::DeltaSource> deferred_source_delta_cleanup;
 	vector<RefreshMetadata::DeltaSource> allocated_source_deltas;
 	unordered_set<string> dropped_source_deltas;

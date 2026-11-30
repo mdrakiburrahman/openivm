@@ -221,7 +221,9 @@ ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Val
 	}
 	collation = collation_p.ToString();
 	previous = SessionCollation::Capture(context);
-	if (previous.value == collation) {
+	// Pin a session value even when the effective one already matches: without it, a concurrent SET GLOBAL
+	// default_collation between planning and execution would change the program's semantics.
+	if (previous.is_set && previous.value == collation) {
 		return;
 	}
 	Settings::Set<DefaultCollationSetting>(context, SetScope::SESSION, Value(collation));
