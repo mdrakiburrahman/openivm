@@ -2313,3 +2313,57 @@ SELECT count(*) FROM ((SELECT * FROM j225_tx EXCEPT ALL SELECT * FROM expected_j
 0
 
 endloop
+
+# A match may require both preserved columns to equal one optional column, but
+# the preserved columns can differ on unmatched rows.
+statement ok
+CREATE TABLE scoped_g(k INT, gate INT, payload INT);
+
+statement ok
+CREATE TABLE scoped_w(k INT, v INT);
+
+statement ok
+CREATE TABLE scoped_active(k INT);
+
+statement ok
+INSERT INTO scoped_g VALUES (1, 9, 10), (2, 2, 20);
+
+statement ok
+INSERT INTO scoped_w VALUES (2, 200);
+
+statement ok
+INSERT INTO scoped_active VALUES (1), (2);
+
+statement ok
+CREATE VIEW scoped_q AS SELECT g.k, g.payload, w.v FROM scoped_g g
+LEFT JOIN scoped_w w ON g.k = w.k AND g.gate = w.k WHERE g.k IN (SELECT k FROM scoped_active);
+
+statement ok
+CREATE MATERIALIZED VIEW scoped_mv AS SELECT g.k, g.payload, w.v FROM scoped_g g
+LEFT JOIN scoped_w w ON g.k = w.k AND g.gate = w.k WHERE g.k IN (SELECT k FROM scoped_active);
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'scoped_mv';
+----
+9
+
+statement ok
+INSERT INTO scoped_g VALUES (1, 9, 11);
+
+statement ok
+UPDATE scoped_g SET payload = 12 WHERE k = 1;
+
+statement ok
+DELETE FROM scoped_g WHERE k = 2;
+
+statement ok
+INSERT INTO scoped_g VALUES (2, 2, 21);
+
+statement ok
+PRAGMA refresh('scoped_mv');
+
+query I
+SELECT COUNT(*) FROM ((FROM scoped_mv EXCEPT ALL FROM scoped_q)
+UNION ALL (FROM scoped_q EXCEPT ALL FROM scoped_mv));
+----
+0

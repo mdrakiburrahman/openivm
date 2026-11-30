@@ -26,6 +26,7 @@
 
 #include <map>
 #include <mutex>
+#include <set>
 
 namespace duckdb {
 
@@ -1731,23 +1732,29 @@ static string RenderSemiAntiTerm(const SelectStatement &parsed, const vector<Sem
 struct SemiAntiScopeAnalysis {
 	unordered_map<TableRef *, idx_t> leaf_of;
 	unordered_set<idx_t> nullable;
-	map<pair<idx_t, string>, pair<idx_t, string>> parent;
+	using Column = pair<idx_t, string>;
+	map<Column, vector<Column>> links;
 	bool local = true;
 
-	pair<idx_t, string> Find(pair<idx_t, string> column) {
-		column.second = StringUtil::Lower(column.second);
-		while (parent.count(column) && parent[column] != column) {
-			column = parent[column];
+	vector<string> ScopeColumns(const Column &key, idx_t leaf_count) {
+		vector<string> columns(leaf_count);
+		vector<Column> pending {key};
+		std::set<Column> seen {key};
+		for (idx_t i = 0; i < pending.size(); i++) {
+			auto column = pending[i];
+			if (columns[column.first].empty()) {
+				columns[column.first] = column.second;
+			}
+			auto edges = links.find(column);
+			if (edges != links.end()) {
+				for (auto &target : edges->second) {
+					if (seen.insert(target).second) {
+						pending.push_back(target);
+					}
+				}
+			}
 		}
-		return column;
-	}
-
-	void Union(pair<idx_t, string> a, pair<idx_t, string> b) {
-		a = Find(a);
-		b = Find(b);
-		if (a != b) {
-			parent[a] = b;
-		}
+		return columns;
 	}
 
 	static void ScopeEntries(TableRef &ref, vector<pair<string, TableRef *>> &entries) {
@@ -1787,7 +1794,7 @@ struct SemiAntiScopeAnalysis {
 			if (!leaf_of.count(entry)) {
 				return false;
 			}
-			out = {leaf_of[entry], column};
+			out = {leaf_of[entry], StringUtil::Lower(column)};
 			return true;
 		}
 		if (entry->type != TableReferenceType::SUBQUERY || !entry->column_name_alias.empty()) {
@@ -1817,9 +1824,9 @@ struct SemiAntiScopeAnalysis {
 		return false;
 	}
 
-	// preserved: the leaves a LEFT JOIN keeps unmatched rows of; its ON equalities between two of them
-	// do not hold for those rows.
-	void Equate(SelectNode &select, ParsedExpression &condition, const vector<idx_t> &preserved = {}) {
+	// A LEFT JOIN preserves left rows even when its ON condition is false. Its
+	// equalities can restrict which right rows may match a known left key, in that direction only.
+	void Equate(SelectNode &select, ParsedExpression &condition, const vector<idx_t> *preserved = nullptr) {
 		if (condition.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 			for (auto &child : condition.Cast<ConjunctionExpression>().GetChildren()) {
 				Equate(select, *child, preserved);
@@ -1830,13 +1837,22 @@ struct SemiAntiScopeAnalysis {
 			return;
 		}
 		auto &comparison = condition.Cast<ComparisonExpression>();
-		pair<idx_t, string> left, right;
-		auto is_preserved = [&](idx_t leaf) {
-			return std::find(preserved.begin(), preserved.end(), leaf) != preserved.end();
+		Column left, right;
+		if (!Resolve(select, *comparison.LeftMutable(), left) || !Resolve(select, *comparison.RightMutable(), right)) {
+			return;
+		}
+		if (!preserved) {
+			links[left].push_back(right);
+			links[right].push_back(left);
+			return;
+		}
+		auto is_preserved = [&](const Column &column) {
+			return std::find(preserved->begin(), preserved->end(), column.first) != preserved->end();
 		};
-		if (Resolve(select, *comparison.LeftMutable(), left) && Resolve(select, *comparison.RightMutable(), right) &&
-		    !(is_preserved(left.first) && is_preserved(right.first))) {
-			Union(left, right);
+		if (is_preserved(left) && !is_preserved(right)) {
+			links[left].push_back(right);
+		} else if (is_preserved(right) && !is_preserved(left)) {
+			links[right].push_back(left);
 		}
 	}
 
@@ -1871,7 +1887,7 @@ struct SemiAntiScopeAnalysis {
 			Walk(select, *join.right);
 			if (join.condition) {
 				Check(*join.condition);
-				Equate(select, *join.condition, preserved);
+				Equate(select, *join.condition, join.type == JoinType::LEFT ? &preserved : nullptr);
 			}
 		} else if (ref.type == TableReferenceType::SUBQUERY) {
 			Walk(*ref.Cast<SubqueryRef>().subquery->node);
@@ -1931,16 +1947,7 @@ vector<string> SemiAntiInputScopeColumns(const string &input, const string &key_
 	if (!analysis.local || !key_expr || !analysis.Resolve(root, *key_expr, key) || analysis.nullable.count(key.first)) {
 		return {};
 	}
-	key = analysis.Find(key);
-	vector<string> columns(leaves.size());
-	columns[key.first] = key.second;
-	for (auto &entry : analysis.parent) {
-		auto member = entry.first;
-		if (analysis.Find(member) == key && columns[member.first].empty()) {
-			columns[member.first] = member.second;
-		}
-	}
-	return columns;
+	return analysis.ScopeColumns(key, leaves.size());
 }
 
 vector<string> SemiAntiInputSourceNames(const string &input) {
