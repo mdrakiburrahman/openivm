@@ -269,7 +269,9 @@ enum class DeltaTaint : uint8_t { NONE, CHANGED_ROWS, DERIVED };
 // - a changed right row changes the membership of the left rows it matches, so an ANTI join
 //   becomes a SEMI join, and a MARK join (NOT IN, null-aware) keeps the left rows whose marker
 //   is not FALSE, as a NULL comparison makes the marker NULL;
-// - a changed left row may have passed against the old right side, so the join is dropped.
+// - a changed left row may have passed against the old right side, so the join is dropped;
+// - off the delta's path, the right side may have changed too, so the join is dropped as well
+//   (deleted-row widening of that right side would also filter out rows that passed before).
 // The view then tests a marker taking all three values, so a row passes whatever it tests.
 // A delta on the null-supplying side of an outer join is handled by RewriteNullExtension.
 // This yields a superset of the affected groups.
@@ -353,6 +355,8 @@ public:
 	bool changed = false;
 	bool has_filtering_join = false;
 	bool has_outer_join = false;
+	//! A SEMI/ANTI/MARK join that does not read the delta was dropped.
+	bool dropped_off_path = false;
 	//! No subquery expression or non-row-local SELECT below the root.
 	bool row_local_view = true;
 
@@ -833,9 +837,6 @@ private:
 		has_filtering_join = true;
 		auto left = TaintOf(*join.left);
 		auto right = TaintOf(*join.right);
-		if (left == DeltaTaint::NONE && right == DeltaTaint::NONE) {
-			return true;
-		}
 		if ((left != DeltaTaint::NONE && right != DeltaTaint::NONE) || left == DeltaTaint::DERIVED ||
 		    right == DeltaTaint::DERIVED) {
 			return false;
@@ -845,14 +846,15 @@ private:
 		}
 		changed = true;
 		bool mark = join.type == JoinType::MARK;
-		if (left != DeltaTaint::NONE) {
+		if (right == DeltaTaint::NONE) {
+			dropped_off_path = dropped_off_path || left == DeltaTaint::NONE;
 			ref = std::move(join.left);
 		} else if (!mark) {
 			join.type = JoinType::SEMI;
 		}
 		if (mark) {
 			// A kept MARK join stays a hash join; its marker then filters the affected rows.
-			pending_markers.push_back(left == DeltaTaint::NONE);
+			pending_markers.push_back(right != DeltaTaint::NONE);
 			ref = CrossJoinValues(std::move(ref), "openivm_any_mark", ANY_MARKER, "TFN");
 		}
 		return true;
@@ -921,7 +923,8 @@ static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &vari
                                    const vector<vector<string>> &changed_sources, FilteringJoinVariant &result,
                                    string &variant_sql) {
 	FilteringJoinAffectedRewriter rewriter(context, changed_sources);
-	if (!rewriter.Rewrite(*variant.node, true)) {
+	// Dropping a filter is a superset only when every input below the root is row-local.
+	if (!rewriter.Rewrite(*variant.node, true) || (rewriter.dropped_off_path && !rewriter.row_local_view)) {
 		return false;
 	}
 	result.has_join = rewriter.has_filtering_join || rewriter.has_outer_join;
