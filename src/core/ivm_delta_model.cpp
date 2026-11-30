@@ -203,15 +203,20 @@ void BuildDeltaModelNodes(DeltaViewModel &model, const CreateMVPlanFacts &facts,
 }
 
 void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFacts &facts,
-                                   const vector<string> &output_names, const TopKWindowLineage &topk_window) {
+                                   const vector<string> &output_names, bool window_reads_top_k,
+                                   const vector<string> &topk_window_partitions) {
 	const auto &analysis = facts.analysis;
 	if (model.type == RefreshType::WINDOW_PARTITION) {
-		if (topk_window.reads_top_k || WindowReadsNestedTopK(facts)) {
-			// Source lineage misses the rows a nested top-k admits or evicts; refresh reads the affected partitions
-			// from the window input's compiled delta instead. The lineage was proven on the stored plan, which
-			// carries any hidden partition key; without it no partition can be scoped.
-			model.window_partition_columns = topk_window.partition_columns;
-			model.window_lineage_ops = topk_window.ops;
+		if (window_reads_top_k) {
+			// Source lineage misses the rows a nested top-k admits or evicts: refresh reads the affected partitions
+			// from the window input's compiled delta.
+			model.window_partition_columns = topk_window_partitions;
+			model.window_lineage_ops.clear();
+			for (auto &column : topk_window_partitions) {
+				model.window_lineage_ops.emplace_back();
+				model.window_lineage_ops.back().kind = WindowLineageKind::DELTA;
+				model.window_lineage_ops.back().output_col = column;
+			}
 			return;
 		}
 		const auto lineage_partition_columns = model.window_partition_columns;

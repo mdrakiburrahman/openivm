@@ -18,6 +18,7 @@
 namespace duckdb {
 
 struct PlanRewriteNeeds;
+struct OutputSpine;
 class BoundAggregateExpression;
 bool IsDerivedAggregate(const BoundAggregateExpression &aggregate);
 class Planner;
@@ -174,20 +175,16 @@ bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const 
                                           vector<RefreshMetadata::WindowPartitionLineageOp> &out);
 /// Whether some window reads a nested TOP_N/LIMIT: rows enter and leave its input without a source delta row.
 bool WindowReadsNestedTopK(const CreateMVPlanFacts &facts);
-/// Output `output_index` of `root` (past a CREATE TABLE) as an expression over the input of the window on the unary
-/// output path, inlining projections and passing filters, orders and limits. Returns nullptr (window unset) when the
-/// path holds anything else or the output reads a window result.
-unique_ptr<Expression> ExpressOutputOverWindowInput(LogicalOperator &root, idx_t output_index, LogicalWindow *&window);
-/// When no output of a window over a nested top-k identifies its partition, expose the partition keys every window
-/// expression shares as hidden WINDOW_KEY_PREFIX outputs through the projections above the window. Returns whether
-/// any key was exposed.
-bool InjectHiddenWindowPartitionKeys(LogicalOperator &root);
-/// Scope a window over a nested top-k by its input's compiled delta. The input must propagate exact row deltas
-/// (projections, filters, UNION ALL, inner joins) down to the top-k. Sets partition_columns to the visible (or hidden
-/// WINDOW_KEY_PREFIX) outputs that are functions of partition keys every window expression shares, one DELTA op each.
-bool BuildTopKWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &output_names,
-                                        vector<string> &partition_columns,
-                                        vector<RefreshMetadata::WindowPartitionLineageOp> &out);
+/// The window at the bottom of the view's output spine (projections, filters, orders, limits), or nullptr.
+LogicalWindow *OutputPathWindow(LogicalOperator &root, OutputSpine *spine = nullptr);
+/// Output `output_index` of root as an expression over that window's input; nullptr when it reads a window result.
+unique_ptr<Expression> ExpressOutputOverWindowInput(LogicalOperator &root, idx_t output_index);
+/// For a window over a nested top-k whose outputs identify no partition, expose the partition keys every window
+/// expression shares as hidden WINDOW_KEY_PREFIX outputs.
+void InjectHiddenWindowPartitionKeys(LogicalOperator &root);
+/// The (visible or hidden key) outputs identifying the partition of a window over a nested top-k whose input
+/// propagates exact row deltas; empty when no partition can be scoped.
+vector<string> TopKWindowPartitionColumns(LogicalOperator &root, const vector<string> &output_names);
 bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,
                                RefreshMetadata::ProjectionKeyLineage &out);
 /// A same-named source/output key for a single-source, key-local plan; empty if

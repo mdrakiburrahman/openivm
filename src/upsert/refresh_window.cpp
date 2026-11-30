@@ -419,7 +419,6 @@ static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source
 	return "(" + current_lookup + " UNION ALL " + old_lookup + ")";
 }
 
-// The view's window reads a nested top-k, so its affected partitions come from the window input's delta.
 static bool ReadsWindowInputDelta(RefreshMetadata &metadata, const string &view_name) {
 	vector<RefreshMetadata::WindowPartitionLineageOp> lineage_ops;
 	return metadata.GetWindowPartitionLineage(view_name, lineage_ops) &&
@@ -684,26 +683,21 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		return supported;
 	};
 	if (!partition_cols.empty() && ReadsWindowInputDelta(metadata, view_name)) {
-		if (!window_input_delta_keys) {
-			throw InternalException("WINDOW_PARTITION view '%s' needs its window input delta", view_name);
-		}
-		// A nested top-k admits and evicts rows that no source delta row names: the affected partitions are those
-		// of the rows the window input gained or lost.
+		// A nested top-k admits and evicts rows no source delta row names: recompute the partitions of the rows the
+		// window input gained or lost.
 		auto key_columns = SqlUtils::JoinQuotedColumns(PartitionOutputColumns(partition_cols));
 		auto changed_keys = window_input_delta_keys();
 		if (changed_keys.empty()) {
 			changed_keys = "SELECT " + key_columns + " FROM " + data_table + " WHERE false";
 		}
 		auto affected_keys_sql = ChangedPartitionKeysSQL(key_columns, {"(" + changed_keys + ")"});
-		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: WINDOW_PARTITION (window input delta keys, %zu "
-		                    "partition cols)\n",
-		                    partition_cols.size());
+		OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION from window input delta keys\n");
 		if (AnyDuckLakeSource(metadata, view_name, delta_table_names)) {
 			return BuildAffectedPartitionRefreshSQL(data_table, view_query_sql, affected_keys_sql,
 			                                        AffectedPartitionsTempTable(view_name), partition_cols,
 			                                        publication_scope);
 		}
-		// The running-window suffix path reads source deltas, so it does not apply.
+		// Not the running-window suffix path: it reads source deltas.
 		return CompileWindowRecompute(view_name, view_query_sql, delta_ts_filter, internal_catalog_prefix,
 		                              partition_cols, {}, emit_cascade_delta, affected_keys_sql, column_names, false,
 		                              uses_running_suffix, use_data_modifying_ctes());

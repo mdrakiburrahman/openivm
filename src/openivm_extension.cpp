@@ -311,11 +311,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
 	TableFunctionSet compute_delta(Identifier("ComputeDelta"));
-	compute_delta.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                                        ComputeDeltaFunction, ComputeDeltaBind));
-	compute_delta.AddFunction(
-	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                  ComputeDeltaFunction, ComputeDeltaBind));
+	vector<LogicalType> arguments(3, LogicalType::VARCHAR);
+	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
+	arguments.push_back(LogicalType::VARCHAR);
+	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
 	loader.RegisterFunction(compute_delta);
 
 	// openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR)

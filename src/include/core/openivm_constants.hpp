@@ -125,8 +125,7 @@ constexpr const char *TEMPLATE_DATA_DEPENDENT_OPTIMIZERS =
 // execution until the native selection/capacity mismatch is fixed upstream.
 constexpr const char *REFRESH_DISABLED_OPTIMIZERS = "deliminator,join_filter_pushdown";
 
-// ComputeDelta(catalog, schema, view, mode) mode: the partition keys of the rows a WINDOW_PARTITION view's window
-// input gained or lost, projected under the view's partition output columns.
+// ComputeDelta mode: the partition keys of the rows a window's input gained or lost.
 constexpr const char *COMPUTE_DELTA_WINDOW_PARTITION_KEYS = "window_partition_keys";
 
 // Timestamp::GetCurrentTimestamp() (used by transactional delta capture) is UTC. Casting now()
@@ -156,8 +155,8 @@ enum class RefreshType : uint8_t {
 // Persisted by name (index into the *_NAMES arrays) in openivm_views JSON metadata.
 enum class SemiAntiJoinType : uint8_t { SEMI, ANTI };
 constexpr const char *SEMI_ANTI_JOIN_TYPE_NAMES[] = {"semi", "anti"};
-// A window partition key read directly from a source, or through a lookup join. A DELTA key is read from the window
-// input's compiled delta, for inputs (a nested top-k) whose changed rows no source delta row names.
+// A window partition key read directly from a source, through a lookup join, or (DELTA) from the window input's
+// compiled delta.
 enum class WindowLineageKind : uint8_t { DIRECT, LOOKUP, LINEAR, DELTA };
 constexpr const char *WINDOW_LINEAGE_KIND_NAMES[] = {"direct", "lookup", "linear", "delta"};
 

@@ -167,9 +167,8 @@ LogicalGet *FindGetInSubtree(LogicalOperator *node, vector<LogicalOperator *> *c
 	return node ? dynamic_cast<LogicalGet *>(node) : nullptr;
 }
 
-// A top-k selects rows by rank, so its delta is not a filtered copy of its scan's delta: a scan insert can evict a
-// selected row. Reasoning that reads a leaf's delta off its scan (FK pruning, key-domain probes, insert-only masks)
-// must not look through one.
+// A top-k's delta is not a filtered copy of its scan's delta (an insert can evict a selected row), so reasoning
+// that reads a leaf's delta off its scan (FK pruning, key probes, insert-only masks) must not look through one.
 static bool ChainHasTopK(const vector<LogicalOperator *> &chain) {
 	return std::any_of(chain.begin(), chain.end(), [](const LogicalOperator *op) {
 		return op->type == LogicalOperatorType::LOGICAL_TOP_N || op->type == LogicalOperatorType::LOGICAL_LIMIT;
@@ -643,7 +642,6 @@ static void GuardKeptOuterJoinsForMask(ClientContext &context, Connection &con, 
 			vector<LogicalOperator *> null_side_chain;
 			LogicalGet *current_null_side_get = FindGetInSubtree(j->children[null_side_child].get(), &null_side_chain);
 			if (ChainHasTopK(null_side_chain)) {
-				// The null side's match keys are not its scan's keys; GetLeafScan agrees.
 				current_null_side_get = nullptr;
 			}
 			auto null_path = path;

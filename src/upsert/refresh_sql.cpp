@@ -1166,61 +1166,40 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.dialect = active_facts.target_dialect;
 		return options;
 	};
-	// Plan ComputeDelta(<view>[, mode]): the rewrite rule compiles the delta plan while it is optimized. `use`
-	// receives the finished plan while the refresh optimizer overrides are still in effect.
-	auto with_compute_delta_plan = [&](const string &mode,
-	                                   const std::function<void(unique_ptr<LogicalOperator> &)> &use) {
+	// Plan ComputeDelta(<view>[, mode]); the rewrite rule compiles the delta plan while it is optimized.
+	auto plan_compute_delta = [&](const string &mode) {
 		string compute_delta = "select * from ComputeDelta('" + SqlUtils::EscapeValue(internal_catalog_name) + "','" +
 		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
-		                       "'" + (mode.empty() ? string() : ",'" + SqlUtils::EscapeValue(mode) + "'") + ");";
+		                       "'" + (mode.empty() ? string() : ",'" + mode + "'") + ");";
 		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
 		auto p = Parser::GetBuiltinParser();
 		p.ParseQuery(compute_delta);
-
 		con.BeginTransaction();
-		try {
-			OPENIVM_DEBUG_PRINT("[UPSERT] Creating planner...\n");
-			Planner planner(planning_context);
-			OPENIVM_DEBUG_PRINT("[UPSERT] CreatePlan...\n");
-			planner.CreatePlan(std::move(p.statements[0]));
-			auto plan = std::move(planner.plan);
-			OPENIVM_DEBUG_PRINT("[UPSERT] Plan created. Running optimizer...\n");
-			// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
-			// delta plan data-independent (the rewrite rule fires within this Optimize()).
-			ScopedDisabledOptimizers disabled_optimizers(
-			    planning_context, string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
-			                          FinalPlanDisabledOptimizers(planning_context, cross_system));
-			Optimizer optimizer(*planner.binder, planning_context);
-			plan = optimizer.Optimize(std::move(plan)); // this transforms the plan into an incremental plan
-			OPENIVM_DEBUG_PRINT("[UPSERT] Optimizer done.\n");
-			con.Rollback();
-			use(plan);
-		} catch (...) {
-			if (con.HasActiveTransaction()) {
-				con.Rollback();
-			}
-			throw;
-		}
+		Planner planner(planning_context);
+		planner.CreatePlan(std::move(p.statements[0]));
+		// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
+		// delta plan data-independent (the rewrite rule fires within this Optimize()).
+		ScopedDisabledOptimizers disabled_optimizers(planning_context,
+		                                             string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
+		                                                 FinalPlanDisabledOptimizers(planning_context, cross_system));
+		Optimizer optimizer(*planner.binder, planning_context);
+		auto plan = optimizer.Optimize(std::move(planner.plan));
+		con.Rollback();
+		return plan;
 	};
-	// A window over a nested top-k: SELECT the partition keys of the rows its input gained or lost (rows the top-k
-	// admitted or evicted included), or "" when there are none.
+	// A window over a nested top-k: SELECT the partition keys of the rows its input gained or lost, or "" if none.
 	auto render_window_partition_keys = [&]() {
-		string keys_sql;
-		with_compute_delta_plan(openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS, [&](unique_ptr<LogicalOperator> &plan) {
-			if (IsEmptyDeltaPlan(plan.get())) {
-				return;
-			}
-			SqlDialect dialect = active_facts.target_dialect;
-			auto ast =
-			    LogicalPlanToAst(planning_context, plan, dialect,
-			                     dialect == SqlDialect::DUCKDB ? SnapshotResolver() : view_time_travel_pins.Resolver(),
-			                     CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
-			auto cte_list = AstToCteList(*ast, dialect);
-			keys_sql = SqlUtils::StripTrailingSemicolon(
-			    cte_list->ToQuery(false, PartitionOutputColumns(metadata.GetGroupColumns(view_name))));
-		});
-		OPENIVM_DEBUG_PRINT("[UPSERT] Window partition keys from the window input delta:\n%s\n", keys_sql.c_str());
-		return keys_sql;
+		auto plan = plan_compute_delta(openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS);
+		if (IsEmptyDeltaPlan(plan.get())) {
+			return string();
+		}
+		SqlDialect dialect = active_facts.target_dialect;
+		auto ast =
+		    LogicalPlanToAst(planning_context, plan, dialect,
+		                     dialect == SqlDialect::DUCKDB ? SnapshotResolver() : view_time_travel_pins.Resolver(),
+		                     CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+		return SqlUtils::StripTrailingSemicolon(
+		    AstToCteList(*ast, dialect)->ToQuery(false, PartitionOutputColumns(metadata.GetGroupColumns(view_name))));
 	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
 	auto dispatch_start = profile_now();
@@ -1764,54 +1743,52 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	} else {
 		auto compute_delta_plan_start = profile_now();
-		with_compute_delta_plan("", [&](unique_ptr<LogicalOperator> &plan) {
-			auto &con_ctx = planning_context;
-			add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
-			string raw_refresh_sql;
-			// The delta rows are written by position; name the internal delta table and its columns.
-			string delta_insert_target = delta_view_name + " (" + SqlUtils::JoinQuotedColumns(column_names) + ")";
-			if (IsEmptyDeltaPlan(plan.get())) {
-				raw_refresh_sql =
-				    BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, active_facts.target_dialect);
-				OPENIVM_DEBUG_PRINT("[UPSERT] Delta plan is empty; generated no-op delta insert for '%s'\n",
-				                    view_name.c_str());
-			} else {
-				try {
-					auto lpts_start = profile_now();
-					SqlDialect dialect = active_facts.target_dialect;
-					auto ast = LogicalPlanToAst(con_ctx, plan, dialect,
-					                            dialect == SqlDialect::DUCKDB ? SnapshotResolver()
-					                                                          : view_time_travel_pins.Resolver(),
-					                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
-					if (ast->NodeType() == "Insert") {
-						auto &insert = static_cast<AstInsertNode &>(*ast);
-						if (StringUtil::CIEquals(insert.target_table, delta_view_name_bare)) {
-							insert.target_table = delta_insert_target;
-						}
+		auto plan = plan_compute_delta("");
+		auto &con_ctx = planning_context;
+		add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
+		string raw_refresh_sql;
+		// The delta rows are written by position; name the internal delta table and its columns.
+		string delta_insert_target = delta_view_name + " (" + SqlUtils::JoinQuotedColumns(column_names) + ")";
+		if (IsEmptyDeltaPlan(plan.get())) {
+			raw_refresh_sql =
+			    BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, active_facts.target_dialect);
+			OPENIVM_DEBUG_PRINT("[UPSERT] Delta plan is empty; generated no-op delta insert for '%s'\n",
+			                    view_name.c_str());
+		} else {
+			try {
+				auto lpts_start = profile_now();
+				SqlDialect dialect = active_facts.target_dialect;
+				auto ast = LogicalPlanToAst(con_ctx, plan, dialect,
+				                            dialect == SqlDialect::DUCKDB ? SnapshotResolver()
+				                                                          : view_time_travel_pins.Resolver(),
+				                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+				if (ast->NodeType() == "Insert") {
+					auto &insert = static_cast<AstInsertNode &>(*ast);
+					if (StringUtil::CIEquals(insert.target_table, delta_view_name_bare)) {
+						insert.target_table = delta_insert_target;
 					}
-					bool emit_spark_hints = dialect == SqlDialect::SPARK &&
-					                        (active_facts.emit_spark_hints ||
-					                         SqlUtils::GetBoolSetting(con_ctx, "openivm_emit_spark_hints", false));
-					auto cte_list = AstToCteList(*ast, dialect, emit_spark_hints);
-					raw_refresh_sql = cte_list->ToQuery(false);
-					if (use_transient_mv_delta && ast->NodeType() == "Insert" && ast->children.size() == 1) {
-						auto inline_cte_list = AstToCteList(*ast->children[0], dialect, emit_spark_hints);
-						inline_delta_select_query =
-						    SqlUtils::StripTrailingSemicolon(inline_cte_list->ToQuery(false, column_names));
-					}
-					add_profile_step("generate_refresh_sql.lpts", lpts_start,
-					                 "delta_sql_bytes=" + to_string(raw_refresh_sql.size()));
-					OPENIVM_DEBUG_PRINT("[UPSERT] ToQuery done. SQL:\n%s\n", raw_refresh_sql.c_str());
-				} catch (const std::exception &e) {
-					OPENIVM_DEBUG_PRINT("[UPSERT] LPTS serialization failed (%s) for view '%s'\n", e.what(),
-					                    view_name.c_str());
-					throw Exception(ExceptionType::EXECUTOR,
-					                "IVM: failed to serialize incremental delta plan for view '" + view_name +
-					                    "': " + e.what());
 				}
+				bool emit_spark_hints = dialect == SqlDialect::SPARK &&
+				                        (active_facts.emit_spark_hints ||
+				                         SqlUtils::GetBoolSetting(con_ctx, "openivm_emit_spark_hints", false));
+				auto cte_list = AstToCteList(*ast, dialect, emit_spark_hints);
+				raw_refresh_sql = cte_list->ToQuery(false);
+				if (use_transient_mv_delta && ast->NodeType() == "Insert" && ast->children.size() == 1) {
+					auto inline_cte_list = AstToCteList(*ast->children[0], dialect, emit_spark_hints);
+					inline_delta_select_query =
+					    SqlUtils::StripTrailingSemicolon(inline_cte_list->ToQuery(false, column_names));
+				}
+				add_profile_step("generate_refresh_sql.lpts", lpts_start,
+				                 "delta_sql_bytes=" + to_string(raw_refresh_sql.size()));
+				OPENIVM_DEBUG_PRINT("[UPSERT] ToQuery done. SQL:\n%s\n", raw_refresh_sql.c_str());
+			} catch (const std::exception &e) {
+				OPENIVM_DEBUG_PRINT("[UPSERT] LPTS serialization failed (%s) for view '%s'\n", e.what(),
+				                    view_name.c_str());
+				throw Exception(ExceptionType::EXECUTOR, "IVM: failed to serialize incremental delta plan for view '" +
+				                                             view_name + "': " + e.what());
 			}
-			delta_query += raw_refresh_sql;
-		});
+		}
+		delta_query += raw_refresh_sql;
 
 		if (has_downstream && view_query_type == RefreshType::SIMPLE_AGGREGATE) {
 			build_snapshot_companion();

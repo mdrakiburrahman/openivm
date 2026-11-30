@@ -450,10 +450,11 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	unique_ptr<AstNode> initial_load_ast;
 	idx_t visible_output_count = DConstants::INVALID_INDEX;
 	string group_recompute_affected_query;
-	string having_predicate;               // HAVING predicate as SQL (for VIEW WHERE clause, empty if no HAVING)
-	bool lpts_fallback = false;            // set when LPTS can't serialize the plan and we fall back to SQL
-	TopKWindowLineage topk_window_lineage; // a window over a nested top-k, proven on the stored plan
-	bool stored_query_has_top_k = false;   // a TOP_N/LIMIT remains below the published ORDER BY/LIMIT
+	string having_predicate;             // HAVING predicate as SQL (for VIEW WHERE clause, empty if no HAVING)
+	bool lpts_fallback = false;          // set when LPTS can't serialize the plan and we fall back to SQL
+	bool stored_query_has_top_k = false; // a TOP_N/LIMIT remains below the published ORDER BY/LIMIT
+	bool window_reads_top_k = false;     // a window reads a nested top-k; its partitions come from the stored plan
+	vector<string> topk_window_partitions;
 	bool stored_query_has_aggregate_filter = false;
 	bool pre_rewrite_has_aggregate_filter = false;
 	bool has_hidden_minmax_having = false;
@@ -508,12 +509,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
 		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
-		// Prove a window over a nested top-k on the stored plan: it carries the totalized top-k order and any hidden
-		// partition key.
-		topk_window_lineage.reads_top_k = WindowReadsNestedTopK(post_rewrite_facts);
-		if (topk_window_lineage.reads_top_k) {
-			BuildTopKWindowPartitionLineageOps(post_rewrite_facts, output_names, topk_window_lineage.partition_columns,
-			                                   topk_window_lineage.ops);
+		window_reads_top_k = WindowReadsNestedTopK(post_rewrite_facts);
+		if (window_reads_top_k) {
+			topk_window_partitions = TopKWindowPartitionColumns(*select_plan, output_names);
 		}
 		if (select_rewrite_needs.distinct && !post_rewrite_facts.aggregates.empty()) {
 			auto &aggregate = *post_rewrite_facts.aggregates.front();
@@ -979,12 +977,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	}
 	auto lineage_start = create_profile_now();
 	if (lpts_fallback) {
-		// The stored query is the user's SQL: it has neither the totalized top-k order nor the hidden partition keys
-		// the lineage was proven with.
-		topk_window_lineage.partition_columns.clear();
-		topk_window_lineage.ops.clear();
+		// The user's SQL lacks the totalized top-k order and hidden partition keys the partitions were proven with.
+		topk_window_partitions.clear();
 	}
-	PopulateDeltaViewModelLineage(view_model, facts, output_names, topk_window_lineage);
+	PopulateDeltaViewModelLineage(view_model, facts, output_names, window_reads_top_k, topk_window_partitions);
 	idx_t lineage_entry_count = 0;
 	string lineage_json = BuildDeltaViewModelLineageJson(view_model, lineage_entry_count);
 	int64_t lineage_duration_ms =
@@ -1027,11 +1023,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		               "' has an unrecognized query pattern. Full refresh will be used.");
 	}
 
-	// A window over a nested top-k keeps the LPTS SQL: recompute must select the same tied rows (totalized order) as
-	// the delta compile, and the hidden partition keys exist only there.
+	// A window over a nested top-k keeps the LPTS SQL, the only one with the totalized order and hidden keys.
 	bool ducklake_window_partition = refresh_type == RefreshType::WINDOW_PARTITION &&
-	                                 (target_is_ducklake || !facts.ducklake_table_info.empty()) &&
-	                                 !topk_window_lineage.reads_top_k;
+	                                 (target_is_ducklake || !facts.ducklake_table_info.empty()) && !window_reads_top_k;
 	if (ducklake_window_partition && !lpts_fallback) {
 		view_query = original_view_query;
 		lpts_fallback = true;
