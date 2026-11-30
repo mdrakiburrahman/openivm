@@ -1183,9 +1183,8 @@ void UpsertDeltaQueriesLocked(ClientContext &context, const FunctionParameters &
 	RefreshViewsLocked(context, parameters, false);
 }
 
-// The delta shape (UNCHANGED, INSERT_ONLY or MIXED) of a native source as the caller's transaction sees it, including
-// its own uncommitted delta rows, or "" when it cannot be read. Counts rows at or after `watermark`, the view's
-// last_update for the source: the rows its refresh program reads.
+// The delta shape (UNCHANGED, INSERT_ONLY or MIXED) of a native source's rows at or after `watermark`, as the caller's
+// transaction sees them including its uncommitted rows; "" when unreadable.
 static string CallerTransactionDeltaShape(ClientContext &context, const RefreshMetadata::DeltaSource &source,
                                           const Value &watermark) {
 	if (watermark.IsNull()) {
@@ -1209,8 +1208,7 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 	}
 	vector<StorageIndex> column_ids = {StorageIndex(timestamp_column.StorageOid()),
 	                                   StorageIndex(multiplicity_column.StorageOid())};
-	// Rows below the watermark stay only for lagging views: the pushed-down filter lets zone maps skip them.
-	TableFilterSet filters;
+	TableFilterSet filters; // zone maps skip rows kept only for lagging views
 	filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
 	                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::TIMESTAMP(since)));
 	auto &transaction = DuckTransaction::Get(context, delta->catalog);
@@ -1246,9 +1244,8 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 	return changed ? "INSERT_ONLY" : "UNCHANGED";
 }
 
-// The materialized-view names, read once per transactional refresh program and shared by its nodes: a source that
-// is a materialized view gets its deltas from an earlier node, so its shape is never read in advance. Mirrors
-// FindViewKey: a view without a recorded catalog matches the source's catalog.
+// Materialized-view names, read once per transactional refresh program: an earlier node writes such a source's deltas,
+// so its shape is never read in advance. Like FindViewKey, a view without a recorded catalog matches any catalog.
 struct MaterializedViewNames {
 	bool loaded = false;
 	bool readable = false;
@@ -1315,27 +1312,22 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	OPENIVM_DEBUG_PRINT("[REFRESH] Checked %zu DuckLake sources in the caller transaction for %s\n",
 	                    conservative_activity.sources.size(), view_name.c_str());
 
-	// The planning connection cannot see transaction-local delta rows, so the join rule compiles without reading
-	// deltas (compile_only). The returned SQL executes right away through the caller context, so the delta shapes
-	// the caller's transaction sees now, including its own uncommitted rows, are exact facts for it, and the join
-	// rule prunes the terms of unchanged sources and FK-cancelled insert-only parents from them.
-	// Earlier pipeline nodes and refresh hooks have not executed yet and may write deltas: a source that is a
-	// materialized view, and every source once a hook runs earlier in the program, stays unknown.
-	// Only the join rule reads delta shapes, so a view without a join skips reading them.
+	// The planning connection cannot see transaction-local deltas, so the join rule compiles without reading them
+	// (compile_only). The program runs right away in the caller's transaction, so the delta shapes it sees now are
+	// exact facts for join pruning, except for sources written earlier in the program: materialized views, and all
+	// sources after a refresh hook. Only joins use shapes.
 	auto facts = openivm::CompileFacts::Default();
 	facts.compile_only = true;
 	if (shapes_are_exact && has_join) {
-		// The view's record (its openivm_delta_tables rows, with the watermarks) and the program's materialized-view
-		// names, matched per source here.
 		RefreshMetadata record_reader(metadata_con);
 		auto record = record_reader.LoadView(view_name);
-		// A full refresh recomputes the view without join terms; its record answers the type without SQL.
+		// A full refresh has no join terms.
 		if (record && (record_reader.GetViewType(view_name) == RefreshType::FULL_REFRESH ||
 		               StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full"))) {
 			record.reset();
 		}
 		if (record && view_names.Load(metadata_con)) {
-			// Mirrors SourcePredicate: legacy rows without a source catalog or schema belong to the source's.
+			// Like SourcePredicate, a delta row without a source catalog or schema matches the source's.
 			auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
 				for (auto &row : record->deltas) {
 					auto field = [&](const char *name) {
@@ -1552,8 +1544,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		ordered_nodes.emplace_back(node, location);
 	}
 
-	// Delta shapes read now hold for a node only while no refresh hook has run before it in the program.
-	bool hook_before = false;
+	bool hook_before = false; // shapes read now hold only for nodes before any hook
 	MaterializedViewNames view_names;
 	for (auto &entry : ordered_nodes) {
 		auto &node = entry.first;
