@@ -1296,10 +1296,18 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 		// watermarks) and the materialized-view names.
 		RefreshMetadata record_reader(metadata_con);
 		auto record = record_reader.LoadView(view_name);
-		auto views = metadata_con.Query("SELECT view_catalog, COALESCE(view_schema, 'main'), "
-		                                "COALESCE(view_sql_name, view_name) FROM " +
-		                                string(openivm::VIEWS_TABLE));
-		if (record && !views->HasError()) {
+		// A full refresh recomputes the view without join terms; its record answers the type without SQL.
+		if (record && (record_reader.GetViewType(view_name) == RefreshType::FULL_REFRESH ||
+		               StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full"))) {
+			record.reset();
+		}
+		unique_ptr<QueryResult> views;
+		if (record) {
+			views = metadata_con.Query("SELECT view_catalog, COALESCE(view_schema, 'main'), "
+			                           "COALESCE(view_sql_name, view_name) FROM " +
+			                           string(openivm::VIEWS_TABLE));
+		}
+		if (views && !views->HasError()) {
 			auto view_rows = views->Collection().GetRows();
 			// Mirrors FindViewKey: a NULL view_catalog matches the source's catalog.
 			auto is_materialized_view = [&](const string &catalog, const string &schema, const string &table) {

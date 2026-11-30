@@ -390,3 +390,86 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+# ==========================================
+# Lossy casts on the join keys disable FK pruning. INTEGER to FLOAT merges 16777216 and 16777217, so the new parent
+# 16777217 matches the existing child 16777216 although it is an unreferenced, insert-only parent key.
+# ==========================================
+
+statement ok
+CREATE TABLE cast_parent(id INTEGER PRIMARY KEY, label VARCHAR);
+
+statement ok
+CREATE TABLE cast_child(id INTEGER, parent_id INTEGER REFERENCES cast_parent(id));
+
+statement ok
+INSERT INTO cast_parent VALUES (1, 'one'), (16777216, 'big'), (33554432, 'bigger');
+
+statement ok
+INSERT INTO cast_child VALUES (10, 1), (20, 16777216), (30, 33554432);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_cast_fk AS
+    SELECT c.id, COUNT(*) AS n
+    FROM cast_child c JOIN cast_parent p ON CAST(c.parent_id AS FLOAT) = CAST(p.id AS FLOAT)
+    GROUP BY c.id;
+
+statement ok
+INSERT INTO cast_parent VALUES (16777217, 'big+1');
+
+statement ok
+PRAGMA refresh('mv_cast_fk');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_cast_fk EXCEPT ALL
+            SELECT c.id, COUNT(*) FROM cast_child c JOIN cast_parent p
+            ON CAST(c.parent_id AS FLOAT) = CAST(p.id AS FLOAT) GROUP BY c.id)),
+       (SELECT count(*) FROM (SELECT c.id, COUNT(*) FROM cast_child c JOIN cast_parent p
+            ON CAST(c.parent_id AS FLOAT) = CAST(p.id AS FLOAT) GROUP BY c.id EXCEPT ALL SELECT * FROM mv_cast_fk));
+----
+0	0
+
+# The same inside a transaction, where the refresh reads the parent as INSERT_ONLY and the child as UNCHANGED:
+# 33554433 rounds to the existing child key 33554432.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO cast_parent VALUES (33554433, 'bigger+1');
+
+statement ok
+PRAGMA refresh('mv_cast_fk');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_cast_fk EXCEPT ALL
+            SELECT c.id, COUNT(*) FROM cast_child c JOIN cast_parent p
+            ON CAST(c.parent_id AS FLOAT) = CAST(p.id AS FLOAT) GROUP BY c.id)),
+       (SELECT count(*) FROM (SELECT c.id, COUNT(*) FROM cast_child c JOIN cast_parent p
+            ON CAST(c.parent_id AS FLOAT) = CAST(p.id AS FLOAT) GROUP BY c.id EXCEPT ALL SELECT * FROM mv_cast_fk));
+----
+0	0
+
+# A widening integer cast keeps the keys exact, so FK pruning still applies and the result stays exact.
+statement ok
+CREATE MATERIALIZED VIEW mv_cast_fk_exact AS
+    SELECT c.id, COUNT(*) AS n
+    FROM cast_child c JOIN cast_parent p ON CAST(c.parent_id AS BIGINT) = CAST(p.id AS BIGINT)
+    GROUP BY c.id;
+
+statement ok
+INSERT INTO cast_parent VALUES (16777220, 'big+4');
+
+statement ok
+PRAGMA refresh('mv_cast_fk_exact');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_cast_fk_exact EXCEPT ALL
+            SELECT c.id, COUNT(*) FROM cast_child c JOIN cast_parent p
+            ON CAST(c.parent_id AS BIGINT) = CAST(p.id AS BIGINT) GROUP BY c.id)),
+       (SELECT count(*) FROM (SELECT c.id, COUNT(*) FROM cast_child c JOIN cast_parent p
+            ON CAST(c.parent_id AS BIGINT) = CAST(p.id AS BIGINT) GROUP BY c.id EXCEPT ALL SELECT * FROM mv_cast_fk_exact));
+----
+0	0

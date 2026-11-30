@@ -114,11 +114,13 @@ def run_scenario(
     changed_before_compile=None,
     changed_after_compile=None,
     plain_tables=False,
+    extra_setup="",
+    after_compile_sql=None,
 ):
     """Compile with the deltas of `changed_before_compile` pending, then add those of `changed_after_compile`.
 
     By default the program is compiled before any change, as a Spark program is, and the sources the facts do not
-    declare UNCHANGED change afterwards."""
+    declare UNCHANGED change afterwards. `after_compile_sql`, when given, replaces those changes."""
     database = root / name / "x.db"
     database.parent.mkdir()
     before = changed_before_compile or []
@@ -127,7 +129,7 @@ def run_scenario(
     run_duckdb(
         binary,
         database,
-        f"{tables_sql(sizes, plain_tables)}\nCREATE MATERIALIZED VIEW mv AS {query};\n"
+        f"{tables_sql(sizes, plain_tables)}\n{extra_setup}\nCREATE MATERIALIZED VIEW mv AS {query};\n"
         + "".join(changes(t) for t in before),
     )
     native = compile_program(binary, database, "mv", "duckdb", shapes)
@@ -144,7 +146,9 @@ def run_scenario(
         low, high = count if isinstance(count, tuple) else (count, count)
         if not low <= found <= high:
             raise AssertionError(f"{name}: expected {count} matches of {needle!r} in the Spark delta, got {found}")
-    if changed_after_compile:
+    if after_compile_sql is not None:
+        run_duckdb(binary, database, after_compile_sql)
+    elif changed_after_compile:
         run_duckdb(binary, database, "".join(changes(t) for t in changed_after_compile))
     program = list(native)
     for position, sql in zip(native_delta_positions, spark_deltas):
@@ -265,6 +269,21 @@ def main():
             {"a": GENERAL, "b": GENERAL, "c": GENERAL},
             changed_before_compile=["a"],
             changed_after_compile=["b"],
+        )
+        # A lossy key cast (INTEGER to FLOAT merges 16777216 and 16777217) disables FK pruning: the insert-only
+        # parent 16777217 matches the unchanged child row 16777216, so its delta term must survive.
+        run_scenario(
+            binary,
+            root,
+            "lossy_cast_fk",
+            {"a": 10, "b": 10},
+            "SELECT a.id, COUNT(*) AS n FROM a JOIN b ON CAST(a.k AS FLOAT) = CAST(b.id AS FLOAT) GROUP BY a.id",
+            {"a": UNCHANGED, "b": "INSERT_ONLY"},
+            plain_tables=True,
+            extra_setup="INSERT INTO b VALUES (16777216, 0, 0);\n"
+            "INSERT INTO a VALUES (500, 16777216, 1);\n"
+            "PRAGMA openivm_declare_rely_fk('a', 'k', 'b', 'id');",
+            after_compile_sql="INSERT INTO b VALUES (16777217, 0, 0);",
         )
 
 

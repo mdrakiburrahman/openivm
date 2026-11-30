@@ -117,10 +117,11 @@ SELECT (SELECT count(*) FROM (SELECT * FROM txn_proj EXCEPT ALL
 0	0
 
 # A before-hook runs inside the refresh program and may change a source after the shapes are read, so a node
-# behind a hook is compiled without them. Here the hook inserts into tc, which has no other pending change.
+# behind a hook is compiled without them. Here the hook inserts into tc, which has no other pending change, rows
+# whose ids match existing ta.v values: had tc been pruned as unchanged, the MV would miss their join rows.
 statement ok
 INSERT INTO openivm_refresh_hooks
-SELECT view_name, 'INSERT INTO tc VALUES (300, 1, 2), (301, 2, 3)', 'before' FROM openivm_views
+SELECT view_name, 'INSERT INTO tc VALUES (1, 2, 3), (2, 3, 4)', 'before' FROM openivm_views
 WHERE view_sql_name = 'txn_agg';
 
 statement ok

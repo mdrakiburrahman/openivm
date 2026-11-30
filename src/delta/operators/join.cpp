@@ -107,11 +107,19 @@ static column_binding_set_t RenumberBindings(const vector<ColumnBinding> &bindin
 	return result;
 }
 
-// The column a join key refers to, looking through casts.
+// An integer cast either keeps the value exactly or fails, so equal results come from equal inputs.
+static bool IsExactIntegerCast(const LogicalType &from, const LogicalType &to) {
+	return from.IsIntegral() && to.IsIntegral() && !from.HasAlias() && !to.HasAlias();
+}
+
+// The column a join key refers to, looking only through exact casts. FK pruning and the key-domain probe compare the
+// underlying columns, which is sound only if equal keys imply equal columns: a lossy cast (for example INTEGER to
+// FLOAT, which merges 16777216 and 16777217) can make a new key match an existing row.
 static bool TryGetDeltaJoinColumnRef(Expression &expr, ColumnBinding &binding) {
 	if (BoundCastExpression::IsCast(expr)) {
-		return TryGetDeltaJoinColumnRef(*BoundCastExpression::ChildMutable(expr.Cast<BoundFunctionExpression>()),
-		                                binding);
+		auto &child = *BoundCastExpression::ChildMutable(expr.Cast<BoundFunctionExpression>());
+		return IsExactIntegerCast(child.GetReturnType(), expr.GetReturnType()) &&
+		       TryGetDeltaJoinColumnRef(child, binding);
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 		return false;
@@ -1932,12 +1940,15 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		if (fk_pruning_enabled) {
 			// A nested compile of a shared subtree reads a subset of the sources its parent already checked.
 			auto sources = leaf_sources(join_facts.leaves);
-			auto &checked = input.context.sources_without_fk_declarations;
-			if (!std::all_of(sources.begin(), sources.end(),
-			                 [&](const string &source) { return checked.count(source) > 0; })) {
+			auto &checked = input.context.source_sets_without_fk_declarations;
+			auto within_checked = std::any_of(checked.begin(), checked.end(), [&](const case_insensitive_set_t &set) {
+				return std::all_of(sources.begin(), sources.end(),
+				                   [&](const string &source) { return set.count(source) > 0; });
+			});
+			if (!within_checked) {
 				declarations = openivm::ReadConstraintDeclarations(context, sources);
 				if (declarations.empty()) {
-					checked.insert(sources.begin(), sources.end());
+					checked.push_back(sources);
 				}
 			}
 			declarations_read = true;
