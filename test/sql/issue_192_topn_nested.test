@@ -816,3 +816,166 @@ SELECT COUNT(*) FROM (
 0
 
 endloop
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A top-k inside a join input: an insert into the top-k's source evicts a selected row, so the join leaf's delta is
+# not its scan's delta. FK pruning and key-domain probes must not read the leaf's delta off its scan.
+# ---------------------------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE tj_parent(id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+CREATE TABLE tj_child(id INTEGER, parent_id INTEGER REFERENCES tj_parent(id));
+
+statement ok
+INSERT INTO tj_parent VALUES (1, 10);
+
+statement ok
+INSERT INTO tj_child VALUES (100, 1), (101, 1);
+
+statement ok
+CREATE MATERIALIZED VIEW tj_top1 AS SELECT c.id, t.id AS pid FROM tj_child c JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 1) t ON c.parent_id = t.id;
+
+statement ok
+CREATE VIEW expected_tj_top1 AS SELECT c.id, t.id AS pid FROM tj_child c JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 1) t ON c.parent_id = t.id;
+
+statement ok
+CREATE MATERIALIZED VIEW tj_top2_agg AS SELECT t.v, COUNT(*) AS n FROM tj_child c JOIN (SELECT id, v FROM tj_parent ORDER BY v DESC LIMIT 2) t ON c.parent_id = t.id GROUP BY t.v;
+
+statement ok
+CREATE VIEW expected_tj_top2_agg AS SELECT t.v, COUNT(*) AS n FROM tj_child c JOIN (SELECT id, v FROM tj_parent ORDER BY v DESC, id LIMIT 2) t ON c.parent_id = t.id GROUP BY t.v;
+
+statement ok
+CREATE MATERIALIZED VIEW tj_left AS SELECT c.id, t.id AS pid FROM tj_child c LEFT JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 2) t ON c.parent_id = t.id;
+
+statement ok
+CREATE VIEW expected_tj_left AS SELECT c.id, t.id AS pid FROM tj_child c LEFT JOIN (SELECT id FROM tj_parent ORDER BY id DESC LIMIT 2) t ON c.parent_id = t.id;
+
+query I
+SELECT COUNT(*) FROM openivm_views WHERE view_sql_name LIKE 'tj_%' AND type = 3;
+----
+0
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 1, insert-only: a new parent with no child evicts the selected parent.
+statement ok
+INSERT INTO tj_parent VALUES (2, 20);
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 2: new parents enter and leave the selection while children are added and removed, in one batch.
+statement ok
+INSERT INTO tj_parent VALUES (3, 5), (4, 40);
+
+statement ok
+INSERT INTO tj_child VALUES (103, 4), (104, 2), (105, 3);
+
+statement ok
+DELETE FROM tj_child WHERE id = 100;
+
+statement ok
+INSERT INTO tj_parent VALUES (6, 60);
+
+statement ok
+DELETE FROM tj_parent WHERE id = 6;
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 3: the selected parent loses its children and is deleted, so a lower parent is promoted; a new one enters.
+statement ok
+DELETE FROM tj_child WHERE parent_id = 4;
+
+statement ok
+DELETE FROM tj_parent WHERE id = 4;
+
+statement ok
+INSERT INTO tj_parent VALUES (5, 50);
+
+statement ok
+INSERT INTO tj_child VALUES (106, 5), (107, 1);
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+# Round 4, insert-only again, with FK pruning disabled.
+statement ok
+SET openivm_fk_pruning = false;
+
+statement ok
+INSERT INTO tj_parent VALUES (7, 70), (8, 1);
+
+statement ok
+INSERT INTO tj_child VALUES (108, 7);
+
+foreach mv tj_top1 tj_top2_agg tj_left
+
+statement ok
+PRAGMA refresh('{mv}');
+
+query I
+SELECT COUNT(*) FROM (
+    (SELECT * FROM {mv} EXCEPT ALL SELECT * FROM expected_{mv})
+    UNION ALL
+    (SELECT * FROM expected_{mv} EXCEPT ALL SELECT * FROM {mv})
+);
+----
+0
+
+endloop
+
+statement ok
+SET openivm_fk_pruning = true;

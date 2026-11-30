@@ -25,7 +25,7 @@ struct DeltaJoinKeyProbe {
 // The scan at the bottom of node's unary chain, or nullptr when the chain branches first. When chain is given, the
 // operators above the scan are appended to it, outermost first.
 LogicalGet *FindGetInSubtree(LogicalOperator *node, vector<LogicalOperator *> *chain = nullptr);
-// The leaf's own scan, or the scan at the bottom of its unary chain.
+// The leaf's own scan, or the scan at the bottom of its unary chain; nullptr when that chain passes a top-k.
 LogicalGet *GetLeafScan(const JoinLeafInfo &leaf);
 // The compile-fact delta shape recorded for table (empty when none is), matching partially qualified names.
 // When several keys match, the least optimistic shape wins.
