@@ -7,6 +7,8 @@
 #include "upsert/refresh_internal.hpp"
 
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -1295,16 +1297,54 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 	return sql;
 }
 
+RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
+                                   const string &alias, const vector<string> &columns,
+                                   const vector<string> &expressions) {
+	RowIdentity identity {Settings::Get<DefaultCollationSetting>(context), dialect};
+	if (dialect == SqlDialect::DUCKDB) {
+		string select, unused;
+		BuildAliasedSourceLists(columns, expressions, select, unused, alias);
+		if (columns.empty()) {
+			select = "*";
+		}
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery("SELECT " + select + " FROM " + relation + " " + alias);
+		Planner planner(context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		identity.columns = columns.empty() ? IdentifiersToStrings(planner.names) : columns;
+		identity.types = std::move(planner.types);
+	}
+	return identity;
+}
+
+// Tuple unions in the aux state distinguish spellings, while join predicates and
+// an explicit SELECT DISTINCT continue to use the user's SQL comparison.
+static string SemiAntiTupleSet(const vector<string> &columns, const vector<LogicalType> &types,
+                               const RowIdentity &identity, const vector<string> &arms) {
+	auto csv = SqlUtils::JoinQuotedColumns(columns);
+	auto keys = identity.KeyList(columns, types);
+	if (keys == csv) {
+		return StringUtil::Join(arms, "\nUNION\n");
+	}
+	return "SELECT " + identity.GroupedSelect(columns, types) + " FROM (" + StringUtil::Join(arms, "\nUNION ALL\n") +
+	       ") openivm_saj_tuples GROUP BY " + keys;
+}
+
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
                                       const vector<string> &left_cols, const vector<string> &left_exprs, bool replace,
-                                      bool null_aware, const string &null_aware_right_expr) {
+                                      bool null_aware, const string &null_aware_right_expr,
+                                      const RowIdentity &identity) {
 	string left_cols_csv = SqlUtils::JoinQuotedColumns(left_cols);
-	string left_cols_qualified = SqlUtils::JoinQualifiedQuotedColumns(left_cols, left_alias);
+	auto types = identity.TypesOf(left_cols);
+	string left_group = identity.KeyList(left_cols, types);
+	string left_grouped = identity.GroupedSelect(left_cols, types);
+	string match_group = identity.KeyList(left_cols, types, left_alias + ".");
+	string match_grouped = identity.GroupedSelect(left_cols, types, left_alias + ".");
 	string left_cols_lc = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "lc");
 	string left_cols_mc = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "mc");
-	string lc_mc_match = SqlUtils::BuildNullSafeMatch(left_cols, "lc", "mc");
+	string lc_mc_match = identity.Match(left_cols, types, "lc", "mc");
 	string left_source_select;
 	string unused_group_list;
 	BuildAliasedSourceLists(left_cols, left_exprs, left_source_select, unused_group_list, left_alias);
@@ -1335,11 +1375,10 @@ string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &
 	}
 	return CreateAuxTablePrefix(target_table, replace) + " AS WITH left_source AS (SELECT " + left_source_select +
 	       " FROM " + left_source + " " + left_alias + left_source_filter + "), left_counts AS (SELECT " +
-	       left_cols_csv + ", count(*)::BIGINT AS _left_count FROM left_source GROUP BY " + left_cols_csv +
-	       "), match_counts AS (SELECT " + left_cols_qualified +
-	       ", count(*)::BIGINT AS _match_count FROM (SELECT DISTINCT " + left_cols_csv + " FROM left_source) " +
-	       left_alias + " JOIN " + right_source + " " + right_alias + " ON " + match_predicate + " GROUP BY " +
-	       left_cols_qualified + ")" + right_stats_cte + " SELECT " + left_cols_lc +
+	       left_grouped + ", count(*)::BIGINT AS _left_count FROM left_source GROUP BY " + left_group +
+	       "), match_counts AS (SELECT " + match_grouped + ", count(*)::BIGINT AS _match_count FROM (SELECT " +
+	       left_cols_csv + " FROM left_counts) " + left_alias + " JOIN " + right_source + " " + right_alias + " ON " +
+	       match_predicate + " GROUP BY " + match_group + ")" + right_stats_cte + " SELECT " + left_cols_lc +
 	       ", lc._left_count, coalesce(mc._match_count, 0)::BIGINT AS _match_count" + right_stats_select +
 	       " FROM left_counts lc LEFT JOIN match_counts mc ON " + lc_mc_match + right_stats_from;
 }
@@ -1677,11 +1716,26 @@ static string RenderSemiAntiTerm(const SelectStatement &parsed, const vector<Sem
 			            SemiAntiLeafDelta(sources[i], catalog_prefix, "-" + mult_col + " AS " + mult, "");
 		} else if (state == SemiAntiLeafState::OLD_BAG) {
 			// Before the delta: current rows without the net insertions, plus the net deletions.
-			auto net = "sum(" + mult_col + ") AS openivm_saj_n";
-			relation = "SELECT * FROM (" + relation + " EXCEPT ALL " +
-			           SemiAntiLeafDelta(sources[i], catalog_prefix, net, "sum(" + mult_col + ") > 0") +
-			           ") openivm_saj_kept UNION ALL " +
-			           SemiAntiLeafDelta(sources[i], catalog_prefix, net, "sum(" + mult_col + ") < 0");
+			auto &identity = sources[i].identity;
+			auto csv = SqlUtils::JoinQuotedColumns(identity.columns);
+			auto keys = identity.KeyList(identity.columns, identity.types);
+			if (keys == csv) {
+				auto net = "sum(" + mult_col + ") AS openivm_saj_n";
+				relation = "SELECT * FROM (" + relation + " EXCEPT ALL " +
+				           SemiAntiLeafDelta(sources[i], catalog_prefix, net, "sum(" + mult_col + ") > 0") +
+				           ") openivm_saj_kept UNION ALL " +
+				           SemiAntiLeafDelta(sources[i], catalog_prefix, net, "sum(" + mult_col + ") < 0");
+			} else {
+				// EXCEPT ALL can remove the wrong spelling under a collation. Consolidate current - delta
+				// by physical row identity, then expand the old counts back to a bag.
+				auto changes = SemiAntiLeafDelta(sources[i], catalog_prefix, "-" + mult_col + " AS openivm_saj_n", "");
+				relation = "SELECT " + csv + " FROM (SELECT " +
+				           identity.GroupedSelect(identity.columns, identity.types) +
+				           ", sum(openivm_saj_n)::BIGINT AS openivm_saj_n FROM (" +
+				           "SELECT *, 1::INTEGER AS openivm_saj_n FROM " + sources[i].table_sql +
+				           " UNION ALL BY NAME " + changes + ") openivm_saj_signed GROUP BY " + keys +
+				           ") openivm_saj_old_rows, generate_series(1, openivm_saj_n)";
+			}
 		}
 		if (state == SemiAntiLeafState::CURRENT && (!scope || scope->leaf_cols[i].empty())) {
 			// A current leaf is its resolved relation itself, which avoids parsing a subquery per leaf.
@@ -1989,7 +2043,8 @@ string SemiAntiInputRelation(const string &input, bool derived, const std::funct
 
 string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
                                const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
-                               const string &old_rows, const string &catalog_prefix, const SemiAntiInputScope *scope) {
+                               const string &old_rows, const string &catalog_prefix, const SemiAntiInputScope *scope,
+                               const RowIdentity &identity) {
 	auto parsed = ParseSemiAntiInput(input);
 	vector<idx_t> changed;
 	for (idx_t i = 0; i < sources.size(); i++) {
@@ -2036,9 +2091,11 @@ string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
 		      RenderSemiAntiTerm(*parsed, sources, states, catalog_prefix, no_mults) + ") openivm_saj_old";
 	}
 	OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Non-linear input diff: %zu leaves, %zu changed\n", sources.size(), changed.size());
-	return "(SELECT " + cols_csv + ", sum(openivm_saj_d)::INTEGER AS " + string(openivm::MULTIPLICITY_COL) +
-	       signed_cols + " FROM (SELECT " + cols_csv + ", 1 AS openivm_saj_d FROM (" + current +
-	       ") openivm_saj_new UNION ALL " + old + ") GROUP BY " + cols_csv + " HAVING sum(openivm_saj_d) <> 0)";
+	auto types = identity.TypesOf(cols);
+	return "(SELECT " + identity.GroupedSelect(cols, types) + ", sum(openivm_saj_d)::INTEGER AS " +
+	       string(openivm::MULTIPLICITY_COL) + signed_cols + " FROM (SELECT " + cols_csv +
+	       ", 1 AS openivm_saj_d FROM (" + current + ") openivm_saj_new UNION ALL " + old + ") GROUP BY " +
+	       identity.KeyList(cols, types) + " HAVING sum(openivm_saj_d) <> 0)";
 }
 
 string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
@@ -2102,7 +2159,8 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
                                 const string &left_last_update, const string &right_last_update,
                                 const string &catalog_prefix, bool null_aware, const string &null_aware_left_col,
                                 const string &null_aware_right_expr, bool distinct_output, const string &stats_table,
-                                bool single_action_merge, bool has_right_delta, bool drop_temp_tables) {
+                                bool single_action_merge, bool has_right_delta, bool drop_temp_tables,
+                                const RowIdentity &identity) {
 	if (left_cols.empty() || output_cols.empty() || aux_table.empty() || right_delta_source.empty() ||
 	    right_last_update.empty()) {
 		throw InternalException("CompileSemiAntiRecompute called with incomplete metadata for view '%s'", view_name);
@@ -2132,19 +2190,23 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	    null_aware_anti && CorrelatedRightCounts(right_filter, null_aware_right_expr, left_alias);
 
 	string left_cols_csv = SqlUtils::JoinQuotedColumns(left_cols);
-	string output_cols_csv = SqlUtils::JoinQuotedColumns(output_cols);
-	string left_cols_i = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "i");
-	string left_cols_l = SqlUtils::JoinQualifiedQuotedColumns(left_cols, left_alias);
-	string left_cols_old = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "_old");
-	string left_cols_cur = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "_cur");
+	const auto left_types = identity.TypesOf(left_cols);
+	const auto output_types = identity.TypesOf(output_cols);
+	auto left_group = identity.KeyList(left_cols, left_types);
+	auto left_grouped = identity.GroupedSelect(left_cols, left_types);
+	auto joined_group = identity.KeyList(left_cols, left_types, left_alias + ".");
+	auto joined_grouped = identity.GroupedSelect(left_cols, left_types, left_alias + ".");
+	auto left_match = [&](const string &a, const string &b) {
+		return identity.Match(left_cols, left_types, a, b);
+	};
+	auto output_match = [&](const string &a, const string &b) {
+		return identity.Match(output_cols, output_types, a, b);
+	};
 	string output_old = SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_old");
 	string output_cur = SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_cur");
 
-	string aux_i_match = SqlUtils::BuildNullSafeMatch(left_cols, "_aux", "i");
-	string old_cur_match = SqlUtils::BuildNullSafeMatch(left_cols, "_old", "_cur");
-	string aff_old_match = SqlUtils::BuildNullSafeMatch(left_cols, "_aff", "_old");
-	string aff_cur_match = SqlUtils::BuildNullSafeMatch(left_cols, "_aff", "_cur");
-	string data_match = SqlUtils::BuildNullSafeMatch(output_cols, "_v", "_d");
+	string aff_cur_match = left_match("_aff", "_cur");
+	string data_match = output_match("_v", "_d");
 	string left_delta_select;
 	string left_delta_group;
 	BuildAliasedSourceLists(left_cols, left_exprs, left_delta_select, left_delta_group, left_alias);
@@ -2173,39 +2235,52 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	};
 	// A side without changes reads an empty relation instead of a statement-built temp table.
 	if (has_left_delta) {
-		create_temp(dleft_table, "\n  SELECT " + left_delta_select + ", SUM(" + left_alias + "." + mult +
-		                             ")::BIGINT AS openivm_saj_dmult\n  FROM " + left_delta_q + " " + left_alias +
-		                             "\n  WHERE " + left_alias + "." + left_ts + left_delta_filter + "\n  GROUP BY " +
-		                             left_delta_group + "\n  HAVING SUM(" + left_alias + "." + mult + ") <> 0");
+		if (left_group != left_cols_csv) {
+			create_temp(dleft_table,
+			            "\n  SELECT " + left_grouped +
+			                ", SUM(openivm_saj_weight)::BIGINT AS openivm_saj_dmult FROM (SELECT " + left_delta_select +
+			                ", " + left_alias + "." + mult + " AS openivm_saj_weight FROM " + left_delta_q + " " +
+			                left_alias + " WHERE " + left_alias + "." + left_ts + left_delta_filter +
+			                ") openivm_saj_input GROUP BY " + left_group + " HAVING SUM(openivm_saj_weight) <> 0");
+		} else {
+			create_temp(dleft_table, "\n  SELECT " + left_delta_select + ", SUM(" + left_alias + "." + mult +
+			                             ")::BIGINT AS openivm_saj_dmult\n  FROM " + left_delta_q + " " + left_alias +
+			                             "\n  WHERE " + left_alias + "." + left_ts + left_delta_filter +
+			                             "\n  GROUP BY " + left_delta_group + "\n  HAVING SUM(" + left_alias + "." +
+			                             mult + ") <> 0");
+		}
 	} else {
 		dleft_q = "(SELECT " + left_cols_csv + ", 0::BIGINT AS openivm_saj_dmult FROM " + aux_q + " WHERE false)";
 	}
 	if (has_right_delta) {
-		create_temp(dright_table, "\n  SELECT " + left_cols_l + ", SUM(" + right_alias + "." + mult +
+		create_temp(dright_table, "\n  SELECT " + joined_grouped + ", SUM(" + right_alias + "." + mult +
 		                              ")::BIGINT AS openivm_saj_dmatch\n  FROM " + aux_q + " " + left_alias + " JOIN " +
 		                              right_delta_q + " " + right_alias + " ON " + match_predicate + "\n  WHERE " +
-		                              right_ts + "\n  GROUP BY " + left_cols_l + "\n  HAVING SUM(" + right_alias + "." +
-		                              mult + ") <> 0");
+		                              right_ts + "\n  GROUP BY " + joined_group + "\n  HAVING SUM(" + right_alias +
+		                              "." + mult + ") <> 0");
 	} else {
 		dright_q = "(SELECT " + left_cols_csv + ", 0::BIGINT AS openivm_saj_dmatch FROM " + aux_q + " WHERE false)";
 	}
 
 	// Tuples whose visibility can change; with uncorrelated NOT IN statistics, every tuple when the
 	// right side becomes empty or non-empty, or gains or loses NULLs.
-	string aff_sources =
-	    "SELECT " + left_cols_csv + " FROM " + dleft_q + "\nUNION\nSELECT " + left_cols_csv + " FROM " + dright_q;
+	vector<string> key_arms {"SELECT " + left_cols_csv + " FROM " + dleft_q,
+	                         "SELECT " + left_cols_csv + " FROM " + dright_q};
+	vector<string> aff_arms = key_arms;
 	if (null_aware_anti) {
 		if (correlated_right_filter) {
 			create_temp(dright_stats_table,
-			            "\n  SELECT " + left_cols_l + ", SUM(" + right_alias + "." + mult +
+			            "\n  SELECT " + joined_grouped + ", SUM(" + right_alias + "." + mult +
 			                ")::BIGINT AS d_right_count, SUM(CASE WHEN " + null_aware_right_expr + " IS NULL THEN " +
 			                right_alias + "." + mult + " ELSE 0 END)::BIGINT AS d_right_null_count\n  FROM " + aux_q +
 			                " " + left_alias + " JOIN " + right_delta_q + " " + right_alias + " ON " +
 			                (right_filter.empty() ? string("true") : right_filter) + "\n  WHERE " + right_ts +
-			                "\n  GROUP BY " + left_cols_l + "\n  HAVING SUM(" + right_alias + "." + mult +
+			                "\n  GROUP BY " + joined_group + "\n  HAVING SUM(" + right_alias + "." + mult +
 			                ") <> 0 OR SUM(CASE WHEN " + null_aware_right_expr + " IS NULL THEN " + right_alias + "." +
 			                mult + " ELSE 0 END) <> 0");
-			aff_sources += "\nUNION\nSELECT " + left_cols_csv + " FROM " + dright_stats_q;
+			auto stats_arm = "SELECT " + left_cols_csv + " FROM " + dright_stats_q;
+			key_arms.push_back(stats_arm);
+			aff_arms.push_back(std::move(stats_arm));
 		} else {
 			create_temp(dright_stats_table, "\n  SELECT COALESCE(SUM(" + right_alias + "." + mult +
 			                                    "), 0)::BIGINT AS d_right_count, COALESCE(SUM(CASE WHEN " +
@@ -2225,14 +2300,15 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 			       " SET _right_count = rs._right_count, _right_null_count = "
 			       "rs._right_null_count FROM " +
 			       right_stats_q + " rs;\n\n";
-			aff_sources += "\nUNION\nSELECT " + left_cols_csv + " FROM " + aux_q + " WHERE EXISTS (SELECT 1 FROM " +
-			               right_stats_q + " rs WHERE " + stats_crossing + ")";
+			aff_arms.push_back("SELECT " + left_cols_csv + " FROM " + aux_q + " WHERE EXISTS (SELECT 1 FROM " +
+			                   right_stats_q + " rs WHERE " + stats_crossing + ")");
 		}
 	}
 	create_temp(old_table, " SELECT _aux.*, (" +
 	                           SemiAntiVisibleExpr(join_type, null_aware_anti, null_aware_left_col, "_aux") +
-	                           ") AS openivm_saj_visible FROM " + aux_q + " _aux SEMI JOIN (" + aff_sources +
-	                           ") _aff ON " + SqlUtils::BuildNullSafeMatch(left_cols, "_aff", "_aux"));
+	                           ") AS openivm_saj_visible FROM " + aux_q + " _aux SEMI JOIN (" +
+	                           SemiAntiTupleSet(left_cols, left_types, identity, aff_arms) + ") _aff ON " +
+	                           left_match("_aff", "_aux"));
 
 	if (null_aware_anti && !correlated_right_filter) {
 		// Visibility reads only whether the counts are zero, so tuples change only when one crosses zero.
@@ -2242,8 +2318,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 
 	// One MERGE applies every affected tuple's changes: it updates the counts, inserts new tuples with
 	// their current matches, and removes tuples whose left rows are gone.
-	string keys =
-	    "SELECT " + left_cols_csv + " FROM " + dleft_q + " UNION SELECT " + left_cols_csv + " FROM " + dright_q;
+	string keys = SemiAntiTupleSet(left_cols, left_types, identity, key_arms);
 	string set_stats;
 	string insert_cols = left_cols_csv + ", _left_count, _match_count";
 	string insert_values = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "_d") +
@@ -2254,9 +2329,7 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 		insert_cols += ", _right_count, _right_null_count";
 		insert_values += ", _d.new_right_count, _d.new_right_null_count";
 		if (correlated_right_filter) {
-			keys += " UNION SELECT " + left_cols_csv + " FROM " + dright_stats_q;
-			source_joins +=
-			    "\n  LEFT JOIN " + dright_stats_q + " st ON " + SqlUtils::BuildNullSafeMatch(left_cols, "st", "k");
+			source_joins += "\n  LEFT JOIN " + dright_stats_q + " st ON " + left_match("st", "k");
 			set_stats = ", _right_count = _aux._right_count + COALESCE(_d.d_right_count, 0), _right_null_count = "
 			            "_aux._right_null_count + COALESCE(_d.d_right_null_count, 0)";
 			string right_filter_k = RightConditionFor(right_filter, left_alias, "k");
@@ -2276,12 +2349,11 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	                "0)::BIGINT AS openivm_saj_dmatch, mc._match_count AS "
 	                "new_match_count" +
 	                source_stats + "\n  FROM (" + keys + ") k\n  LEFT JOIN " + dleft_q + " l ON " +
-	                SqlUtils::BuildNullSafeMatch(left_cols, "l", "k") + "\n  LEFT JOIN " + dright_q + " r ON " +
-	                SqlUtils::BuildNullSafeMatch(left_cols, "r", "k") + "\n  LEFT JOIN (SELECT " + left_cols_l +
-	                ", COUNT(*)::BIGINT AS _match_count FROM " + dleft_q + " " + left_alias + " JOIN " + right_table +
-	                " " + right_alias + " ON " + match_predicate + " GROUP BY " + left_cols_l + ") mc ON " +
-	                SqlUtils::BuildNullSafeMatch(left_cols, "mc", "k") + source_joins;
-	string aux_match = SqlUtils::BuildNullSafeMatch(left_cols, "_aux", "_d");
+	                left_match("l", "k") + "\n  LEFT JOIN " + dright_q + " r ON " + left_match("r", "k") +
+	                "\n  LEFT JOIN (SELECT " + joined_grouped + ", COUNT(*)::BIGINT AS _match_count FROM " + dleft_q +
+	                " " + left_alias + " JOIN " + right_table + " " + right_alias + " ON " + match_predicate +
+	                " GROUP BY " + joined_group + ") mc ON " + left_match("mc", "k") + source_joins;
+	string aux_match = left_match("_aux", "_d");
 	string set_counts = "_left_count = _aux._left_count + _d.openivm_saj_dmult, _match_count = _aux._match_count + "
 	                    "_d.openivm_saj_dmatch" +
 	                    set_stats;
@@ -2304,8 +2376,10 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	}
 
 	// The affected tuples now: those that existed before, and new ones.
-	string cur_rows = aux_q + " _cur SEMI JOIN (SELECT " + left_cols_csv + " FROM " + old_q + " UNION SELECT " +
-	                  left_cols_csv + " FROM " + dleft_q + ") _aff ON " + aff_cur_match;
+	string cur_keys = SemiAntiTupleSet(
+	    left_cols, left_types, identity,
+	    {"SELECT " + left_cols_csv + " FROM " + old_q, "SELECT " + left_cols_csv + " FROM " + dleft_q});
+	string cur_rows = aux_q + " _cur SEMI JOIN (" + cur_keys + ") _aff ON " + aff_cur_match;
 	if (distinct_output) {
 		// Each output of an affected tuple is recomputed from all aux tuples sharing it.
 		string aff_out_q = SqlUtils::QuoteIdentifier("openivm_saj_aff_out_" + view_name);
@@ -2321,19 +2395,20 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 		       ";\n\n";
 	} else {
 		// The net change of each output: its visible rows now minus before.
-		create_temp(
-		    "openivm_saj_net_" + view_name,
-		    "\nSELECT " + output_cols_csv + ", SUM(openivm_saj_cnt)::BIGINT AS openivm_saj_cnt FROM (\n  SELECT " +
-		        output_old + ", -_old._left_count AS openivm_saj_cnt FROM " + old_q +
-		        " _old WHERE _old.openivm_saj_visible AND _old._left_count > 0" + "\n  UNION ALL\n  SELECT " +
-		        output_cur + ", _cur._left_count FROM " + cur_rows + "\n  WHERE " + cur_visible +
-		        " AND _cur._left_count > 0\n) GROUP BY " + output_cols_csv + " HAVING SUM(openivm_saj_cnt) <> 0");
+		create_temp("openivm_saj_net_" + view_name,
+		            "\nSELECT " + identity.GroupedSelect(output_cols, output_types) +
+		                ", SUM(openivm_saj_cnt)::BIGINT AS openivm_saj_cnt FROM (\n  SELECT " + output_old +
+		                ", -_old._left_count AS openivm_saj_cnt FROM " + old_q +
+		                " _old WHERE _old.openivm_saj_visible AND _old._left_count > 0" + "\n  UNION ALL\n  SELECT " +
+		                output_cur + ", _cur._left_count FROM " + cur_rows + "\n  WHERE " + cur_visible +
+		                " AND _cur._left_count > 0\n) GROUP BY " + identity.KeyList(output_cols, output_types) +
+		                " HAVING SUM(openivm_saj_cnt) <> 0");
 		sql += "DELETE FROM " + data_table + " WHERE rowid IN (\n  SELECT _v.rowid FROM (\n    SELECT rowid, " +
 		       SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_r") + ", ROW_NUMBER() OVER (PARTITION BY " +
-		       SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_r") + " ORDER BY rowid) AS openivm_saj_rn FROM " +
-		       data_table + " _r SEMI JOIN " + net_q + " _n ON " +
-		       SqlUtils::BuildNullSafeMatch(output_cols, "_n", "_r") + " AND _n.openivm_saj_cnt < 0\n  ) _v JOIN " +
-		       net_q + " _d ON " + data_match + " WHERE _v.openivm_saj_rn <= -_d.openivm_saj_cnt\n);\n\n";
+		       identity.KeyList(output_cols, output_types, "_r.") + " ORDER BY rowid) AS openivm_saj_rn FROM " +
+		       data_table + " _r SEMI JOIN " + net_q + " _n ON " + output_match("_n", "_r") +
+		       " AND _n.openivm_saj_cnt < 0\n  ) _v JOIN " + net_q + " _d ON " + data_match +
+		       " WHERE _v.openivm_saj_rn <= -_d.openivm_saj_cnt\n);\n\n";
 		sql += "INSERT INTO " + data_table + " SELECT " + SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_n") +
 		       " FROM " + net_q + " _n, generate_series(1, _n.openivm_saj_cnt) WHERE _n.openivm_saj_cnt > 0;\n\n";
 	}

@@ -310,6 +310,29 @@ struct TrackedSourceInput {
 	string last_update;
 };
 
+// Tracked leaves resolve to physical table names. Read their types without binding a query.
+static RowIdentity ReadSemiAntiLeafIdentity(ClientContext &context, const string &table_sql) {
+	auto path = SqlUtils::ParseQualifiedIdentifier(table_sql);
+	if (path.size() == 3) {
+		QueryErrorContext error_context;
+		auto entry = Catalog::GetEntry(
+		    context,
+		    EntryLookupInfo(CatalogType::TABLE_ENTRY,
+		                    QualifiedName(Identifier(path[0]), Identifier(path[1]), Identifier(path[2])),
+		                    error_context),
+		    OnEntryNotFound::RETURN_NULL);
+		if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+			RowIdentity identity {Settings::Get<DefaultCollationSetting>(context)};
+			for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+				identity.columns.push_back(column.Name().GetIdentifierName());
+				identity.types.push_back(column.Type());
+			}
+			return identity;
+		}
+	}
+	return BindRefreshRowIdentity(context, SqlDialect::DUCKDB, table_sql, "openivm_saj_leaf", {});
+}
+
 struct RefreshPlan {
 	// TODO: Fill this from a persisted create-time DeltaViewModel/DeltaStrategyPlan once the model is stored in
 	// metadata. This v0 plan is intentionally a typed facade over the existing metadata so generated SQL order stays
@@ -803,12 +826,19 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// consume the deltas a later incremental refresh would otherwise apply to the stale state.
 	auto build_semi_anti_aux = [&](const RefreshMetadata::SemiAntiAuxMeta &meta) {
 		RequireMaintainableSemiAntiLeft(metadata, meta, view_name);
+		auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, aux_source_table);
+		RowIdentity identity;
+		if (meta.derived_left) {
+			con.context->RunFunctionInTransaction([&] {
+				identity = BindRefreshRowIdentity(planning_context, active_facts.target_dialect, left_source,
+				                                  meta.left_alias, meta.left_cols, meta.left_exprs);
+			});
+		}
 		auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, aux_source_table);
 		auto sql = BuildSemiAntiAuxStateCreateSQL(
-		    aux_table_sql(meta.aux_table), SemiAntiInputRelation(meta.left_table, meta.derived_left, aux_source_table),
-		    meta.left_alias, right_source, meta.right_alias, meta.predicate, meta.post_filter, meta.right_filter,
-		    meta.left_cols, meta.left_exprs,
-		    /*replace=*/true, meta.null_aware, meta.null_aware_right_expr);
+		    aux_table_sql(meta.aux_table), left_source, meta.left_alias, right_source, meta.right_alias, meta.predicate,
+		    meta.post_filter, meta.right_filter, meta.left_cols, meta.left_exprs,
+		    /*replace=*/true, meta.null_aware, meta.null_aware_right_expr, identity);
 		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
 		if (!stats.empty()) {
 			sql += ";\n" + BuildSemiAntiRightStatsCreateSQL(aux_table_sql(stats), right_source, meta.right_alias,
@@ -1626,6 +1656,20 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                                 view_schema_name, attached_db_catalog_name, attached_db_schema_name);
 			};
 			RequireMaintainableSemiAntiLeft(metadata, aux_meta, view_name);
+			RowIdentity aux_identity {Settings::Get<DefaultCollationSetting>(planning_context),
+			                          active_facts.target_dialect};
+			if (aux_meta.derived_left && active_facts.target_dialect == SqlDialect::DUCKDB) {
+				con.context->RunFunctionInTransaction([&] {
+					auto &table = Catalog::GetEntry<TableCatalogEntry>(planning_context,
+					                                                   QualifiedName(Identifier(internal_catalog_name),
+					                                                                 Identifier(internal_schema_name),
+					                                                                 Identifier(aux_meta.aux_table)));
+					aux_identity.columns = aux_meta.left_cols;
+					for (auto &column : aux_meta.left_cols) {
+						aux_identity.types.push_back(table.GetColumn(Identifier(column)).GetType());
+					}
+				});
+			}
 			bool skip_empty = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
 			// Whether a leaf has rows to apply, from the delta activity this refresh already read.
 			// A compile-only program runs later, possibly in another transaction: every leaf may change.
@@ -1643,8 +1687,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			// A derived input reads the deltas of its leaf relations; a leaf without pending rows
 			// contributes nothing. The aux state is known to be current (semi_anti_aux_stale).
 			auto resolve_input = [&](const string &input, bool derived, bool nonlinear, const vector<string> &cols,
-			                         string old_rows, const vector<string> &scope_cols = {},
-			                         const string &scope_col = "", const string &scope_collation = "") {
+			                         string old_rows, const RowIdentity &input_identity,
+			                         const vector<string> &scope_cols = {}, const string &scope_col = "",
+			                         const string &scope_collation = "") {
 				if (!derived) {
 					return resolve(input);
 				}
@@ -1701,19 +1746,41 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					            (scope.with_null ? " OR " + key + " IS NULL" : "");
 					OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Left input scoped to %zu keys\n", values.size());
 				}
-				result.delta_sql =
-				    BuildSemiAntiInputDelta(input, cols, leaves, result.last_update, !nonlinear, old_rows,
-				                            internal_catalog_prefix, scope.leaf_cols.empty() ? nullptr : &scope);
+				RowIdentity right_identity;
+				if (nonlinear && old_rows.empty() && !result.last_update.empty() &&
+				    active_facts.target_dialect == SqlDialect::DUCKDB) {
+					// Consolidate the old bag by physical identity where a changed leaf's collation
+					// could erase a case-only update before the derived query observes it.
+					con.context->RunFunctionInTransaction([&]() {
+						bool collated = SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, aux_identity.collation);
+						for (auto &leaf : leaves) {
+							if (leaf.last_update.empty()) {
+								continue;
+							}
+							leaf.identity = ReadSemiAntiLeafIdentity(planning_context, leaf.table_sql);
+							collated |= leaf.identity.KeyList(leaf.identity.columns, leaf.identity.types) !=
+							            SqlUtils::JoinQuotedColumns(leaf.identity.columns);
+						}
+						if (collated || StringUtil::Contains(StringUtil::Upper(input), " COLLATE ")) {
+							right_identity = BindRefreshRowIdentity(planning_context, active_facts.target_dialect,
+							                                        result.table_sql, "openivm_saj_right", cols);
+						}
+					});
+				}
+				const auto &delta_identity = right_identity.columns.empty() ? input_identity : right_identity;
+				result.delta_sql = BuildSemiAntiInputDelta(input, cols, leaves, result.last_update, !nonlinear,
+				                                           old_rows, internal_catalog_prefix,
+				                                           scope.leaf_cols.empty() ? nullptr : &scope, delta_identity);
 				return result;
 			};
-			auto left_input =
-			    resolve_input(aux_meta.left_table, aux_meta.derived_left, aux_meta.left_nonlinear, aux_meta.left_cols,
-			                  "SELECT " + SqlUtils::JoinQuotedColumns(aux_meta.left_cols) + ", -_left_count FROM " +
-			                      aux_table_sql(aux_meta.aux_table),
-			                  aux_meta.left_scope_cols, aux_meta.left_scope_col, aux_meta.left_scope_collation);
+			auto left_input = resolve_input(
+			    aux_meta.left_table, aux_meta.derived_left, aux_meta.left_nonlinear, aux_meta.left_cols,
+			    "SELECT " + SqlUtils::JoinQuotedColumns(aux_meta.left_cols) + ", -_left_count FROM " +
+			        aux_table_sql(aux_meta.aux_table),
+			    aux_identity, aux_meta.left_scope_cols, aux_meta.left_scope_col, aux_meta.left_scope_collation);
 			auto right_cols = aux_meta.derived_right ? SemiAntiInputColumns(aux_meta.right_table) : vector<string>();
-			auto right_input =
-			    resolve_input(aux_meta.right_table, aux_meta.derived_right, aux_meta.right_nonlinear, right_cols, "");
+			auto right_input = resolve_input(aux_meta.right_table, aux_meta.derived_right, aux_meta.right_nonlinear,
+			                                 right_cols, "", {});
 			// A plain source's delta is skipped like a derived input's leaf when it has no pending rows.
 			auto plain_changed = [&](const string &table, bool derived) {
 				return derived || !skip_empty || leaf_changed(aux_source_key(table));
@@ -1738,7 +1805,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    left_input.last_update, right_input.last_update, internal_catalog_prefix, aux_meta.null_aware,
 			    aux_meta.null_aware_left_col, aux_meta.null_aware_right_expr, aux_meta.distinct_output,
 			    RefreshMetadata::SemiAntiRightStatsTable(aux_meta), target_is_ducklake, has_right_delta,
-			    active_facts.compile_only);
+			    active_facts.compile_only, aux_identity);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: SEMI_ANTI_RECOMPUTE (%s, %zu left cols)\n",
 			                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(aux_meta.join_type)],
 			                    aux_meta.left_cols.size());

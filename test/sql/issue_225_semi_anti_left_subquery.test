@@ -2367,3 +2367,62 @@ SELECT COUNT(*) FROM ((FROM scoped_mv EXCEPT ALL FROM scoped_q)
 UNION ALL (FROM scoped_q EXCEPT ALL FROM scoped_mv));
 ----
 0
+
+# Case-only changes to collated columns survive before/after bag reconstruction.
+statement ok
+CREATE TABLE payload_leaves(id INT, payload VARCHAR COLLATE nocase);
+CREATE TABLE payload_keys(k INT);
+INSERT INTO payload_leaves VALUES (1, 'a'), (2, 'b'), (3, 'c');
+INSERT INTO payload_keys VALUES (65), (97), (98);
+
+statement ok
+CREATE VIEW expected_payload_right AS SELECT k FROM payload_keys WHERE k IN
+    (SELECT ascii(payload) FROM (SELECT * FROM payload_leaves ORDER BY id LIMIT 2) q);
+
+statement ok
+CREATE MATERIALIZED VIEW payload_right AS SELECT k FROM payload_keys WHERE k IN
+    (SELECT ascii(payload) FROM (SELECT * FROM payload_leaves ORDER BY id LIMIT 2) q);
+
+statement ok
+CREATE VIEW expected_payload_left AS SELECT id, payload FROM
+    (SELECT * FROM payload_leaves ORDER BY id LIMIT 2) q WHERE id IN (SELECT k - 64 FROM payload_keys);
+
+statement ok
+CREATE MATERIALIZED VIEW payload_left AS SELECT id, payload FROM
+    (SELECT * FROM payload_leaves ORDER BY id LIMIT 2) q WHERE id IN (SELECT k - 64 FROM payload_keys);
+
+query TI
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('payload_left', 'payload_right') ORDER BY view_sql_name;
+----
+payload_left	9
+payload_right	9
+
+statement ok
+INSERT INTO payload_leaves VALUES (4, 'd'), (5, 'e');
+
+statement ok
+UPDATE payload_leaves SET payload = upper(payload) WHERE id IN (1, 4);
+
+statement ok
+DELETE FROM payload_leaves WHERE id = 4;
+
+statement ok
+PRAGMA refresh('payload_right');
+
+query II
+SELECT (SELECT count(*) FROM (FROM payload_right EXCEPT ALL FROM expected_payload_right)),
+       (SELECT count(*) FROM (FROM expected_payload_right EXCEPT ALL FROM payload_right));
+----
+0	0
+
+statement ok
+PRAGMA refresh('payload_left');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, hex(payload) FROM payload_left
+                              EXCEPT ALL SELECT id, hex(payload) FROM expected_payload_left)),
+       (SELECT count(*) FROM (SELECT id, hex(payload) FROM expected_payload_left
+                              EXCEPT ALL SELECT id, hex(payload) FROM payload_left));
+----
+0	0

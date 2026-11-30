@@ -4,6 +4,7 @@
 #include "core/derived_aggregate_output.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/openivm_constants.hpp"
+#include "core/sql_utils.hpp"
 #include "sql_dialect.hpp"
 #include "duckdb.hpp"
 #include "duckdb/execution/index/art/art.hpp"
@@ -165,20 +166,27 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const str
                                            const string &distinct_col, const string &distinct_expr,
                                            const string &filter_sql, bool replace);
 
-string CompileSemiAntiRecompute(
-    const string &view_name, const string &aux_table, SemiAntiJoinType join_type, const string &left_table,
-    const string &left_alias, const string &right_table, const string &right_alias, const string &predicate,
-    const string &post_filter, const string &right_filter, const vector<string> &left_cols,
-    const vector<string> &left_exprs, const vector<string> &output_cols, const string &left_delta_source,
-    const string &right_delta_source, const string &left_last_update, const string &right_last_update,
-    const string &catalog_prefix = "", bool null_aware = false, const string &null_aware_left_col = "",
-    const string &null_aware_right_expr = "", bool distinct_output = false, const string &right_stats_table = "",
-    bool single_action_merge = false, bool has_right_delta = true, bool drop_temp_tables = true);
+RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
+                                   const string &alias, const vector<string> &columns,
+                                   const vector<string> &expressions = {});
+string CompileSemiAntiRecompute(const string &view_name, const string &aux_table, SemiAntiJoinType join_type,
+                                const string &left_table, const string &left_alias, const string &right_table,
+                                const string &right_alias, const string &predicate, const string &post_filter,
+                                const string &right_filter, const vector<string> &left_cols,
+                                const vector<string> &left_exprs, const vector<string> &output_cols,
+                                const string &left_delta_source, const string &right_delta_source,
+                                const string &left_last_update, const string &right_last_update,
+                                const string &catalog_prefix = "", bool null_aware = false,
+                                const string &null_aware_left_col = "", const string &null_aware_right_expr = "",
+                                bool distinct_output = false, const string &right_stats_table = "",
+                                bool single_action_merge = false, bool has_right_delta = true,
+                                bool drop_temp_tables = true, const RowIdentity &identity = {});
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
                                       const vector<string> &left_cols, const vector<string> &left_exprs, bool replace,
-                                      bool null_aware = false, const string &null_aware_right_expr = "");
+                                      bool null_aware = false, const string &null_aware_right_expr = "",
+                                      const RowIdentity &identity = {});
 // A derived semi/anti input (SemiAntiAuxMeta::derived_left / derived_right) is stored as
 // "(SELECT <cols> FROM ... [WHERE ...])" over tracked relations, its leaves.
 enum class SemiAntiInputShape : uint8_t { UNSUPPORTED, NONLINEAR, LINEAR };
@@ -190,6 +198,7 @@ struct SemiAntiInputSource {
 	string table_sql;
 	string delta_sql;
 	string last_update;
+	RowIdentity identity;
 };
 // Leaf relation names of a derived input in a fixed order, as written in the view.
 vector<string> SemiAntiInputSourceNames(const string &input);
@@ -218,7 +227,7 @@ vector<string> SemiAntiInputScopeColumns(const string &input, const string &key_
 string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
                                const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
                                const string &old_rows = "", const string &catalog_prefix = "",
-                               const SemiAntiInputScope *scope = nullptr);
+                               const SemiAntiInputScope *scope = nullptr, const RowIdentity &identity = {});
 // The right side's row and NULL-key counts of an uncorrelated NOT IN (SemiAntiRightStatsTable).
 string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
                                         const string &right_alias, const string &right_filter,
