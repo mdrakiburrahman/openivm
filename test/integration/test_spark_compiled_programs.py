@@ -270,6 +270,16 @@ def main():
             changed_before_compile=["a"],
             changed_after_compile=["b"],
         )
+        run_scenario(
+            binary,
+            root,
+            "ambiguous_source_fact",
+            {"a": 40},
+            "SELECT x.id, SUM(y.v) AS s, COUNT(*) AS n FROM main.a x JOIN other.a y ON x.k = y.id GROUP BY x.id",
+            {"a": UNCHANGED},
+            extra_setup="CREATE SCHEMA other; CREATE TABLE other.a AS SELECT * FROM main.a;",
+            changed_after_compile=["other.a"],
+        )
         # A lossy key cast (INTEGER to FLOAT merges 16777216 and 16777217) disables FK pruning: the insert-only
         # parent 16777217 matches the unchanged child row 16777216, so its delta term must survive.
         run_scenario(

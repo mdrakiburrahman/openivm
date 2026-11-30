@@ -67,7 +67,7 @@ Facts JSON fields, as parsed in `src/compile_facts.cpp`:
 | `compile_only` | Boolean, default `false`. |
 | `force_view_delta_cascade` | Boolean, default `false`. |
 | `assume_insert_only` | Boolean, default `false`. Set only if the caller has proven the batch is append-only. With `compile_only` it re-enables the insert-only fast paths. |
-| `delta_shape` | Object mapping source table to a shape string. |
+| `delta_shape` | Object mapping source table to a shape string. Table names can include schema and catalog. A name that matches multiple sources is ignored. |
 | `running_window_incremental` | Boolean, default `false`. |
 | `emit_spark_hints` | Boolean, default `false`; see below. |
 | `fk_relations` | Array of `{child_table, child_columns, parent_table, parent_columns, rely}`. Only entries with `rely: true` and matching column counts are used. |
