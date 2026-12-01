@@ -2591,3 +2591,65 @@ endloop
 
 statement ok
 RESET SESSION default_collation;
+
+# The hook makes the first data statement fail to bind after the pin is set.
+# For this transaction policy, the caller can still set a session collation.
+statement ok
+CREATE TABLE interrupted_collation_input(id INT, g VARCHAR);
+INSERT INTO interrupted_collation_input VALUES (1,'A'),(2,'a');
+SET default_collation = 'nocase';
+CREATE MATERIALIZED VIEW interrupted_collation_mv AS SELECT id, g FROM interrupted_collation_input;
+SET default_collation = '';
+INSERT INTO interrupted_collation_input VALUES (3,'B'),(4,'b'),(NULL,NULL);
+UPDATE interrupted_collation_input SET g = 'b' WHERE id = 3;
+DELETE FROM interrupted_collation_input WHERE id = 4;
+INSERT INTO openivm_refresh_hooks
+SELECT view_name, 'SET SESSION max_expression_depth = 7', 'before'
+FROM openivm_views WHERE view_sql_name = 'interrupted_collation_mv';
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'interrupted_collation_mv';
+----
+2
+
+foreach ending ROLLBACK COMMIT
+
+foreach next_collation nocase nfc
+
+statement ok
+SET SESSION default_collation = 'noaccent';
+BEGIN;
+SET current_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE';
+
+statement error
+PRAGMA refresh('interrupted_collation_mv');
+----
+Max expression depth limit of 7 exceeded
+
+statement ok
+RESET SESSION max_expression_depth;
+SET SESSION default_collation = '{next_collation}';
+{ending};
+
+query I
+SELECT current_setting('default_collation') = '{next_collation}';
+----
+true
+
+endloop
+
+endloop
+
+statement ok
+RESET SESSION default_collation;
+DELETE FROM openivm_refresh_hooks WHERE view_name IN
+    (SELECT view_name FROM openivm_views WHERE view_sql_name = 'interrupted_collation_mv');
+PRAGMA refresh('interrupted_collation_mv');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id, hex(g) FROM interrupted_collation_mv
+                             EXCEPT ALL SELECT id, hex(g) FROM interrupted_collation_input)),
+       (SELECT count(*) FROM (SELECT id, hex(g) FROM interrupted_collation_input
+                             EXCEPT ALL SELECT id, hex(g) FROM interrupted_collation_mv));
+----
+0	0

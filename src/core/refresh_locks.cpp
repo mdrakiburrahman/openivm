@@ -763,6 +763,13 @@ void TransactionalMVLockState::TransactionRollback(MetaTransaction &transaction,
 	Release();
 }
 
+void TransactionalMVLockState::QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) {
+	if (error) {
+		// A binding error can end the refresh while leaving its caller's transaction usable.
+		RestorePendingCollation();
+	}
+}
+
 RebindQueryInfo TransactionalMVLockState::OnRebindPreparedStatement(ClientContext &context,
                                                                     BindPreparedStatementCallbackInfo &info,
                                                                     RebindQueryInfo current_rebind) {
