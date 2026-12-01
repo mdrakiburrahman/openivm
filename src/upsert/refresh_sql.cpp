@@ -410,6 +410,48 @@ static string ResolveSourceTableSQL(RefreshMetadata &metadata, const string &vie
 	return SqlUtils::FullName(loc.catalog_name, loc.schema_name, BaseTableNameFromDeltaKey(loc.table_name));
 }
 
+// A short fact key only identifies a source if it matches one table in the whole view.
+static bool AmbiguousDeltaShapeSource(const string &key, const vector<RefreshMetadata::DeltaSource> &sources) {
+	auto parts = SqlUtils::ParseQualifiedIdentifier(key);
+	if (parts.size() >= 3) {
+		return false;
+	}
+	optional_ptr<const RefreshMetadata::DeltaSource> match;
+	for (auto &source : sources) {
+		if (parts.size() == 2 && !StringUtil::CIEquals(parts.front(), source.schema_name)) {
+			continue;
+		}
+		// Native metadata keys name the delta table; DuckLake ones name the source itself.
+		auto key_name = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
+		auto name =
+		    StringUtil::CIEquals(source.catalog_type, "ducklake") ? key_name : BaseTableNameFromDeltaKey(key_name);
+		if (!StringUtil::CIEquals(parts.back(), name)) {
+			continue;
+		}
+		if (match && (!StringUtil::CIEquals(match->catalog_name, source.catalog_name) ||
+		              !StringUtil::CIEquals(match->schema_name, source.schema_name))) {
+			return true;
+		}
+		match = &source;
+	}
+	return false;
+}
+
+static void IgnoreAmbiguousDeltaShapes(openivm::CompileFacts &facts,
+                                       const vector<RefreshMetadata::DeltaSource> &sources) {
+	if (sources.size() < 2) {
+		return;
+	}
+	for (auto entry = facts.delta_shape.begin(); entry != facts.delta_shape.end();) {
+		if (AmbiguousDeltaShapeSource(entry->first, sources)) {
+			OPENIVM_DEBUG_PRINT("[UPSERT] Ignoring ambiguous delta shape for %s\n", entry->first.c_str());
+			entry = facts.delta_shape.erase(entry);
+		} else {
+			++entry;
+		}
+	}
+}
+
 static TrackedSourceInput ResolveTrackedSourceInput(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                                     const string &table_name, const vector<string> &delta_table_names,
                                                     const string &view_catalog_name, const string &view_schema_name,
@@ -662,6 +704,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	OPENIVM_DEBUG_PRINT("[UPSERT] View: %s, Type: %d, Query: %s\n", view_name.c_str(), (int)view_query_type,
 	                    view_query_sql.c_str());
 	auto delta_sources = metadata.GetDeltaSources(view_name);
+	IgnoreAmbiguousDeltaShapes(*inner_facts_slot_facts, delta_sources);
 	vector<string> delta_table_names;
 	delta_table_names.reserve(delta_sources.size());
 	for (auto &source : delta_sources) {
