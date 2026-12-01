@@ -36,6 +36,12 @@ public:
 	// Whether SQL comparison can equate different string bytes, including nested strings.
 	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
+	// Like ValueIdentitySQL, for values that are only compared or grouped, never stored.
+	static string ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+	                                    const string &default_collation);
+	// Whether CAST(value AS VARCHAR) tells apart SQL-equal values of this type.
+	static bool IsTextIdentityType(const LogicalType &type);
+	static bool IsCollatedString(const LogicalType &type, const string &default_collation);
 	static EntryLookupInfo QualifyLookup(const EntryLookupInfo &lookup, const Identifier &catalog,
 	                                     const Identifier &schema) {
 		return EntryLookupInfo(lookup, QualifiedName(catalog, schema, lookup.GetEntryIdentifier()));
@@ -107,6 +113,7 @@ public:
 	}
 	// Copy a registered extension setting to a helper connection without changing the database default.
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
+	static void CopyDefaultCollation(ClientContext &from, ClientContext &to);
 	/// The connection's current_database(), or empty when it cannot be read.
 	static string CurrentDatabase(Connection &con);
 	/// The connection's current_database(), read without a statement; throws CatalogException(format, error)
