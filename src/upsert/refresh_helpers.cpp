@@ -251,62 +251,6 @@ string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool
 	    "", predicate);
 }
 
-// Delta substitution finds matched groups, but not the null-extended groups that
-// appear/disappear when a match is gained or lost. Restrict the opposite side by
-// changed join keys, then evaluate both null-extended projections to recover them.
-string BuildFullOuterUnmatchedGroups(RefreshMetadata &metadata, const string &view_name,
-                                     const vector<string> &delta_table_names, const vector<string> &group_columns,
-                                     const string &view_query_sql, const vector<GroupRecomputeDeltaSpec> &delta_specs) {
-	auto joins = FojJoinInfo::ParseAll(metadata, view_name, delta_table_names);
-	string groups;
-	for (const auto &join : joins) {
-		if (join.left_col.empty() || join.right_col.empty() || join.dt_left_name.empty() ||
-		    join.dt_right_name.empty() || StringUtil::CIEquals(join.left_table, join.right_table)) {
-			continue;
-		}
-		for (const auto &spec : delta_specs) {
-			bool left = StringUtil::CIEquals(spec.source_sql, join.left_table);
-			if (!left && !StringUtil::CIEquals(spec.source_sql, join.right_table)) {
-				continue;
-			}
-			const auto &other_table = left ? join.right_table : join.left_table;
-			const auto &source_key = left ? join.left_col : join.right_col;
-			const auto &other_key = left ? join.right_col : join.left_col;
-			auto source_ref = SqlUtils::FindTableReference(view_query_sql, spec.source_sql);
-			auto other_ref = SqlUtils::FindTableReference(view_query_sql, other_table);
-			if (source_ref.empty() || other_ref.empty()) {
-				continue;
-			}
-			auto delta = BuildGroupRecomputeDeltaRowsSQL(spec);
-			string other_rows = "SELECT * FROM " + other_ref;
-			for (const auto &other_spec : delta_specs) {
-				if (StringUtil::CIEquals(other_spec.source_sql, other_table)) {
-					// Deleted opposite-side rows can carry an old unmatched group too.
-					other_rows += " UNION ALL SELECT * FROM " + BuildGroupRecomputeDeltaRowsSQL(other_spec);
-				}
-			}
-			string affected_other = "(SELECT openivm_other.* FROM (" + other_rows +
-			                        ") openivm_other WHERE EXISTS (SELECT 1 FROM " + delta +
-			                        " openivm_changed WHERE openivm_other." + SqlUtils::QuoteIdentifier(other_key) +
-			                        " = openivm_changed." + SqlUtils::QuoteIdentifier(source_key) + "))";
-			auto append_groups = [&](const string &source_rows, const string &opposite_rows) {
-				auto query = SqlUtils::ReplaceTableReferences(view_query_sql, source_ref, source_rows);
-				query = SqlUtils::ReplaceTableReferences(query, other_ref, opposite_rows);
-				if (!groups.empty()) {
-					groups += "\nUNION\n";
-				}
-				groups += "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) + " FROM (" + query +
-				          ") openivm_unmatched_groups";
-			};
-			append_groups(delta, "(SELECT * FROM " + other_ref + " WHERE false)");
-			append_groups("(SELECT * FROM " + source_ref + " WHERE false)", affected_other);
-		}
-	}
-	OPENIVM_DEBUG_PRINT("[UPSERT] Full outer unmatched group discovery for %s: %zu edges, %zu changed sources\n",
-	                    view_name.c_str(), joins.size(), delta_specs.size());
-	return groups;
-}
-
 static string BuildDeleteInsertRefreshSQL(const string &data_table, const string &view_query_sql,
                                           const string &recompute_alias, const string &delete_where,
                                           const string &insert_where, const string &statement_prefix = "") {
