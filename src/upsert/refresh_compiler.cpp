@@ -34,6 +34,7 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/planner.hpp"
 
 #include <algorithm>
@@ -270,6 +271,14 @@ static bool IsSetDifference(const SetOperationNode &node) {
 	return node.setop_type == SetOperationType::EXCEPT || node.setop_type == SetOperationType::INTERSECT;
 }
 
+static bool DeduplicatesRows(const SelectNode &node) {
+	return !node.groups.group_expressions.empty() ||
+	       std::any_of(node.modifiers.begin(), node.modifiers.end(),
+	                   [](const auto &modifier) { return modifier->type == ResultModifierType::DISTINCT_MODIFIER; });
+}
+
+static void ReplaceDeltaProbe(QueryNode &node, TableRef &delta);
+
 // Whether a change on that side of the join changes which rows are null-extended.
 static bool IsNullSupplying(JoinType type, bool right) {
 	return type == JoinType::OUTER || type == (right ? JoinType::LEFT : JoinType::RIGHT);
@@ -294,8 +303,9 @@ static bool IsProbe(const BaseTableRef &table) {
 // view, so the caller guards their expressions with TRY.
 class FilteringJoinAffectedRewriter {
 public:
-	FilteringJoinAffectedRewriter(ClientContext &context, vector<QualifiedName> changed_sources)
-	    : context(context), changed_sources(std::move(changed_sources)) {
+	FilteringJoinAffectedRewriter(ClientContext &context, vector<QualifiedName> changed_sources,
+	                              optional_ptr<TableRef> source = nullptr)
+	    : context(context), changed_sources(std::move(changed_sources)), source(source) {
 	}
 
 	//! False when no superset of the affected groups can be derived.
@@ -305,11 +315,13 @@ public:
 			auto name = StringUtil::Lower(cte->first.GetIdentifierName());
 			MarkNullSideCtes(*cte->second->query_node, null_side_ctes.count(name) > 0);
 		}
+		CommonTableExpressionMap original_ctes;
 		for (auto &cte : node.cte_map.map) {
 			auto &body = *cte.second->query_node;
 			cte_columns[cte.first.GetIdentifierName()] = cte.second->aliases;
 			// Whether the CTE may change is a property of the view, before any join is dropped.
 			bool may_change = MayChange(body);
+			auto original = source ? cte.second->Copy() : nullptr;
 			idx_t before = rewrites;
 			bool outer_in_null_side = in_null_side;
 			in_null_side = null_side_ctes.count(StringUtil::Lower(cte.first.GetIdentifierName())) > 0;
@@ -318,7 +330,17 @@ public:
 			if (!rewritten) {
 				return false;
 			}
-			ctes[cte.first.GetIdentifierName()] = {TaintOf(body), may_change, rewrites != before || ReadsRewrite(body)};
+			auto taint = TaintOf(body);
+			bool reads_rewrite = ReadsRewrite(body);
+			if (original) {
+				if (taint == DeltaTaint::CHANGED_ROWS && !cte.second->aliases.empty() &&
+				    !ExpandDistinctCandidates(cte.second->query_node, *original->query_node, original_ctes,
+				                              cte.second->aliases)) {
+					return false;
+				}
+				original_ctes.map.insert(cte.first, std::move(original));
+			}
+			ctes[cte.first.GetIdentifierName()] = {taint, may_change, rewrites != before || reads_rewrite};
 		}
 		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 			auto &set_operation = node.Cast<SetOperationNode>();
@@ -329,6 +351,11 @@ public:
 				if (!Rewrite(*child, root) || (difference && (rewrites != before || ReadsRewrite(*child)))) {
 					return false;
 				}
+			}
+			if (source && !root && !difference && !set_operation.setop_all &&
+			    TaintOf(set_operation) != DeltaTaint::NONE) {
+				set_operation.setop_all = true;
+				rewrites++;
 			}
 			return true;
 		}
@@ -341,9 +368,11 @@ public:
 		row_local_view = row_local_view && row_local;
 		// Deduplicating delta rows can merge their old and new representations (-0.0 and 0.0) that a
 		// later expression tells apart; discovery tolerates duplicates, so keep every delta row.
-		if (!root && row_local && select.from_table && TaintOf(*select.from_table) != DeltaTaint::NONE) {
+		if (!root && row_local && DeduplicatesRows(select) && select.from_table &&
+		    TaintOf(*select.from_table) != DeltaTaint::NONE) {
 			select.modifiers.clear();
 			select.groups = GroupByNode();
+			rewrites++;
 		}
 		has_group_expressions |= !select.groups.group_expressions.empty();
 		idx_t pending_before = pending_markers.size();
@@ -375,6 +404,8 @@ public:
 		}
 		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 			auto &setop = node.Cast<SetOperationNode>();
+			bool dedup = !root && !IsSetDifference(setop) && !setop.setop_all && MayChange(setop);
+			has_changed_deduplication |= dedup;
 			for (auto &child : setop.children) {
 				needs_rewrite |= NeedsRewrite(*child, root);
 			}
@@ -385,17 +416,11 @@ public:
 		}
 		auto &select = node.Cast<SelectNode>();
 		if (!root && MayChange(select)) {
-			if (IsRowLocal(select)) {
-				has_changed_deduplication |=
-				    !select.groups.group_expressions.empty() ||
-				    std::any_of(select.modifiers.begin(), select.modifiers.end(),
-				                [](const auto &m) { return m->type == ResultModifierType::DISTINCT_MODIFIER; });
-			} else {
-				needs_rewrite = true;
-			}
+			bool dedup = DeduplicatesRows(select);
+			has_changed_deduplication |= dedup;
+			needs_rewrite |= !IsRowLocal(select);
 		}
-		needs_rewrite |= select.from_table && NeedsRewrite(*select.from_table);
-		return needs_rewrite;
+		return (select.from_table && NeedsRewrite(*select.from_table)) || needs_rewrite;
 	}
 
 	bool has_group_expressions = false;
@@ -411,6 +436,53 @@ public:
 	idx_t rewrites = 0;
 
 private:
+	// An untouched SQL-equal row can take over as the representative of an affected class.
+	// Recover those candidates locally before the surrounding query can distinguish them.
+	bool ExpandDistinctCandidates(unique_ptr<QueryNode> &changed, QueryNode &original,
+	                              const CommonTableExpressionMap &original_ctes, const vector<Identifier> &aliases) {
+		auto candidates = original.Copy();
+		if (candidates->type == QueryNodeType::SET_OPERATION_NODE) {
+			auto &setop = candidates->Cast<SetOperationNode>();
+			if (IsSetDifference(setop) || setop.setop_all) {
+				return true;
+			}
+			setop.setop_all = true;
+		} else if (candidates->type == QueryNodeType::SELECT_NODE && IsRowLocal(candidates->Cast<SelectNode>()) &&
+		           DeduplicatesRows(candidates->Cast<SelectNode>())) {
+			auto &select = candidates->Cast<SelectNode>();
+			select.modifiers.clear();
+			select.groups = GroupByNode();
+		} else {
+			return true;
+		}
+		vector<string> columns;
+		for (const auto &alias : aliases) {
+			columns.push_back(alias.GetIdentifierName());
+		}
+		string cols = SqlUtils::JoinQuotedColumns(columns);
+		const string current_name = "openivm_distinct_current";
+		const string changed_name = "openivm_distinct_changed";
+		// Keep the current CTE chain scoped to this side of the probe.
+		auto original_rows = make_uniq<SelectStatement>();
+		original_rows->node = std::move(candidates);
+		SelectNode current;
+		current.cte_map = original_ctes.Copy();
+		current.select_list.push_back(make_uniq<StarExpression>());
+		current.from_table = make_uniq<SubqueryRef>(std::move(original_rows), Identifier(current_name));
+		ReplaceDeltaProbe(current, *source);
+		auto expanded = SqlUtils::TryParseSelect("WITH " + changed_name + "(" + cols + ") AS (" + changed->ToString() +
+		                                         ") SELECT * FROM " + changed_name + " UNION ALL SELECT " +
+		                                         current_name + ".* FROM (" + current.ToString() + ") AS " +
+		                                         current_name + "(" + cols + ") SEMI JOIN " + changed_name + " ON " +
+		                                         SqlUtils::BuildNullSafeMatch(columns, current_name, changed_name));
+		if (!expanded) {
+			return false;
+		}
+		changed = std::move(expanded->node);
+		rewrites++;
+		return true;
+	}
+
 	void FilterByAnyMarker(SelectNode &select) {
 		bool filter = pending_markers.back();
 		pending_markers.pop_back();
@@ -911,6 +983,7 @@ private:
 
 	ClientContext &context;
 	vector<QualifiedName> changed_sources;
+	optional_ptr<TableRef> source;
 	case_insensitive_map_t<CteState> ctes;
 	case_insensitive_map_t<vector<Identifier>> cte_columns;
 	unordered_set<string> null_side_ctes;
@@ -1013,28 +1086,28 @@ struct FilteringJoinVariant {
 	bool row_local_view = false;
 };
 
-static bool DeduplicationMayChangeValueIdentity(const LogicalOperator &node, const string &collation) {
-	if (node.type == LogicalOperatorType::LOGICAL_DISTINCT ||
+static bool DeduplicationMayChangeIdentity(const LogicalOperator &node, const string &collation) {
+	bool deduplicates =
+	    node.type == LogicalOperatorType::LOGICAL_DISTINCT ||
 	    (node.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && node.expressions.empty() &&
-	     !node.Cast<LogicalAggregate>().groups.empty())) {
-		if (std::any_of(node.types.begin(), node.types.end(), [&](const LogicalType &type) {
-			    return SqlUtils::EqualityCanHideValueIdentity(type) ||
-			           SqlUtils::ContainsCollatedString(type, collation);
-		    })) {
-			return true;
-		}
+	     !node.Cast<LogicalAggregate>().groups.empty()) ||
+	    (node.type == LogicalOperatorType::LOGICAL_UNION && !node.Cast<LogicalSetOperation>().setop_all);
+	if (deduplicates && std::any_of(node.types.begin(), node.types.end(), [&](const LogicalType &type) {
+		    return SqlUtils::EqualityCanHideValueIdentity(type) || SqlUtils::ContainsCollatedString(type, collation);
+	    })) {
+		return true;
 	}
 	return std::any_of(node.children.begin(), node.children.end(),
-	                   [&](const auto &child) { return DeduplicationMayChangeValueIdentity(*child, collation); });
+	                   [&](const auto &child) { return DeduplicationMayChangeIdentity(*child, collation); });
 }
 
-static bool DeduplicationMayChangeValueIdentity(ClientContext &context, SelectStatement &query) {
+static bool DeduplicationMayChangeIdentity(ClientContext &context, SelectStatement &query) {
 	bool result = false;
 	context.RunFunctionInTransaction([&] {
 		Planner planner(context);
 		planner.CreatePlan(query.Copy());
 		planner.plan->ResolveOperatorTypes();
-		result = DeduplicationMayChangeValueIdentity(*planner.plan, Settings::Get<DefaultCollationSetting>(context));
+		result = DeduplicationMayChangeIdentity(*planner.plan, Settings::Get<DefaultCollationSetting>(context));
 	});
 	return result;
 }
@@ -1103,11 +1176,8 @@ static ProjectionInput ReadProjectionInput(QueryNode &node, const ProjectionCteI
 		if (select.from_table) {
 			result = ReadProjectionInput(*select.from_table, ctes);
 		}
-		if (!select.groups.group_expressions.empty() ||
-		    std::any_of(select.modifiers.begin(), select.modifiers.end(),
-		                [](const auto &modifier) { return modifier->type == ResultModifierType::DISTINCT_MODIFIER; }) ||
-		    std::any_of(select.select_list.begin(), select.select_list.end(),
-		                [](const auto &expression) { return expression->IsWindow(); })) {
+		if (DeduplicatesRows(select) || std::any_of(select.select_list.begin(), select.select_list.end(),
+		                                            [](const auto &expression) { return expression->IsWindow(); })) {
 			result = std::max(result, ProjectionInput::DERIVED);
 		}
 	}
@@ -1167,10 +1237,11 @@ static unique_ptr<TableRef> ParseTableRef(const string &sql) {
 // Rewrites a variant with DELTA_PROBE in place of one source occurrence and substitutes the delta.
 // Sets `variant_sql` only when the rewriter changed it. False when no superset can be derived.
 static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &variant, TableRef &delta,
-                                   const vector<QualifiedName> &changed_sources, bool may_widen, SqlDialect dialect,
-                                   FilteringJoinVariant &result, string &variant_sql) {
+                                   optional_ptr<TableRef> source, const vector<QualifiedName> &changed_sources,
+                                   bool may_widen, SqlDialect dialect, FilteringJoinVariant &result,
+                                   string &variant_sql) {
 	auto &root = *variant.node;
-	FilteringJoinAffectedRewriter rewriter(context, changed_sources);
+	FilteringJoinAffectedRewriter rewriter(context, changed_sources, source);
 	if (!rewriter.Rewrite(root, true) || (dialect == SqlDialect::SPARK && rewriter.uses_mark_probe)) {
 		return false;
 	}
@@ -1180,7 +1251,7 @@ static bool RewriteAffectedVariant(ClientContext &context, SelectStatement &vari
 	bool widens = may_widen && result.has_join && result.row_local_view;
 	bool guarded = false;
 	if (rewritten || widens) {
-		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote %llu SEMI/ANTI/MARK joins over a delta\n",
+		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] Rewrote %llu affected-row operations over a delta\n",
 		                    static_cast<unsigned long long>(rewriter.rewrites));
 		// The condition of a single rewritten outer join still compares the original row pairs
 		// unless a filter was dropped or another input was widened.
@@ -2684,18 +2755,16 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	// Each variant needing the rewriter is a copy of the parsed view; the others keep textual substitution.
 	bool rewrite_variants = false;
 	bool parse_each_variant = false;
+	bool expand_distinct_candidates = false;
 	if (check_variants && !include_deleted_join_rows) {
 		// Subquery expressions (only in original-SQL views) can reorder occurrences and hide joins from
 		// NeedsRewrite, so such views parse each textual variant.
 		parse_each_variant = HasExpressionSubquery(*view_tree->node);
 		FilteringJoinAffectedRewriter analysis(context, changed_sources);
 		rewrite_variants = analysis.NeedsRewrite(*view_tree->node) || parse_each_variant;
-		// A changed DISTINCT can expose an untouched SQL-equal row with a different value identity,
-		// such as +0.0 after deleting -0.0. No delta-only probe can discover that representative.
-		if (analysis.has_changed_deduplication && DeduplicationMayChangeValueIdentity(context, *view_tree)) {
-			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff for a changing derived DISTINCT\n");
-			return current_diff();
-		}
+		expand_distinct_candidates =
+		    analysis.has_changed_deduplication && DeduplicationMayChangeIdentity(context, *view_tree);
+		rewrite_variants |= expand_distinct_candidates;
 		if (!rewrite_variants) {
 			// Nothing changes, so the plain view gives the join flags for widening.
 			if (!analysis.Rewrite(*view_tree->node, true)) {
@@ -2764,7 +2833,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		bool widen_deleted = include_deleted_join_rows;
 		if (view_tree && rewrite_variants) {
 			auto delta = ParseTableRef(delta_subselect);
-			if (!delta) {
+			auto source_table = expand_distinct_candidates ? ParseTableRef(spec.source_sql) : nullptr;
+			if (!delta || (expand_distinct_candidates && !source_table)) {
 				return current_diff();
 			}
 			string probe = string("(SELECT * FROM ") + DELTA_PROBE + ")";
@@ -2794,8 +2864,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 				// Decided per refresh: only sources with pending deltas get a variant, so the stored
 				// group_recompute_affected_mode stays source_delta.
 				FilteringJoinVariant joins;
-				if (!RewriteAffectedVariant(context, *variant, *delta, changed_sources, needs_deleted_rows, dialect,
-				                            joins, filtered_variants[occurrence]) ||
+				if (!RewriteAffectedVariant(context, *variant, *delta, source_table.get(), changed_sources,
+				                            needs_deleted_rows, dialect, joins, filtered_variants[occurrence]) ||
 				    (needs_deleted_rows && joins.has_join && !joins.row_local_view && !include_deleted_join_rows)) {
 					OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; no affected-row "
 					                    "superset through a derived input or join\n");
