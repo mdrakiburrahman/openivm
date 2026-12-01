@@ -844,6 +844,7 @@ SELECT count(*) FROM openivm_compile_with_facts('cfz_distinct',
     '{"target_dialect":"postgres","compile_only":true}')
 WHERE contains(sql, 'openivm_repaired') AND contains(sql, 'openivm_delta_cfz')
   AND contains(sql, 'CAST(''NaN'' AS DOUBLE PRECISION)')
-  AND contains(sql, 'CAST(''Infinity'' AS DOUBLE PRECISION)') AND NOT contains(sql, 'isnan(');
+  AND contains(sql, 'CAST(''Infinity'' AS DOUBLE PRECISION)') AND NOT contains(sql, 'isnan(')
+  AND contains(sql, 'EXISTS (SELECT 1 FROM openivm_repair_scope)');
 ----
 1

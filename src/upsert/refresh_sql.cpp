@@ -310,9 +310,19 @@ static string RenderStoredExpressionForDialect(Connection &con, const string &ex
 	return rendered;
 }
 
+static void AddRepairScanGuard(AstNode &node, const string &guard) {
+	if (auto scan = dynamic_cast<AstGetNode *>(&node)) {
+		scan->table_filters.push_back(guard);
+	}
+	for (auto &child : node.children) {
+		AddRepairScanGuard(*child, guard);
+	}
+}
+
 static string RenderStoredViewQueryForDialect(Connection &con, const string &view_query_sql,
                                               const vector<string> &output_names, SqlDialect dialect,
-                                              const openivm::TimeTravelPins &time_travel_pins) {
+                                              const openivm::TimeTravelPins &time_travel_pins,
+                                              const string &scan_guard = "") {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
 		auto &context = *con.context;
@@ -329,6 +339,9 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 		auto ast = LogicalPlanToAst(context, plan, dialect,
 		                            dialect == SqlDialect::DUCKDB ? SnapshotResolver() : time_travel_pins.Resolver(),
 		                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+		if (!scan_guard.empty()) {
+			AddRepairScanGuard(*ast, scan_guard);
+		}
 		auto cte_list = AstToCteList(*ast, dialect);
 		rendered = cte_list->ToQuery(true, output_names);
 	});
@@ -1474,11 +1487,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    direct_native_refresh || target_is_native ? NonFiniteRepairGuard::RETURNING : NonFiniteRepairGuard::PROBE;
 	}
 
-	std::function<string(const string &)> render_repair_query;
+	AggregateRepairQueryRenderer render_repair_query;
 	if (active_facts.target_dialect != SqlDialect::DUCKDB) {
-		render_repair_query = [&](const string &query) {
+		render_repair_query = [&](const string &query, const string &scan_guard) {
 			return RenderStoredViewQueryForDialect(con, query, SqlUtils::WithoutMultiplicity(column_names),
-			                                       active_facts.target_dialect, view_time_travel_pins);
+			                                       active_facts.target_dialect, view_time_travel_pins, scan_guard);
 		};
 	}
 

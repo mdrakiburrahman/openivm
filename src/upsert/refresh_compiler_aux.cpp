@@ -1149,9 +1149,9 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	string raw_delta = "(" + ddist_cte + "SELECT " + StringUtil::Join(projections, ", ") + " FROM ddist WHERE " +
 	                   weight_column + " <> 0" + (post_filter.empty() ? "" : " AND (" + post_filter + ")") + ")";
 	auto render_repair = std::move(options.render_repair_query);
-	options.render_repair_query = [&](const string &query) {
+	options.render_repair_query = [&](const string &query, const string &scan_guard) {
 		auto render = [&](const string &source) {
-			return render_repair ? render_repair(source) : source;
+			return render_repair ? render_repair(source, scan_guard) : source;
 		};
 		if (!meta.selected_view_sql.empty()) {
 			// The dialect renderer binds against the maintained candidates. The selection's

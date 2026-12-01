@@ -1395,8 +1395,7 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
                                               const string &delta, const string &timestamp_filter,
                                               const vector<string> &columns, const vector<string> &keys,
                                               const vector<string> &floating_states, NonFiniteRepairGuard guard,
-                                              SqlDialect dialect,
-                                              const std::function<string(const string &)> &render_query,
+                                              SqlDialect dialect, const AggregateRepairQueryRenderer &render_query,
                                               const unordered_map<string, string> &repaired_outputs = {}) {
 	if (floating_states.empty() || view_query_sql.empty()) {
 		return "";
@@ -1425,8 +1424,9 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 		affected += " AND (" + timestamp_filter + ")";
 	}
 	auto bad_state = NonFiniteAggregatePredicate(floating_states, "openivm_bad.", dialect);
-	auto affected_bad =
-	    "SELECT 1 FROM " + data_table + " openivm_bad WHERE (" + bad_state + ") AND EXISTS (" + affected + ")";
+	auto affected_bad_rows =
+	    " FROM " + data_table + " openivm_bad WHERE (" + bad_state + ") AND EXISTS (" + affected + ")";
+	auto affected_bad = "SELECT 1" + affected_bad_rows;
 	string query;
 	if (guard == NonFiniteRepairGuard::PROBE) {
 		query = "SELECT EXISTS (" + affected_bad + ") AS " + NONFINITE_REPAIR_FLAG + ";\n";
@@ -1434,11 +1434,24 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 	if (guard != NonFiniteRepairGuard::NONE) {
 		query += string(NONFINITE_REPAIR_MARKER) + "\n";
 	}
-	auto repair_source = SqlUtils::StripTrailingSemicolon(render_query ? render_query(view_query_sql) : view_query_sql);
-	return query + "MERGE INTO " + data_table + " openivm_target USING (SELECT openivm_fresh.* FROM (" + repair_source +
-	       ") openivm_fresh WHERE EXISTS (" + affected_bad + " AND " + key_match("openivm_fresh", "openivm_bad") +
-	       ")) openivm_repaired ON " + key_match("openivm_target", "openivm_repaired") +
-	       " WHEN MATCHED THEN UPDATE SET " + StringUtil::Join(assignments, ", ") + ";\n";
+	string scope_cte, scan_guard;
+	if (dialect != SqlDialect::DUCKDB && render_query) {
+		// Exports execute as SQL statements. Use the same runtime scope to guard source scans and repair rows.
+		auto scope_columns = keys.empty() ? "1" : StringUtil::Join(keys, keys.size(), ", ", [&](const string &key) {
+			return "openivm_bad." + DialectQuoteIdent(key, dialect);
+		});
+		scope_cte = "WITH openivm_repair_scope AS (SELECT " + scope_columns + affected_bad_rows + ") ";
+		scan_guard = "EXISTS (SELECT 1 FROM openivm_repair_scope)";
+		affected_bad = "SELECT 1 FROM openivm_repair_scope openivm_bad WHERE true";
+		OPENIVM_DEBUG_PRINT("[UPSERT] Guarded compiled non-finite repair scans\n");
+	}
+	auto repair_source =
+	    SqlUtils::StripTrailingSemicolon(render_query ? render_query(view_query_sql, scan_guard) : view_query_sql);
+	return query + "MERGE INTO " + data_table + " openivm_target USING (" + scope_cte +
+	       "SELECT openivm_fresh.* FROM (" + repair_source + ") openivm_fresh WHERE EXISTS (" + affected_bad + " AND " +
+	       key_match("openivm_fresh", "openivm_bad") + ")) openivm_repaired ON " +
+	       key_match("openivm_target", "openivm_repaired") + " WHEN MATCHED THEN UPDATE SET " +
+	       StringUtil::Join(assignments, ", ") + ";\n";
 }
 
 // SQL equality merges -0.0 and +0.0 into one group, and neither the incremental MERGE nor the
@@ -2333,7 +2346,7 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
                                const DerivedAggregateOutputInfo &derived_outputs,
                                const DerivedAggregateOutputRenderer &render_derived_output, SqlDialect dialect,
                                NonFiniteRepairGuard repair_guard,
-                               const std::function<string(const string &)> &render_repair_query) {
+                               const AggregateRepairQueryRenderer &render_repair_query) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 	unordered_set<string> derived_columns;
 	if (derived_outputs.complete) {

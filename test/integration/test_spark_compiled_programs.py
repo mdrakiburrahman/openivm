@@ -217,6 +217,8 @@ def run_distinct_repair(binary: Path, database: Path) -> None:
         repair = [stmt for stmt in program if "openivm_repaired" in stmt]
         if len(repair) != 1 or "openivm_distinct_count_" not in repair[0]:
             raise AssertionError("distinct_repair: expected the repair to use the maintained DISTINCT state")
+        if "EXISTS (SELECT 1 FROM openivm_repair_scope)" not in repair[0]:
+            raise AssertionError("distinct_repair: expected the runtime scope to guard the repair scans")
     print("distinct_repair: ok")
 
 
