@@ -527,12 +527,6 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// Hidden sort outputs need the same aggregate state as visible outputs.
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		StripPublicationModifiers(context, select_plan, output_names, top_k_suffix, top_k_order_suffix);
-		if (target_is_ducklake || !top_k_order_suffix.empty()) {
-			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
-			original_output_names = IdentifiersToStrings(
-			    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
-			original_output_types = select_planner.types;
-		}
 		stored_query_has_top_k = TotalizeTopKOrders(*select_plan);
 		RewriteNonFiniteSumInputs(context, *select_planner.binder, select_plan);
 		// HAVING must reuse these state bindings without replacing their semantic aliases.
@@ -552,6 +546,13 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		output_types = select_plan->types;
 		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
 		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
+		if (target_is_ducklake || !top_k_order_suffix.empty() ||
+		    (window_reads_top_k && !post_rewrite_facts.ducklake_table_info.empty())) {
+			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
+			original_output_names = IdentifiersToStrings(
+			    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
+			original_output_types = select_planner.types;
+		}
 		if (window_reads_top_k) {
 			topk_window_partitions = TopKWindowPartitionColumns(*select_plan, output_names);
 		}
@@ -1175,9 +1176,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	                              topk_window_partitions);
 	RefreshType refresh_type = view_model.type;
 	// A window over a nested top-k keeps the LPTS SQL with its totalized order and hidden keys.
-	const bool ducklake_window_partition = refresh_type == RefreshType::WINDOW_PARTITION &&
-	                                       (target_is_ducklake || !facts.ducklake_table_info.empty()) &&
-	                                       !window_reads_top_k;
+	const bool ducklake_backed_window =
+	    refresh_type == RefreshType::WINDOW_PARTITION && (target_is_ducklake || !facts.ducklake_table_info.empty());
+	const bool ducklake_window_partition = ducklake_backed_window && !window_reads_top_k;
 	if (ducklake_window_partition && !lpts_fallback) {
 		view_query = original_view_query;
 		lpts_fallback = true;
@@ -1989,9 +1990,16 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// DuckLake stores uncollated columns. The user-facing view applies the output collations again,
 		// while refresh keeps reading the stored bytes directly.
 		auto restored_collations = target_is_ducklake ? DuckLakeCollatedOutputsSQL(visible_columns, visible_types) : "";
+		string public_aliases;
+		if (ducklake_backed_window && window_reads_top_k && !lpts_fallback &&
+		    !std::equal(original_output_names.begin(), original_output_names.end(), visible_columns.begin(),
+		                visible_columns.end() - 1)) {
+			// The stored LPTS keys use normalized names, while the public window exposes the original ones.
+			public_aliases = " (" + SqlUtils::JoinQuotedColumns(original_output_names) + ")";
+		}
 		ddl.push_back(string(staged_cross_catalog_replace ? "CREATE OR REPLACE VIEW " : "CREATE VIEW ") + qvn +
-		              " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ")" + restored_collations +
-		              " FROM " + published + (top_k_order_suffix.empty() ? "" : ordinal_order));
+		              public_aliases + " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ")" +
+		              restored_collations + " FROM " + published + (top_k_order_suffix.empty() ? "" : ordinal_order));
 		add_cleanup(string(snapshot_publication ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + published);
 		add_cleanup("DROP TABLE IF EXISTS " + published_delta);
 	}

@@ -20,6 +20,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/planner.hpp"
 
 namespace duckdb {
@@ -56,8 +57,8 @@ static void AddInsertNode(ClientContext &context, Binder &binder, unique_ptr<Log
 static unique_ptr<LogicalOperator> BuildWindowPartitionKeyPlan(Binder &binder, unique_ptr<LogicalOperator> &plan,
                                                                const vector<string> &output_names,
                                                                const vector<string> &key_columns) {
-	OutputSpine spine;
-	if (!OutputPathWindow(*plan, &spine)) {
+	auto *window = OutputPathWindow(*plan);
+	if (!window) {
 		throw InternalException("IVM: window partition keys requested for a view without an output-path window");
 	}
 	vector<unique_ptr<Expression>> keys;
@@ -75,7 +76,7 @@ static unique_ptr<LogicalOperator> BuildWindowPartitionKeyPlan(Binder &binder, u
 		keys.push_back(std::move(key));
 	}
 	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(keys));
-	projection->children.push_back(std::move(spine.parent->children[0]));
+	projection->children.push_back(std::move(window->children[0]));
 	projection->ResolveOperatorTypes();
 	return std::move(projection);
 }
