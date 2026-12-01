@@ -189,8 +189,8 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	auto output_names = PrepareOutputNames(optimized_plan.get(), IdentifiersToStrings(planner.names));
 	vector<string> key_columns;
 	if (window_partition_keys) {
-		for (auto &column : metadata.GetGroupColumns(view)) {
-			key_columns.push_back(column.substr(0, column.find('=')));
+		for (auto &column : metadata.GetWindowPartitionColumns(view)) {
+			key_columns.push_back(RefreshMetadata::ParseWindowColumn(column).first);
 		}
 		optimized_plan = BuildWindowPartitionKeyPlan(*planner.binder, optimized_plan, output_names, key_columns);
 		output_names = key_columns;
