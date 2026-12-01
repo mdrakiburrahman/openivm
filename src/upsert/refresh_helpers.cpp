@@ -507,11 +507,10 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
                                   const string &affected_subquery, const string &target_alias,
                                   const string &recompute_alias, const string &affected_alias,
                                   const string &target_match, const string &recompute_match,
-                                  const string &affected_stage, const vector<string> &upsert_keys,
+                                  const string &affected_temp_table, const vector<string> &upsert_keys,
                                   const string &recompute_stage, RefreshPublicationScope *publication_scope,
                                   const vector<string> &upsert_columns, SqlDialect dialect, bool replace_affected_table,
                                   const vector<LogicalType> &upsert_column_types) {
-	auto affected_temp_table = QualifySparkRefreshStage(affected_stage, data_table, dialect);
 	auto recompute_temp_table = QualifySparkRefreshStage(recompute_stage, data_table, dialect);
 	string affected_block = "(\n" + affected_subquery + "\n)";
 	string affected_source = affected_temp_table.empty() ? affected_block : affected_temp_table;

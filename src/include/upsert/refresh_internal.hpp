@@ -167,6 +167,7 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
                                 const vector<string> &column_names, const string &delta_ts_filter);
 string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect);
 string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect);
+// The caller names the affected stage because the recompute query can reference it.
 // When `upsert_keys`, `recompute_temp_table` and the data table's `upsert_columns` are supplied, emits
 // a keyed MERGE upsert that never deletes and re-inserts the same key inside one transaction. Required
 // when the data table carries a UNIQUE index: DuckDB's on-disk unique index keeps deleted keys for
