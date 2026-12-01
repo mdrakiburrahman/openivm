@@ -1088,8 +1088,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 		});
 	};
-	// Recompute the whole view. A recovery also clears the interruption marker; under the split protocol
-	// the marker stays durable until the recomputed state and its watermarks have both committed.
+	// Recompute the whole view, separating legacy storage before writing to it. Recovery clears the
+	// interruption marker once the recomputed state and its watermarks have both committed.
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
 		if (!view_time_travel_pins.Empty() && active_facts.target_dialect != SqlDialect::DUCKDB) {
@@ -1116,7 +1116,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		} else if (recovering) {
 			query += "\n" + in_progress_sql(false);
 		}
-		return query;
+		return split_storage_sql + query;
 	};
 	auto recovery_start = profile_now();
 	bool recover_with_cascade_delta = false;

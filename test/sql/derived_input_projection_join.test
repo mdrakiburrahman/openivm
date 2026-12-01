@@ -478,3 +478,31 @@ GROUP BY p.view_sql_name ORDER BY p.view_sql_name;
 ----
 m_shared_scope	false
 m_shared_scope_legacy	false
+
+# The first refresh of a legacy view can be forced full or can recover an interrupted refresh.
+foreach mode full incremental
+
+statement ok
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+INSERT INTO shared_scope_partner VALUES (1,99),(9,9);
+UPDATE shared_scope_partner SET x=x+1 WHERE a=2;
+DELETE FROM shared_scope_partner WHERE a=9 OR (a=1 AND x=99);
+SET openivm_refresh_mode = '{mode}';
+UPDATE openivm_views SET refresh_in_progress = ('{mode}' = 'incremental') WHERE view_sql_name='m_shared_scope';
+PRAGMA refresh('m_shared_scope');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_shared_scope EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM m_shared_scope));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name =
+           'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_'),
+       (SELECT refresh_in_progress FROM openivm_views WHERE view_sql_name='m_shared_scope');
+----
+1	false
+
+endloop
