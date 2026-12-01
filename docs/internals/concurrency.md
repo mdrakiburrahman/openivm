@@ -42,7 +42,7 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 
 | Column | Set to | Used by |
 |---|---|---|
-| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in *this transaction's snapshot*. Falls back to the current UTC time (`make_timestamp(epoch_us(now()))`) if the snapshot saw zero delta rows. | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
+| `last_update` | `MAX(openivm_timestamp) + 1µs` over rows visible in the refresh snapshot. An explicit transaction keeps the previous cursor if it sees no newer rows. An autocommit refresh with an empty delta table uses the current UTC time (`make_timestamp(epoch_us(now()))`). | The base-delta scan filter on the *next* refresh: `openivm_timestamp >= last_update`. |
 | `last_refresh_ts` | Current UTC time at refresh-transaction start. | Filtering `openivm_delta_<view>` companion rows from chained refreshes (companion rows carry refresh-time timestamps, not base-row timestamps, so they need a separate cursor). |
 
 `last_update` is anchored to `MAX(base_ts)+1µs` rather than `now()` to make the cursor race-safe. The naive `now()` approach has a subtle bug:
@@ -53,7 +53,10 @@ Each `(view, base_table)` pair tracks two timestamps in `openivm_delta_tables`:
 4. We set `last_update = now()` (which is *less than* this row's ts).
 5. The next refresh's filter `ts >= last_update` includes this row again → double-application → MV drift.
 
-Anchoring `last_update` to the maximum timestamp we *actually* processed eliminates the gap: the next refresh's filter excludes everything we've seen and includes everything we haven't. See `GenerateRefreshSQL()` in `src/upsert/refresh_sql.cpp` for the implementation.
+Keeping the cursor when an explicit snapshot sees no newer rows leaves any invisible
+commits pending. If the caller also writes to that source after an invisible commit,
+the visible deltas can have a gap that a single timestamp cannot represent. In that case
+the refresh reports a transaction conflict and the caller can retry in a fresh transaction.
 
 All watermark and captured delta timestamps are UTC: transactional delta capture stamps
 rows with `Timestamp::GetCurrentTimestamp()`, and generated SQL uses

@@ -591,6 +591,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto context_start = profile_now();
 
 	QueryErrorContext error_context = QueryErrorContext();
+	const bool caller_transaction = metadata_connection != nullptr;
 	unique_ptr<Connection> owned_connection;
 	if (!metadata_connection) {
 		owned_connection = make_uniq<Connection>(*context.db.get());
@@ -988,7 +989,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		read_upsert_columns();
 		auto query = aux_rebuild + BuildRecomputeQuery(metadata, view_name, source_sql, ducklake_checkpoints,
-		                                               upsert_columns, upsert_types, cross_system,
+		                                               upsert_columns, upsert_types, cross_system, caller_transaction,
 		                                               attached_db_catalog_name, attached_db_schema_name,
 		                                               internal_catalog_prefix, metadata_prefix, out_post_meta,
 		                                               deferred_cleanup, delta_metadata_tables, cleanup_data_catalog);
@@ -2224,12 +2225,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                         string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' AS next FROM " +
 			                         resolved);
 		} else {
-			update_timestamp_query += "UPDATE " + delta_metadata_table +
-			                          " SET last_update = COALESCE("
-			                          "(SELECT MAX(" +
-			                          string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' FROM " + resolved +
-			                          "), " + string(openivm::UTC_NOW_SQL) +
-			                          "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE view_name = '" +
+			auto watermark = caller_transaction ? SnapshotDeltaWatermarkSQL(resolved)
+			                                    : "COALESCE((SELECT MAX(" + string(openivm::TIMESTAMP_COL) +
+			                                          ") + INTERVAL '1 microsecond' FROM " + resolved + "), " +
+			                                          openivm::UTC_NOW_SQL + ")";
+			update_timestamp_query += "UPDATE " + delta_metadata_table + " SET last_update = " + watermark +
+			                          ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE view_name = '" +
 			                          SqlUtils::EscapeValue(view_name) + "' AND table_name = '" +
 			                          SqlUtils::EscapeValue(dt) + "';\n";
 		}
