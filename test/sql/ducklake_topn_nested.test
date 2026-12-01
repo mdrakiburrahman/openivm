@@ -303,3 +303,73 @@ SELECT
     (SELECT count(*) FROM (SELECT * FROM dl.expected_topk_hidden EXCEPT ALL SELECT * FROM dl.topk_hidden));
 ----
 0	0
+
+# The DuckLake maintenance query retains the outer selection. A row from an
+# unchanged partition can enter the selected result when an earlier row is deleted.
+statement ok
+CREATE TABLE dl.outer_limit_src(id INT, g VARCHAR);
+INSERT INTO dl.outer_limit_src VALUES (1,'A'), (2,'B'), (3,'C'), (4,'D');
+
+statement ok
+CREATE VIEW dl.expected_outer_limit AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 3;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.outer_limit AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 3;
+
+statement ok
+CREATE VIEW dl.expected_outer_offset AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 2 OFFSET 1;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.outer_offset AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM dl.outer_limit_src ORDER BY id LIMIT 2 OFFSET 1;
+
+foreach mode limit offset
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'outer_{mode}';
+----
+5
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM dl.outer_{mode} EXCEPT ALL FROM dl.expected_outer_{mode})),
+    (SELECT count(*) FROM (FROM dl.expected_outer_{mode} EXCEPT ALL FROM dl.outer_{mode}));
+----
+0	0
+
+endloop
+
+statement ok
+INSERT INTO dl.outer_limit_src VALUES (5,'A'), (6,NULL);
+UPDATE dl.outer_limit_src SET g = 'A2' WHERE id IN (1,5);
+DELETE FROM dl.outer_limit_src WHERE id IN (1,5,6);
+
+foreach mode limit offset
+
+statement ok
+PRAGMA refresh('dl.outer_{mode}');
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM dl.outer_{mode} EXCEPT ALL FROM dl.expected_outer_{mode})),
+    (SELECT count(*) FROM (FROM dl.expected_outer_{mode} EXCEPT ALL FROM dl.outer_{mode}));
+----
+0	0
+
+query I
+SELECT contains(lineage_json, '"all_partitions"') AND EXISTS (
+    SELECT 1 FROM openivm_compile_with_facts('dl.outer_{mode}', '{"target_dialect":"duckdb","compile_only":true}')
+    WHERE stmt_kind = 'data' AND sql LIKE 'DELETE FROM dl.main.openivm_data_%' AND NOT contains(sql, 'WHERE')
+)
+FROM openivm_views WHERE view_sql_name = 'outer_{mode}';
+----
+true
+
+endloop

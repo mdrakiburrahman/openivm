@@ -981,6 +981,18 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		topk_window_partitions.clear();
 	}
 	PopulateDeltaViewModelLineage(view_model, facts, output_names, window_reads_top_k, topk_window_partitions);
+	// A window over a nested top-k keeps the LPTS SQL with its totalized order and hidden keys.
+	const bool ducklake_window_partition = view_model.type == RefreshType::WINDOW_PARTITION &&
+	                                       (target_is_ducklake || !facts.ducklake_table_info.empty()) &&
+	                                       !window_reads_top_k;
+	if (ducklake_window_partition && top_k_suffix.size() > top_k_order_suffix.size()) {
+		// The stored original SQL retains the selection, whose refill can come from an unchanged partition.
+		// Publication must retain only the order to avoid applying the selection twice.
+		stored_query_retains_top_k = true;
+		view_model.window_lineage_ops.clear();
+		view_model.window_lineage_ops.emplace_back().kind = WindowLineageKind::ALL_PARTITIONS;
+		OPENIVM_DEBUG_PRINT("[CREATE MV] Window with a stored outer LIMIT uses all partitions\n");
+	}
 	idx_t lineage_entry_count = 0;
 	string lineage_json = BuildDeltaViewModelLineageJson(view_model, lineage_entry_count);
 	int64_t lineage_duration_ms =
@@ -1023,9 +1035,6 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		               "' has an unrecognized query pattern. Full refresh will be used.");
 	}
 
-	// A window over a nested top-k keeps the LPTS SQL, the only one with the totalized order and hidden keys.
-	bool ducklake_window_partition = refresh_type == RefreshType::WINDOW_PARTITION &&
-	                                 (target_is_ducklake || !facts.ducklake_table_info.empty()) && !window_reads_top_k;
 	if (ducklake_window_partition && !lpts_fallback) {
 		view_query = original_view_query;
 		lpts_fallback = true;
