@@ -161,6 +161,79 @@ FROM openivm_compile_with_facts('m_don',
 
 endloop
 
+# TOP_K supplies the signed replacement to the join, even though the next winner
+# has no source delta. Refresh keeps the projection path.
+statement ok
+CREATE TABLE ranked_source(id INT);
+CREATE TABLE ranked_dim(id INT, label VARCHAR);
+INSERT INTO ranked_source VALUES (1), (2), (3);
+INSERT INTO ranked_dim VALUES (1, 'old'), (2, 'refill'), (3, 'later');
+CREATE VIEW q_ranked AS SELECT p.id, d.label
+FROM (SELECT id FROM ranked_source ORDER BY id LIMIT 1) p JOIN ranked_dim d USING (id);
+CREATE MATERIALIZED VIEW m_ranked AS SELECT p.id, d.label
+FROM (SELECT id FROM ranked_source ORDER BY id LIMIT 1) p JOIN ranked_dim d USING (id);
+
+statement ok
+DELETE FROM ranked_source WHERE id = 1;
+INSERT INTO ranked_source VALUES (20), (21);
+UPDATE ranked_source SET id = 22 WHERE id = 20;
+DELETE FROM ranked_source WHERE id = 21;
+PRAGMA refresh('m_ranked');
+
+query III
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'm_ranked'),
+       (SELECT COUNT(*) FROM (FROM m_ranked EXCEPT ALL FROM q_ranked)),
+       (SELECT COUNT(*) FROM (FROM q_ranked EXCEPT ALL FROM m_ranked));
+----
+2	0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(regexp_matches(s.sql, 'LIMIT\s+1'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_ranked';
+----
+false	true
+
+# The affected-key query has to discover the new DISTINCT ON winner before the
+# outer filter rejects it, so refresh can retract the previous visible winner.
+statement ok
+CREATE VIEW q_filtered AS SELECT * FROM (
+    SELECT DISTINCT ON (p.id) p.id, p.label, q.label AS match_label
+    FROM (SELECT DISTINCT id, label FROM ranked_dim) p
+    JOIN (SELECT DISTINCT id, label FROM ranked_dim) q USING (id)
+    ORDER BY p.id, p.label, q.label
+) winners WHERE label <> 'filtered';
+CREATE MATERIALIZED VIEW m_filtered AS SELECT * FROM (
+    SELECT DISTINCT ON (p.id) p.id, p.label, q.label AS match_label
+    FROM (SELECT DISTINCT id, label FROM ranked_dim) p
+    JOIN (SELECT DISTINCT id, label FROM ranked_dim) q USING (id)
+    ORDER BY p.id, p.label, q.label
+) winners WHERE label <> 'filtered';
+
+query II
+SELECT type, length(group_recompute_affected_query) > 0 FROM openivm_views WHERE view_sql_name = 'm_filtered';
+----
+6	true
+
+statement ok
+INSERT INTO ranked_dim VALUES (1, 'filtered'), (2, 'z'), (8, 'gone');
+UPDATE ranked_dim SET label = 'new' WHERE id = 2 AND label = 'z';
+DELETE FROM ranked_dim WHERE id = 8;
+PRAGMA refresh('m_filtered');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_filtered EXCEPT ALL FROM q_filtered)),
+       (SELECT COUNT(*) FROM (FROM q_filtered EXCEPT ALL FROM m_filtered));
+----
+0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(contains(s.sql, 'openivm_affected_'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_filtered';
+----
+false	true
+
 # Derived join maintenance uses its own table even when native publication sharing is enabled.
 statement ok
 SET openivm_shared_native_publication = true;
