@@ -199,7 +199,7 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
-	// Keep retractions and insertions for representations that SQL equality merges.
+	// Keep sign-only and spelling-only changes when computing the published delta.
 	D_ASSERT(columns.size() == column_types.size());
 	string group_list = column_list;
 	auto default_collation = Settings::Get<DefaultCollationSetting>(context);

@@ -8,14 +8,28 @@
 #include "upsert/refresh_internal.hpp"
 
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 
 #include <map>
+#include <mutex>
+#include <set>
 
 namespace duckdb {
 
@@ -800,6 +814,17 @@ static bool ReferencesQualifiedAlias(const string &expr, const string &alias) {
 	return VisitQualifiedAlias(*expressions[0], alias, nullptr);
 }
 
+// An uncorrelated NOT IN shares one set of right counts; a right filter or a NOT IN expression that
+// reads the left tuple gives every tuple its own.
+static bool CorrelatedRightCounts(const string &right_filter, const string &right_expr, const string &left_alias) {
+	return ReferencesQualifiedAlias(right_filter, left_alias) || ReferencesQualifiedAlias(right_expr, left_alias);
+}
+
+// expr with the left alias renamed to target_alias; "true" for an empty expr (no condition).
+static string RightConditionFor(const string &expr, const string &left_alias, const string &target_alias) {
+	return expr.empty() ? "true" : RewriteQualifiedAliasPrefix(expr, left_alias, target_alias);
+}
+
 } // namespace
 
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns) {
@@ -1268,16 +1293,54 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 	return sql;
 }
 
+RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
+                                   const string &alias, const vector<string> &columns,
+                                   const vector<string> &expressions) {
+	RowIdentity identity {Settings::Get<DefaultCollationSetting>(context), dialect};
+	if (dialect == SqlDialect::DUCKDB) {
+		string select, unused;
+		BuildAliasedSourceLists(columns, expressions, select, unused, alias);
+		if (columns.empty()) {
+			select = "*";
+		}
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery("SELECT " + select + " FROM " + relation + " " + alias);
+		Planner planner(context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		identity.columns = columns.empty() ? IdentifiersToStrings(planner.names) : columns;
+		identity.types = std::move(planner.types);
+	}
+	return identity;
+}
+
+// Tuple unions in the aux state distinguish spellings, while join predicates and
+// an explicit SELECT DISTINCT continue to use the user's SQL comparison.
+static string SemiAntiTupleSet(const vector<string> &columns, const vector<LogicalType> &types,
+                               const RowIdentity &identity, const vector<string> &arms) {
+	auto csv = SqlUtils::JoinQuotedColumns(columns);
+	auto keys = identity.KeyList(columns, types);
+	if (keys == csv) {
+		return StringUtil::Join(arms, "\nUNION\n");
+	}
+	return "SELECT " + identity.GroupedSelect(columns, types) + " FROM (" + StringUtil::Join(arms, "\nUNION ALL\n") +
+	       ") openivm_saj_tuples GROUP BY " + keys;
+}
+
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
                                       const vector<string> &left_cols, const vector<string> &left_exprs, bool replace,
-                                      bool null_aware, const string &null_aware_right_expr) {
+                                      bool null_aware, const string &null_aware_right_expr,
+                                      const RowIdentity &identity) {
 	string left_cols_csv = SqlUtils::JoinQuotedColumns(left_cols);
-	string left_cols_qualified = SqlUtils::JoinQualifiedQuotedColumns(left_cols, left_alias);
+	auto types = identity.TypesOf(left_cols);
+	string left_group = identity.KeyList(left_cols, types);
+	string left_grouped = identity.GroupedSelect(left_cols, types);
+	string match_group = identity.KeyList(left_cols, types, left_alias + ".");
+	string match_grouped = identity.GroupedSelect(left_cols, types, left_alias + ".");
 	string left_cols_lc = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "lc");
 	string left_cols_mc = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "mc");
-	string lc_mc_match = SqlUtils::BuildNullSafeMatch(left_cols, "lc", "mc");
+	string lc_mc_match = identity.Match(left_cols, types, "lc", "mc");
 	string left_source_select;
 	string unused_group_list;
 	BuildAliasedSourceLists(left_cols, left_exprs, left_source_select, unused_group_list, left_alias);
@@ -1285,16 +1348,18 @@ string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &
 	string match_predicate = predicate + (right_filter.empty() ? "" : " AND (" + right_filter + ")");
 	string right_filter_sql = right_filter.empty() ? "" : " WHERE " + right_filter;
 	bool null_aware_anti = null_aware && !null_aware_right_expr.empty();
-	bool correlated_right_filter = null_aware_anti && ReferencesQualifiedAlias(right_filter, left_alias);
+	bool correlated_right_filter =
+	    null_aware_anti && CorrelatedRightCounts(right_filter, null_aware_right_expr, left_alias);
 	string right_stats_cte;
 	string right_stats_select;
 	string right_stats_from;
 	if (null_aware_anti) {
 		if (correlated_right_filter) {
-			string right_filter_lc = RewriteQualifiedAliasPrefix(right_filter, left_alias, "lc");
+			string right_filter_lc = RightConditionFor(right_filter, left_alias, "lc");
+			string right_expr_lc = RightConditionFor(null_aware_right_expr, left_alias, "lc");
 			right_stats_select = ", (SELECT count(*)::BIGINT FROM " + right_source + " " + right_alias + " WHERE " +
 			                     right_filter_lc + ") AS _right_count, (SELECT count(*) FILTER (WHERE " +
-			                     null_aware_right_expr + " IS NULL)::BIGINT FROM " + right_source + " " + right_alias +
+			                     right_expr_lc + " IS NULL)::BIGINT FROM " + right_source + " " + right_alias +
 			                     " WHERE " + right_filter_lc + ") AS _right_null_count";
 		} else {
 			right_stats_cte = ", right_stats AS (SELECT count(*)::BIGINT AS _right_count, count(*) FILTER (WHERE " +
@@ -1306,13 +1371,735 @@ string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &
 	}
 	return CreateAuxTablePrefix(target_table, replace) + " AS WITH left_source AS (SELECT " + left_source_select +
 	       " FROM " + left_source + " " + left_alias + left_source_filter + "), left_counts AS (SELECT " +
-	       left_cols_csv + ", count(*)::BIGINT AS _left_count FROM left_source GROUP BY " + left_cols_csv +
-	       "), match_counts AS (SELECT " + left_cols_qualified +
-	       ", count(*)::BIGINT AS _match_count FROM (SELECT DISTINCT " + left_cols_csv + " FROM left_source) " +
-	       left_alias + " JOIN " + right_source + " " + right_alias + " ON " + match_predicate + " GROUP BY " +
-	       left_cols_qualified + ")" + right_stats_cte + " SELECT " + left_cols_lc +
+	       left_grouped + ", count(*)::BIGINT AS _left_count FROM left_source GROUP BY " + left_group +
+	       "), match_counts AS (SELECT " + match_grouped + ", count(*)::BIGINT AS _match_count FROM (SELECT " +
+	       left_cols_csv + " FROM left_counts) " + left_alias + " JOIN " + right_source + " " + right_alias + " ON " +
+	       match_predicate + " GROUP BY " + match_group + ")" + right_stats_cte + " SELECT " + left_cols_lc +
 	       ", lc._left_count, coalesce(mc._match_count, 0)::BIGINT AS _match_count" + right_stats_select +
 	       " FROM left_counts lc LEFT JOIN match_counts mc ON " + lc_mc_match + right_stats_from;
+}
+
+static unique_ptr<SelectStatement> ParseSemiAntiInput(const string &input) {
+	// A refresh renders the same stored input several times; copying a parsed tree is cheaper than parsing.
+	static std::mutex cache_lock;
+	static unordered_map<string, unique_ptr<SelectStatement>> cache;
+	{
+		std::lock_guard<std::mutex> guard(cache_lock);
+		auto entry = cache.find(input);
+		if (entry != cache.end()) {
+			return unique_ptr_cast<SQLStatement, SelectStatement>(entry->second->Copy());
+		}
+	}
+	auto statement = SqlUtils::TryParseSelect("SELECT * FROM " + input + " openivm_input");
+	if (!statement || statement->node->type != QueryNodeType::SELECT_NODE ||
+	    statement->node->Cast<SelectNode>().from_table->type != TableReferenceType::SUBQUERY) {
+		throw InternalException("Invalid derived semi/anti input: %s", input);
+	}
+	auto parsed = std::move(statement->node->Cast<SelectNode>().from_table->Cast<SubqueryRef>().subquery);
+	std::lock_guard<std::mutex> guard(cache_lock);
+	if (cache.size() >= 256) {
+		cache.clear();
+	}
+	cache[input] = unique_ptr_cast<SQLStatement, SelectStatement>(parsed->Copy());
+	return parsed;
+}
+
+using SemiAntiLeafSlot = reference<unique_ptr<TableRef>>;
+
+static bool CollectSemiAntiLeaves(QueryNode &node, vector<SemiAntiLeafSlot> &leaves);
+
+// The relations an input reads, in a fixed order, including those of expression subqueries.
+// Returns false for a relation whose rows refresh cannot reconstruct (a CTE, table function, ...).
+static bool CollectSemiAntiLeaves(ParsedExpression &expression, vector<SemiAntiLeafSlot> &leaves) {
+	bool supported = true;
+	ParsedExpressionIterator::VisitExpressionClassMutable(
+	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
+		    supported =
+		        CollectSemiAntiLeaves(*subquery.Cast<SubqueryExpression>().Subquery()->node, leaves) && supported;
+	    });
+	return supported;
+}
+
+static bool CollectSemiAntiLeaves(unique_ptr<TableRef> &slot, vector<SemiAntiLeafSlot> &leaves) {
+	switch (slot->type) {
+	case TableReferenceType::BASE_TABLE: {
+		auto &base = slot->Cast<BaseTableRef>();
+		leaves.push_back(slot);
+		return !base.at_clause && base.column_name_alias.empty();
+	}
+	case TableReferenceType::EMPTY_FROM:
+		return true;
+	case TableReferenceType::EXPRESSION_LIST: {
+		// A VALUES list is a constant relation; it has no delta.
+		vector<SemiAntiLeafSlot> inner;
+		for (auto &row : slot->Cast<ExpressionListRef>().values) {
+			for (auto &value : row) {
+				if (!CollectSemiAntiLeaves(*value, inner) || !inner.empty()) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+	case TableReferenceType::TABLE_FUNCTION: {
+		// A series of constants (range, generate_series, unnest of constants) has no delta either.
+		auto &function = slot->Cast<TableFunctionRef>();
+		if (!function.function || function.function->GetExpressionType() != ExpressionType::FUNCTION ||
+		    function.subquery) {
+			return false;
+		}
+		auto &call = function.function->Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(call.FunctionName().GetIdentifierName());
+		return call.GetQualifiedName().Catalog().empty() && call.GetQualifiedName().Schema().empty() &&
+		       (name == "range" || name == "generate_series" || name == "unnest") && !call.HasSubquery();
+	}
+	case TableReferenceType::JOIN: {
+		auto &join = slot->Cast<JoinRef>();
+		bool supported = join.ref_type == JoinRefType::REGULAR || join.ref_type == JoinRefType::CROSS ||
+		                 join.ref_type == JoinRefType::NATURAL;
+		supported = CollectSemiAntiLeaves(join.left, leaves) && supported;
+		supported = CollectSemiAntiLeaves(join.right, leaves) && supported;
+		return (!join.condition || CollectSemiAntiLeaves(*join.condition, leaves)) && supported;
+	}
+	case TableReferenceType::SUBQUERY:
+		return CollectSemiAntiLeaves(*slot->Cast<SubqueryRef>().subquery->node, leaves);
+	default:
+		return false;
+	}
+}
+
+static bool CollectSemiAntiLeaves(QueryNode &node, vector<SemiAntiLeafSlot> &leaves) {
+	if (!node.cte_map.map.empty()) {
+		return false;
+	}
+	bool supported = true;
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			supported = CollectSemiAntiLeaves(*child, leaves) && supported;
+		}
+	} else if (node.type == QueryNodeType::SELECT_NODE) {
+		supported = CollectSemiAntiLeaves(node.Cast<SelectNode>().from_table, leaves);
+	} else {
+		return false;
+	}
+	SqlUtils::ForEachNodeExpression(node, [&](ParsedExpression &expression) {
+		supported = CollectSemiAntiLeaves(expression, leaves) && supported;
+	});
+	return supported;
+}
+
+static vector<SemiAntiLeafSlot> SemiAntiLeaves(SelectStatement &statement) {
+	vector<SemiAntiLeafSlot> leaves;
+	if (!CollectSemiAntiLeaves(*statement.node, leaves)) {
+		throw InternalException("Unsupported relation in a derived semi/anti input");
+	}
+	return leaves;
+}
+
+static SemiAntiInputShape ClassifySemiAntiNode(QueryNode &node);
+
+static SemiAntiInputShape ClassifySemiAntiExpression(ParsedExpression &expression) {
+	// A subquery that reads no relation is a constant; one that does is not linear in it.
+	SemiAntiInputShape shape = SemiAntiInputShape::LINEAR;
+	ParsedExpressionIterator::VisitExpressionClassMutable(
+	    expression, ExpressionClass::SUBQUERY, [&](ParsedExpression &subquery) {
+		    vector<SemiAntiLeafSlot> leaves;
+		    auto &node = *subquery.Cast<SubqueryExpression>().Subquery()->node;
+		    auto inner = ClassifySemiAntiNode(node);
+		    CollectSemiAntiLeaves(node, leaves);
+		    inner = leaves.empty() ? inner : MinValue(inner, SemiAntiInputShape::NONLINEAR);
+		    shape = MinValue(shape, inner);
+	    });
+	return expression.IsWindow() || expression.IsAggregate() ? MinValue(shape, SemiAntiInputShape::NONLINEAR) : shape;
+}
+
+static SemiAntiInputShape ClassifySemiAntiRef(TableRef &ref) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		auto shape = MinValue(ClassifySemiAntiRef(*join.left), ClassifySemiAntiRef(*join.right));
+		if (join.condition) {
+			shape = MinValue(shape, ClassifySemiAntiExpression(*join.condition));
+		}
+		return join.type == JoinType::INNER ? shape : MinValue(shape, SemiAntiInputShape::NONLINEAR);
+	}
+	if (ref.type == TableReferenceType::SUBQUERY) {
+		return ClassifySemiAntiNode(*ref.Cast<SubqueryRef>().subquery->node);
+	}
+	return SemiAntiInputShape::LINEAR;
+}
+
+static SemiAntiInputShape ClassifySemiAntiNode(QueryNode &node) {
+	auto shape = node.modifiers.empty() ? SemiAntiInputShape::LINEAR : SemiAntiInputShape::NONLINEAR;
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &setop = node.Cast<SetOperationNode>();
+		if (setop.setop_type != SetOperationType::UNION || !setop.setop_all) {
+			shape = SemiAntiInputShape::NONLINEAR;
+		}
+		for (auto &child : setop.children) {
+			shape = MinValue(shape, ClassifySemiAntiNode(*child));
+			// Delta terms append weight columns to each branch, which a branch's star would misalign.
+			if (child->type == QueryNodeType::SELECT_NODE) {
+				for (auto &expression : child->Cast<SelectNode>().select_list) {
+					if (expression->GetExpressionClass() == ExpressionClass::STAR) {
+						shape = MinValue(shape, SemiAntiInputShape::NONLINEAR);
+					}
+				}
+			}
+		}
+		return shape;
+	}
+	auto &select = node.Cast<SelectNode>();
+	shape = MinValue(shape, ClassifySemiAntiRef(*select.from_table));
+	if (!select.groups.group_expressions.empty() || select.having || select.qualify || select.sample) {
+		shape = MinValue(shape, SemiAntiInputShape::NONLINEAR);
+	}
+	for (auto &expression : select.select_list) {
+		shape = MinValue(shape, ClassifySemiAntiExpression(*expression));
+	}
+	if (select.where_clause) {
+		shape = MinValue(shape, ClassifySemiAntiExpression(*select.where_clause));
+	}
+	return shape;
+}
+
+SemiAntiInputShape ClassifySemiAntiInput(const string &input) {
+	auto statement = SqlUtils::TryParseSelect("SELECT * FROM " + input + " openivm_input");
+	if (!statement) {
+		return SemiAntiInputShape::UNSUPPORTED;
+	}
+	auto parsed = ParseSemiAntiInput(input);
+	vector<SemiAntiLeafSlot> leaves;
+	if (!CollectSemiAntiLeaves(*parsed->node, leaves) || leaves.size() > openivm::MAX_JOIN_TABLES) {
+		return SemiAntiInputShape::UNSUPPORTED;
+	}
+	return ClassifySemiAntiNode(*parsed->node);
+}
+
+static constexpr const char *SEMI_ANTI_DELTA_MULT = "openivm_saj_dm";
+
+static unique_ptr<ParsedExpression> SemiAntiProductColumn(const vector<string> &mults, const string &name) {
+	auto product = mults.empty() ? "1" : StringUtil::Join(mults, " * ");
+	auto statement = SqlUtils::TryParseSelect("SELECT (" + product + ")::INTEGER AS " + name);
+	return std::move(statement->node->Cast<SelectNode>().select_list[0]);
+}
+
+// Multiplicity columns carried up a linear input, with those that carry the term's delta.
+struct SemiAntiCarry {
+	const unordered_map<TableRef *, string> &mults;
+	unordered_set<string> delta_carriers;
+	idx_t unions = 0;
+};
+
+static vector<string> CarrySemiAntiMultiplicities(TableRef &ref, SemiAntiCarry &carry);
+
+static void CollectUnionBranches(QueryNode &node, vector<reference<SelectNode>> &branches) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			CollectUnionBranches(*child, branches);
+		}
+	} else {
+		branches.push_back(node.Cast<SelectNode>());
+	}
+}
+
+// Every branch of a UNION ALL exposes the product of its multiplicities as the same last column.
+// When the term's delta leaf lies in one branch, the others do not change with it and are skipped;
+// when it lies outside the union, every branch contributes.
+static string CarrySemiAntiUnion(QueryNode &node, SemiAntiCarry &carry) {
+	auto name = "openivm_saj_u" + std::to_string(carry.unions++);
+	vector<reference<SelectNode>> branches;
+	CollectUnionBranches(node, branches);
+	vector<vector<string>> branch_mults;
+	vector<bool> branch_delta;
+	bool any_delta = false;
+	for (auto &branch : branches) {
+		branch_mults.push_back(CarrySemiAntiMultiplicities(*branch.get().from_table, carry));
+		auto &branch_cols = branch_mults.back();
+		branch_delta.push_back(std::any_of(branch_cols.begin(), branch_cols.end(),
+		                                   [&](const string &mult) { return carry.delta_carriers.count(mult) > 0; }));
+		any_delta = any_delta || branch_delta.back();
+	}
+	for (idx_t i = 0; i < branches.size(); i++) {
+		auto &select = branches[i].get();
+		select.select_list.push_back(SemiAntiProductColumn(branch_mults[i], name));
+		if (any_delta && !branch_delta[i]) {
+			select.where_clause =
+			    std::move(SqlUtils::TryParseSelect("SELECT 1 WHERE false")->node->Cast<SelectNode>().where_clause);
+		}
+	}
+	if (any_delta) {
+		carry.delta_carriers.insert(name);
+	}
+	return name;
+}
+
+// Adds the multiplicity columns that leaves expose to every SELECT enclosing them.
+static vector<string> CarrySemiAntiMultiplicities(TableRef &ref, SemiAntiCarry &carry) {
+	vector<string> result;
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		result = CarrySemiAntiMultiplicities(*join.left, carry);
+		auto right = CarrySemiAntiMultiplicities(*join.right, carry);
+		result.insert(result.end(), right.begin(), right.end());
+	} else if (carry.mults.count(&ref)) {
+		result.push_back(carry.mults.at(&ref));
+	} else if (ref.type == TableReferenceType::SUBQUERY) {
+		auto &node = *ref.Cast<SubqueryRef>().subquery->node;
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			return {CarrySemiAntiUnion(node, carry)};
+		}
+		auto &select = node.Cast<SelectNode>();
+		result = CarrySemiAntiMultiplicities(*select.from_table, carry);
+		for (auto &mult : result) {
+			select.select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(mult)));
+		}
+	}
+	return result;
+}
+
+// How a term reads one leaf: its current rows, its delta since the last refresh, its state before
+// that delta as a signed Z-set (current rows minus the delta), or that state as a plain bag.
+enum class SemiAntiLeafState : uint8_t { CURRENT, DELTA, OLD, OLD_BAG };
+
+static string SemiAntiLeafDelta(const SemiAntiInputSource &source, const string &catalog_prefix,
+                                const string &projection, const string &having) {
+	string mult = string(openivm::MULTIPLICITY_COL);
+	string delta = "SELECT * EXCLUDE (" + mult + ", " + string(openivm::TIMESTAMP_COL) + "), " + projection + " FROM " +
+	               DeltaSourceRef(source.delta_sql, catalog_prefix) + " WHERE " + string(openivm::TIMESTAMP_COL) +
+	               " >= '" + SqlUtils::EscapeValue(source.last_update) + "'::TIMESTAMP";
+	if (having.empty()) {
+		return delta;
+	}
+	// Net rows of one sign, repeated by their count.
+	return "SELECT * EXCLUDE (openivm_saj_n, generate_series) FROM (" + delta + " GROUP BY ALL HAVING " + having +
+	       ") openivm_saj_net, generate_series(1, abs(openivm_saj_net.openivm_saj_n)::BIGINT)";
+}
+
+// The input reading leaf i as states[i]. For a linear input, mults receives the multiplicity
+// columns of the leaves read as DELTA or OLD, whose product weighs each row.
+static string RenderSemiAntiTerm(const SelectStatement &parsed, const vector<SemiAntiInputSource> &sources,
+                                 const vector<SemiAntiLeafState> &states, const string &catalog_prefix,
+                                 vector<string> &mults, const SemiAntiInputScope *scope = nullptr) {
+	auto statement = unique_ptr_cast<SQLStatement, SelectStatement>(parsed.Copy());
+	auto leaves = SemiAntiLeaves(*statement);
+	if (leaves.size() != sources.size()) {
+		throw InternalException("Derived semi/anti input has %llu leaves but %llu sources", leaves.size(),
+		                        sources.size());
+	}
+	string mult_col = string(openivm::MULTIPLICITY_COL);
+	unordered_map<TableRef *, string> leaf_mults;
+	for (idx_t i = 0; i < leaves.size(); i++) {
+		auto &slot = leaves[i].get();
+		auto &base = slot->Cast<BaseTableRef>();
+		auto alias = base.alias.empty() ? base.Table() : base.alias;
+		auto state = states.empty() ? SemiAntiLeafState::CURRENT : states[i];
+		string mult = state == SemiAntiLeafState::DELTA ? SEMI_ANTI_DELTA_MULT + std::to_string(i)
+		              : state == SemiAntiLeafState::OLD ? "openivm_saj_m" + std::to_string(i)
+		                                                : "";
+		string relation =
+		    "SELECT *" + string(mult.empty() ? "" : ", 1::INTEGER AS " + mult) + " FROM " + sources[i].table_sql;
+		if (scope && !scope->leaf_cols[i].empty()) {
+			// Only rows whose key is affected; a leaf joined on the key contributes only those.
+			auto col = SqlUtils::QuoteIdentifier(scope->leaf_cols[i]);
+			auto compared = scope->collation.empty() ? col : col + " COLLATE " + scope->collation;
+			relation += " WHERE " + compared + " IN (" + scope->values + ")" +
+			            (scope->with_null ? " OR " + col + " IS NULL" : "");
+		}
+		if (state == SemiAntiLeafState::DELTA) {
+			relation = SemiAntiLeafDelta(sources[i], catalog_prefix, mult_col + " AS " + mult, "");
+		} else if (state == SemiAntiLeafState::OLD) {
+			relation += " UNION ALL BY NAME " +
+			            SemiAntiLeafDelta(sources[i], catalog_prefix, "-" + mult_col + " AS " + mult, "");
+		} else if (state == SemiAntiLeafState::OLD_BAG) {
+			// Before the delta: current rows without the net insertions, plus the net deletions.
+			auto &identity = sources[i].identity;
+			auto csv = SqlUtils::JoinQuotedColumns(identity.columns);
+			auto keys = identity.KeyList(identity.columns, identity.types);
+			if (keys == csv) {
+				auto net = "sum(" + mult_col + ") AS openivm_saj_n";
+				relation = "SELECT * FROM (" + relation + " EXCEPT ALL " +
+				           SemiAntiLeafDelta(sources[i], catalog_prefix, net, "sum(" + mult_col + ") > 0") +
+				           ") openivm_saj_kept UNION ALL " +
+				           SemiAntiLeafDelta(sources[i], catalog_prefix, net, "sum(" + mult_col + ") < 0");
+			} else {
+				// EXCEPT ALL can remove the wrong spelling under a collation. Consolidate current - delta
+				// by physical row identity, then expand the old counts back to a bag.
+				auto changes = SemiAntiLeafDelta(sources[i], catalog_prefix, "-" + mult_col + " AS openivm_saj_n", "");
+				relation = "SELECT " + csv + " FROM (SELECT " +
+				           identity.GroupedSelect(identity.columns, identity.types) +
+				           ", sum(openivm_saj_n)::BIGINT AS openivm_saj_n FROM (" +
+				           "SELECT *, 1::INTEGER AS openivm_saj_n FROM " + sources[i].table_sql +
+				           " UNION ALL BY NAME " + changes + ") openivm_saj_signed GROUP BY " + keys +
+				           ") openivm_saj_old_rows, generate_series(1, openivm_saj_n)";
+			}
+		}
+		if (state == SemiAntiLeafState::CURRENT && (!scope || scope->leaf_cols[i].empty())) {
+			// A current leaf is its resolved relation itself, which avoids parsing a subquery per leaf.
+			vector<string> parts;
+			try {
+				parts = SqlUtils::ParseQualifiedIdentifier(sources[i].table_sql);
+			} catch (const ParserException &) {
+			}
+			if (!parts.empty() && parts.size() <= 3) {
+				auto current = make_uniq<BaseTableRef>();
+				current->SetQualifiedName(Identifier(parts.size() == 3 ? parts[0] : string()),
+				                          Identifier(parts.size() >= 2 ? parts[parts.size() - 2] : string()),
+				                          Identifier(parts.back()));
+				current->alias = alias;
+				slot = std::move(current);
+				continue;
+			}
+		}
+		auto leaf = SqlUtils::TryParseSelect(relation);
+		if (!leaf) {
+			throw InternalException("Invalid derived semi/anti leaf relation: %s", relation);
+		}
+		slot = make_uniq<SubqueryRef>(std::move(leaf), alias);
+		if (!mult.empty()) {
+			leaf_mults[slot.get()] = mult;
+		}
+	}
+	auto &select = statement->node->Cast<SelectNode>();
+	if (!leaf_mults.empty()) {
+		SemiAntiCarry carry {leaf_mults, {}, 0};
+		for (auto &entry : leaf_mults) {
+			if (StringUtil::StartsWith(entry.second, SEMI_ANTI_DELTA_MULT)) {
+				carry.delta_carriers.insert(entry.second);
+			}
+		}
+		mults = CarrySemiAntiMultiplicities(*select.from_table, carry);
+		for (auto &m : mults) {
+			select.select_list.push_back(make_uniq<ColumnRefExpression>(Identifier(m)));
+		}
+	}
+	return statement->ToString();
+}
+
+// Key scoping of a non-linear input. Its rows change only where a changed leaf row's key does when
+// the key column is equated, by join or filter conditions, with a column of every changed leaf and
+// no operator relates rows of different keys (LIMIT, window, DISTINCT ON, grouping, set operations,
+// subqueries over relations, or the key's leaf being null-extended by an outer join).
+struct SemiAntiScopeAnalysis {
+	unordered_map<TableRef *, idx_t> leaf_of;
+	unordered_set<idx_t> nullable;
+	using Column = pair<idx_t, string>;
+	map<Column, vector<Column>> links;
+	bool local = true;
+
+	vector<string> ScopeColumns(const Column &key, idx_t leaf_count) {
+		vector<string> columns(leaf_count);
+		vector<Column> pending {key};
+		std::set<Column> seen {key};
+		for (idx_t i = 0; i < pending.size(); i++) {
+			auto column = pending[i];
+			if (columns[column.first].empty()) {
+				columns[column.first] = column.second;
+			}
+			auto edges = links.find(column);
+			if (edges != links.end()) {
+				for (auto &target : edges->second) {
+					if (seen.insert(target).second) {
+						pending.push_back(target);
+					}
+				}
+			}
+		}
+		return columns;
+	}
+
+	static void ScopeEntries(TableRef &ref, vector<pair<string, TableRef *>> &entries) {
+		if (ref.type == TableReferenceType::JOIN) {
+			ScopeEntries(*ref.Cast<JoinRef>().left, entries);
+			ScopeEntries(*ref.Cast<JoinRef>().right, entries);
+		} else if (!ref.alias.empty()) {
+			entries.emplace_back(ref.alias.GetIdentifierName(), &ref);
+		} else if (ref.type == TableReferenceType::BASE_TABLE) {
+			entries.emplace_back(ref.Cast<BaseTableRef>().Table().GetIdentifierName(), &ref);
+		}
+	}
+
+	// The leaf column a column reference names in a SELECT's FROM scope.
+	bool Resolve(SelectNode &select, ParsedExpression &expression, pair<idx_t, string> &out) {
+		if (expression.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			return false;
+		}
+		auto names = IdentifiersToStrings(expression.Cast<ColumnRefExpression>().ColumnNames());
+		vector<pair<string, TableRef *>> entries;
+		ScopeEntries(*select.from_table, entries);
+		TableRef *entry = nullptr;
+		if (names.size() == 1 && entries.size() == 1) {
+			entry = entries[0].second;
+		} else if (names.size() == 2) {
+			for (auto &candidate : entries) {
+				if (StringUtil::CIEquals(candidate.first, names[0])) {
+					entry = candidate.second;
+				}
+			}
+		}
+		if (!entry) {
+			return false;
+		}
+		auto &column = names.back();
+		if (entry->type == TableReferenceType::BASE_TABLE) {
+			if (!leaf_of.count(entry)) {
+				return false;
+			}
+			out = {leaf_of[entry], StringUtil::Lower(column)};
+			return true;
+		}
+		if (entry->type != TableReferenceType::SUBQUERY || !entry->column_name_alias.empty()) {
+			return false;
+		}
+		auto &node = *entry->Cast<SubqueryRef>().subquery->node;
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &inner = node.Cast<SelectNode>();
+		for (auto &item : inner.select_list) {
+			if (item->GetExpressionClass() == ExpressionClass::STAR) {
+				auto &star = item->Cast<StarExpression>();
+				if (inner.select_list.size() == 1 && star.RelationName().empty() && star.ExcludeList().empty() &&
+				    star.ReplaceList().empty() && star.RenameList().empty() && !star.IsColumns()) {
+					ColumnRefExpression bare {Identifier(column)};
+					return Resolve(inner, bare, out);
+				}
+				return false;
+			}
+			auto name =
+			    item->GetAlias().empty() ? item->GetName().GetIdentifierName() : item->GetAlias().GetIdentifierName();
+			if (StringUtil::CIEquals(name, column)) {
+				return Resolve(inner, *item, out);
+			}
+		}
+		return false;
+	}
+
+	// A LEFT JOIN preserves left rows even when its ON condition is false. Its
+	// equalities can restrict which right rows may match a known left key, in that direction only.
+	void Equate(SelectNode &select, ParsedExpression &condition, const vector<idx_t> *preserved = nullptr) {
+		if (condition.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+			for (auto &child : condition.Cast<ConjunctionExpression>().GetChildren()) {
+				Equate(select, *child, preserved);
+			}
+			return;
+		}
+		if (condition.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+			return;
+		}
+		auto &comparison = condition.Cast<ComparisonExpression>();
+		Column left, right;
+		if (!Resolve(select, *comparison.LeftMutable(), left) || !Resolve(select, *comparison.RightMutable(), right)) {
+			return;
+		}
+		if (!preserved) {
+			links[left].push_back(right);
+			links[right].push_back(left);
+			return;
+		}
+		auto is_preserved = [&](const Column &column) {
+			return std::find(preserved->begin(), preserved->end(), column.first) != preserved->end();
+		};
+		if (is_preserved(left) && !is_preserved(right)) {
+			links[left].push_back(right);
+		} else if (is_preserved(right) && !is_preserved(left)) {
+			links[right].push_back(left);
+		}
+	}
+
+	void CollectLeaves(TableRef &ref, vector<idx_t> &out) {
+		if (ref.type == TableReferenceType::JOIN) {
+			CollectLeaves(*ref.Cast<JoinRef>().left, out);
+			CollectLeaves(*ref.Cast<JoinRef>().right, out);
+		} else if (leaf_of.count(&ref)) {
+			out.push_back(leaf_of[&ref]);
+		} else if (ref.type == TableReferenceType::SUBQUERY) {
+			auto &node = *ref.Cast<SubqueryRef>().subquery->node;
+			if (node.type == QueryNodeType::SELECT_NODE) {
+				CollectLeaves(*node.Cast<SelectNode>().from_table, out);
+			}
+		}
+	}
+
+	void Walk(SelectNode &select, TableRef &ref) {
+		if (ref.type == TableReferenceType::JOIN) {
+			auto &join = ref.Cast<JoinRef>();
+			if (join.type != JoinType::INNER && join.type != JoinType::LEFT) {
+				local = false;
+			}
+			vector<idx_t> preserved;
+			if (join.type == JoinType::LEFT) {
+				vector<idx_t> null_side;
+				CollectLeaves(*join.right, null_side);
+				nullable.insert(null_side.begin(), null_side.end());
+				CollectLeaves(*join.left, preserved);
+			}
+			Walk(select, *join.left);
+			Walk(select, *join.right);
+			if (join.condition) {
+				Check(*join.condition);
+				Equate(select, *join.condition, join.type == JoinType::LEFT ? &preserved : nullptr);
+			}
+		} else if (ref.type == TableReferenceType::SUBQUERY) {
+			Walk(*ref.Cast<SubqueryRef>().subquery->node);
+		}
+	}
+
+	void Check(ParsedExpression &expression) {
+		if (expression.IsWindow() || expression.IsAggregate() || expression.HasSubquery()) {
+			local = false;
+		}
+	}
+
+	void Walk(QueryNode &node) {
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			local = false;
+			return;
+		}
+		auto &select = node.Cast<SelectNode>();
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+			    modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
+			    (modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
+			     !modifier->Cast<DistinctModifier>().distinct_on_targets.empty())) {
+				local = false;
+			}
+		}
+		if (!select.groups.group_expressions.empty() || select.having || select.qualify || select.sample) {
+			local = false;
+		}
+		for (auto &item : select.select_list) {
+			Check(*item);
+		}
+		Walk(select, *select.from_table);
+		if (select.where_clause) {
+			Check(*select.where_clause);
+			Equate(select, *select.where_clause);
+		}
+	}
+};
+
+vector<string> SemiAntiInputScopeColumns(const string &input, const string &key_col) {
+	auto statement = ParseSemiAntiInput(input);
+	auto leaves = SemiAntiLeaves(*statement);
+	SemiAntiScopeAnalysis analysis;
+	for (idx_t i = 0; i < leaves.size(); i++) {
+		analysis.leaf_of[leaves[i].get().get()] = i;
+	}
+	auto &root = statement->node->Cast<SelectNode>();
+	analysis.Walk(root);
+	pair<idx_t, string> key;
+	ParsedExpression *key_expr = nullptr;
+	for (auto &item : root.select_list) {
+		if (StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), key_col)) {
+			key_expr = item.get();
+		}
+	}
+	if (!analysis.local || !key_expr || !analysis.Resolve(root, *key_expr, key) || analysis.nullable.count(key.first)) {
+		return {};
+	}
+	return analysis.ScopeColumns(key, leaves.size());
+}
+
+vector<string> SemiAntiInputSourceNames(const string &input) {
+	auto statement = ParseSemiAntiInput(input);
+	vector<string> names;
+	for (auto &leaf : SemiAntiLeaves(*statement)) {
+		auto unaliased = leaf.get()->Copy();
+		unaliased->alias = Identifier();
+		names.push_back(unaliased->ToString());
+	}
+	return names;
+}
+
+vector<string> SemiAntiInputColumns(const string &input) {
+	vector<string> names;
+	auto statement = ParseSemiAntiInput(input);
+	for (auto &expression : statement->node->Cast<SelectNode>().select_list) {
+		names.push_back(expression->GetAlias().empty() ? expression->GetName().GetIdentifierName()
+		                                               : expression->GetAlias().GetIdentifierName());
+	}
+	return names;
+}
+
+string RenderSemiAntiInput(const string &input, const vector<SemiAntiInputSource> &sources) {
+	vector<string> mults;
+	return "(" + RenderSemiAntiTerm(*ParseSemiAntiInput(input), sources, {}, "", mults) + ")";
+}
+
+string SemiAntiInputRelation(const string &input, bool derived, const std::function<string(const string &)> &resolve) {
+	if (!derived) {
+		return resolve(input);
+	}
+	vector<SemiAntiInputSource> leaves;
+	for (auto &leaf : SemiAntiInputSourceNames(input)) {
+		leaves.push_back({resolve(leaf), "", ""});
+	}
+	return RenderSemiAntiInput(input, leaves);
+}
+
+string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
+                               const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
+                               const string &old_rows, const string &catalog_prefix, const SemiAntiInputScope *scope,
+                               const RowIdentity &identity) {
+	auto parsed = ParseSemiAntiInput(input);
+	vector<idx_t> changed;
+	for (idx_t i = 0; i < sources.size(); i++) {
+		if (!sources[i].last_update.empty()) {
+			changed.push_back(i);
+		}
+	}
+	if (changed.empty()) {
+		return "";
+	}
+	string cols_csv = SqlUtils::JoinQuotedColumns(cols);
+	string signed_cols =
+	    ", '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP AS " + string(openivm::TIMESTAMP_COL);
+	vector<string> terms;
+	if (linear) {
+		// Telescoping over the changed leaves c_1..c_k, as for DuckLake joins: L(new) - L(old) is the
+		// sum over t of L with c_<t new, c_t's delta and c_>t old, since L is linear in each leaf.
+		for (idx_t t = 0; t < changed.size(); t++) {
+			vector<SemiAntiLeafState> states(sources.size(), SemiAntiLeafState::CURRENT);
+			states[changed[t]] = SemiAntiLeafState::DELTA;
+			for (idx_t later = t + 1; later < changed.size(); later++) {
+				states[changed[later]] = SemiAntiLeafState::OLD;
+			}
+			vector<string> mults;
+			auto term = RenderSemiAntiTerm(*parsed, sources, states, catalog_prefix, mults);
+			terms.push_back("SELECT " + cols_csv + ", (" + StringUtil::Join(mults, " * ") + ")::INTEGER AS " +
+			                string(openivm::MULTIPLICITY_COL) + signed_cols + " FROM (" + term + ") openivm_saj_term");
+		}
+		OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Linear input delta: %zu leaves, %zu changed\n", sources.size(),
+		                    changed.size());
+		return "(" + StringUtil::Join(terms, "\nUNION ALL\n") + ")";
+	}
+	// A non-linear input (DISTINCT, LIMIT, outer join, ...) is diffed: its current rows against the
+	// stored old rows, or against the input over the leaves' states before their deltas.
+	vector<string> no_mults;
+	auto current = RenderSemiAntiTerm(*parsed, sources, {}, catalog_prefix, no_mults, scope);
+	string old = old_rows;
+	if (old.empty()) {
+		vector<SemiAntiLeafState> states(sources.size(), SemiAntiLeafState::CURRENT);
+		for (auto i : changed) {
+			states[i] = SemiAntiLeafState::OLD_BAG;
+		}
+		old = "SELECT " + cols_csv + ", -1 FROM (" +
+		      RenderSemiAntiTerm(*parsed, sources, states, catalog_prefix, no_mults) + ") openivm_saj_old";
+	}
+	OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Non-linear input diff: %zu leaves, %zu changed\n", sources.size(), changed.size());
+	auto types = identity.TypesOf(cols);
+	return "(SELECT " + identity.GroupedSelect(cols, types) + ", sum(openivm_saj_d)::INTEGER AS " +
+	       string(openivm::MULTIPLICITY_COL) + signed_cols + " FROM (SELECT " + cols_csv +
+	       ", 1 AS openivm_saj_d FROM (" + current + ") openivm_saj_new UNION ALL " + old + ") GROUP BY " +
+	       identity.KeyList(cols, types) + " HAVING sum(openivm_saj_d) <> 0)";
+}
+
+string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
+                                        const string &right_alias, const string &right_filter,
+                                        const string &null_aware_right_expr, bool replace) {
+	return CreateAuxTablePrefix(target_table, replace) + " AS SELECT count(*)::BIGINT AS _right_count, count(*) " +
+	       "FILTER (WHERE " + null_aware_right_expr + " IS NULL)::BIGINT AS _right_null_count FROM " + right_source +
+	       " " + right_alias + (right_filter.empty() ? "" : " WHERE " + right_filter);
 }
 
 static string SemiAntiVisibleExpr(SemiAntiJoinType join_type, bool null_aware, const string &null_aware_left_col,
@@ -1329,16 +2116,34 @@ static string SemiAntiVisibleExpr(SemiAntiJoinType join_type, bool null_aware, c
 	return prefix + "_match_count = 0";
 }
 
+// The data rows of the visible aux tuples; for SELECT DISTINCT each output once with its support count.
+static string SemiAntiDataRowsSQL(const string &aux_table, const string &visible, const vector<string> &output_cols,
+                                  bool distinct_output, const string &affected_filter) {
+	string output_cur = SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_cur");
+	string where = " WHERE " + visible + " AND _cur._left_count > 0" + affected_filter;
+	if (distinct_output) {
+		return "SELECT " + output_cur + ", sum(_cur._left_count)::BIGINT AS " + string(openivm::DISTINCT_COUNT_COL) +
+		       " FROM " + aux_table + " _cur" + where + " GROUP BY " + output_cur;
+	}
+	return "SELECT " + output_cur + " FROM " + aux_table + " _cur, generate_series(1, _cur._left_count::BIGINT)" +
+	       where;
+}
+
+string BuildSemiAntiDataRowsSQL(const string &aux_table, SemiAntiJoinType join_type, const vector<string> &output_cols,
+                                bool null_aware, const string &null_aware_left_col, bool distinct_output) {
+	if (output_cols.empty()) {
+		throw InternalException("BuildSemiAntiDataRowsSQL called without output columns");
+	}
+	string visible = SemiAntiVisibleExpr(join_type, null_aware, null_aware_left_col, "_cur");
+	return SemiAntiDataRowsSQL(aux_table, visible, output_cols, distinct_output, "");
+}
+
 string BuildSemiAntiInitialDataSQL(const string &data_table, const string &aux_table, SemiAntiJoinType join_type,
                                    const vector<string> &left_cols, const vector<string> &output_cols, bool null_aware,
-                                   const string &null_aware_left_col) {
-	if (output_cols.empty()) {
-		throw InternalException("BuildSemiAntiInitialDataSQL called without output columns");
-	}
-	string output_cur = SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_cur");
-	string visible = SemiAntiVisibleExpr(join_type, null_aware, null_aware_left_col, "_cur");
-	return "create table " + data_table + " as SELECT " + output_cur + " FROM " + aux_table +
-	       " _cur, generate_series(1, _cur._left_count::BIGINT) WHERE " + visible + " AND _cur._left_count > 0";
+                                   const string &null_aware_left_col, bool distinct_output) {
+	return "create table " + data_table + " as " +
+	       BuildSemiAntiDataRowsSQL(aux_table, join_type, output_cols, null_aware, null_aware_left_col,
+	                                distinct_output);
 }
 
 string CompileSemiAntiRecompute(const string &view_name, const string &aux_table, SemiAntiJoinType join_type,
@@ -1349,7 +2154,9 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
                                 const string &left_delta_source, const string &right_delta_source,
                                 const string &left_last_update, const string &right_last_update,
                                 const string &catalog_prefix, bool null_aware, const string &null_aware_left_col,
-                                const string &null_aware_right_expr) {
+                                const string &null_aware_right_expr, bool distinct_output, const string &stats_table,
+                                bool single_action_merge, bool has_right_delta, bool drop_temp_tables,
+                                const RowIdentity &identity) {
 	if (left_cols.empty() || output_cols.empty() || aux_table.empty() || right_delta_source.empty() ||
 	    right_last_update.empty()) {
 		throw InternalException("CompileSemiAntiRecompute called with incomplete metadata for view '%s'", view_name);
@@ -1365,7 +2172,8 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	string dright_stats_table = "openivm_saj_dright_stats_" + view_name;
 	string right_stats_table = "openivm_saj_right_stats_" + view_name;
 	string old_table = "openivm_saj_old_" + view_name;
-	string aff_table = "openivm_saj_aff_" + view_name;
+	// The temp tables this program creates, dropped at its end when it runs in the caller's connection.
+	vector<string> temp_tables;
 	bool null_aware_anti = null_aware && join_type == SemiAntiJoinType::ANTI && !null_aware_left_col.empty() &&
 	                       !null_aware_right_expr.empty();
 	string visible = SemiAntiVisibleExpr(join_type, null_aware_anti, null_aware_left_col, "");
@@ -1374,22 +2182,27 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	string match_predicate = predicate + (right_filter.empty() ? "" : " AND (" + right_filter + ")");
 	string right_delta_filter = right_filter.empty() ? "" : " AND (" + right_filter + ")";
 	string right_filter_sql = right_filter.empty() ? "" : " WHERE " + right_filter;
-	bool correlated_right_filter = null_aware_anti && ReferencesQualifiedAlias(right_filter, left_alias);
+	bool correlated_right_filter =
+	    null_aware_anti && CorrelatedRightCounts(right_filter, null_aware_right_expr, left_alias);
 
 	string left_cols_csv = SqlUtils::JoinQuotedColumns(left_cols);
-	string output_cols_csv = SqlUtils::JoinQuotedColumns(output_cols);
-	string left_cols_i = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "i");
-	string left_cols_l = SqlUtils::JoinQualifiedQuotedColumns(left_cols, left_alias);
-	string left_cols_old = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "_old");
-	string left_cols_cur = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "_cur");
+	const auto left_types = identity.TypesOf(left_cols);
+	const auto output_types = identity.TypesOf(output_cols);
+	auto left_group = identity.KeyList(left_cols, left_types);
+	auto left_grouped = identity.GroupedSelect(left_cols, left_types);
+	auto joined_group = identity.KeyList(left_cols, left_types, left_alias + ".");
+	auto joined_grouped = identity.GroupedSelect(left_cols, left_types, left_alias + ".");
+	auto left_match = [&](const string &a, const string &b) {
+		return identity.Match(left_cols, left_types, a, b);
+	};
+	auto output_match = [&](const string &a, const string &b) {
+		return identity.Match(output_cols, output_types, a, b);
+	};
 	string output_old = SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_old");
 	string output_cur = SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_cur");
 
-	string aux_i_match = SqlUtils::BuildNullSafeMatch(left_cols, "_aux", "i");
-	string old_cur_match = SqlUtils::BuildNullSafeMatch(left_cols, "_old", "_cur");
-	string aff_old_match = SqlUtils::BuildNullSafeMatch(left_cols, "_aff", "_old");
-	string aff_cur_match = SqlUtils::BuildNullSafeMatch(left_cols, "_aff", "_cur");
-	string data_match = SqlUtils::BuildNullSafeMatch(output_cols, "_v", "_d");
+	string aff_cur_match = left_match("_aff", "_cur");
+	string data_match = output_match("_v", "_d");
 	string left_delta_select;
 	string left_delta_group;
 	BuildAliasedSourceLists(left_cols, left_exprs, left_delta_select, left_delta_group, left_alias);
@@ -1399,125 +2212,210 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	string right_ts = right_alias + "." + string(openivm::TIMESTAMP_COL) + " >= '" +
 	                  SqlUtils::EscapeValue(right_last_update) + "'::TIMESTAMP";
 
-	string sql;
-	sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(old_table) + " AS SELECT *, (" + visible +
-	       ") AS _visible FROM " + aux_q + ";\n\n";
+	string old_q = SqlUtils::QuoteIdentifier(old_table);
+	string dleft_q = SqlUtils::QuoteIdentifier(dleft_table);
+	string dright_q = SqlUtils::QuoteIdentifier(dright_table);
+	string dright_stats_q = SqlUtils::QuoteIdentifier(dright_stats_table);
+	string right_stats_q = SqlUtils::QuoteIdentifier(right_stats_table);
+	string net_q = SqlUtils::QuoteIdentifier("openivm_saj_net_" + view_name);
+	string stats_q = catalog_prefix + SqlUtils::QuoteIdentifier(stats_table);
+	string stats_crossing = "(rs._old_right_count = 0) <> (rs._right_count = 0) OR (rs._old_right_null_count = 0) <> "
+	                        "(rs._right_null_count = 0)";
+	string mult = string(openivm::MULTIPLICITY_COL);
 
+	// Every step below reads only the left tuples a delta touches (aff), not the whole aux state.
+	string sql;
+	auto create_temp = [&](const string &name, const string &as_query) {
+		temp_tables.push_back(name);
+		sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(name) + " AS" + as_query + ";\n\n";
+	};
+	// A side without changes reads an empty relation instead of a statement-built temp table.
 	if (has_left_delta) {
-		sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dleft_table) + " AS\n  SELECT " +
-		       left_delta_select + ", SUM(" + left_alias + "." + string(openivm::MULTIPLICITY_COL) +
-		       ")::BIGINT AS dmult\n  FROM " + left_delta_q + " " + left_alias + "\n  WHERE " + left_alias + "." +
-		       left_ts + left_delta_filter + "\n  GROUP BY " + left_delta_group + "\n  HAVING SUM(" + left_alias + "." +
-		       string(openivm::MULTIPLICITY_COL) + ") <> 0;\n\n";
+		if (left_group != left_cols_csv) {
+			create_temp(dleft_table,
+			            "\n  SELECT " + left_grouped +
+			                ", SUM(openivm_saj_weight)::BIGINT AS openivm_saj_dmult FROM (SELECT " + left_delta_select +
+			                ", " + left_alias + "." + mult + " AS openivm_saj_weight FROM " + left_delta_q + " " +
+			                left_alias + " WHERE " + left_alias + "." + left_ts + left_delta_filter +
+			                ") openivm_saj_input GROUP BY " + left_group + " HAVING SUM(openivm_saj_weight) <> 0");
+		} else {
+			create_temp(dleft_table, "\n  SELECT " + left_delta_select + ", SUM(" + left_alias + "." + mult +
+			                             ")::BIGINT AS openivm_saj_dmult\n  FROM " + left_delta_q + " " + left_alias +
+			                             "\n  WHERE " + left_alias + "." + left_ts + left_delta_filter +
+			                             "\n  GROUP BY " + left_delta_group + "\n  HAVING SUM(" + left_alias + "." +
+			                             mult + ") <> 0");
+		}
 	} else {
-		sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dleft_table) + " AS\n  SELECT " +
-		       left_cols_csv + ", 0::BIGINT AS dmult FROM " + aux_q + " WHERE false;\n\n";
+		dleft_q = "(SELECT " + left_cols_csv + ", 0::BIGINT AS openivm_saj_dmult FROM " + aux_q + " WHERE false)";
+	}
+	if (has_right_delta) {
+		create_temp(dright_table, "\n  SELECT " + joined_grouped + ", SUM(" + right_alias + "." + mult +
+		                              ")::BIGINT AS openivm_saj_dmatch\n  FROM " + aux_q + " " + left_alias + " JOIN " +
+		                              right_delta_q + " " + right_alias + " ON " + match_predicate + "\n  WHERE " +
+		                              right_ts + "\n  GROUP BY " + joined_group + "\n  HAVING SUM(" + right_alias +
+		                              "." + mult + ") <> 0");
+	} else {
+		dright_q = "(SELECT " + left_cols_csv + ", 0::BIGINT AS openivm_saj_dmatch FROM " + aux_q + " WHERE false)";
 	}
 
-	sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dright_table) + " AS\n  SELECT " + left_cols_l +
-	       ", SUM(" + right_alias + "." + string(openivm::MULTIPLICITY_COL) + ")::BIGINT AS dmatch\n  FROM " + aux_q +
-	       " " + left_alias + " JOIN " + right_delta_q + " " + right_alias + " ON " + match_predicate + "\n  WHERE " +
-	       right_ts + "\n  GROUP BY " + left_cols_l + "\n  HAVING SUM(" + right_alias + "." +
-	       string(openivm::MULTIPLICITY_COL) + ") <> 0;\n\n";
-
-	sql += "MERGE INTO " + aux_q + " _aux USING " + SqlUtils::QuoteIdentifier(dright_table) + " _d ON " +
-	       SqlUtils::BuildNullSafeMatch(left_cols, "_aux", "_d") +
-	       "\nWHEN MATCHED THEN UPDATE SET _match_count = _aux._match_count + _d.dmatch;\n\n";
-
+	// Tuples whose visibility can change; with uncorrelated NOT IN statistics, every tuple when the
+	// right side becomes empty or non-empty, or gains or loses NULLs.
+	vector<string> key_arms {"SELECT " + left_cols_csv + " FROM " + dleft_q,
+	                         "SELECT " + left_cols_csv + " FROM " + dright_q};
+	vector<string> aff_arms = key_arms;
 	if (null_aware_anti) {
 		if (correlated_right_filter) {
-			sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dright_stats_table) + " AS\n  SELECT " +
-			       left_cols_l + ", SUM(" + right_alias + "." + string(openivm::MULTIPLICITY_COL) +
-			       ")::BIGINT AS d_right_count, SUM(CASE WHEN " + null_aware_right_expr + " IS NULL THEN " +
-			       right_alias + "." + string(openivm::MULTIPLICITY_COL) +
-			       " ELSE 0 END)::BIGINT AS d_right_null_count\n  FROM " + aux_q + " " + left_alias + " JOIN " +
-			       right_delta_q + " " + right_alias + " ON " + right_filter + "\n  WHERE " + right_ts +
-			       "\n  GROUP BY " + left_cols_l + "\n  HAVING SUM(" + right_alias + "." +
-			       string(openivm::MULTIPLICITY_COL) + ") <> 0 OR SUM(CASE WHEN " + null_aware_right_expr +
-			       " IS NULL THEN " + right_alias + "." + string(openivm::MULTIPLICITY_COL) + " ELSE 0 END) <> 0;\n\n";
-			sql += "MERGE INTO " + aux_q + " _aux USING " + SqlUtils::QuoteIdentifier(dright_stats_table) + " _d ON " +
-			       SqlUtils::BuildNullSafeMatch(left_cols, "_aux", "_d") +
-			       "\nWHEN MATCHED THEN UPDATE SET _right_count = _aux._right_count + _d.d_right_count, "
-			       "_right_null_count = _aux._right_null_count + _d.d_right_null_count;\n\n";
+			create_temp(dright_stats_table,
+			            "\n  SELECT " + joined_grouped + ", SUM(" + right_alias + "." + mult +
+			                ")::BIGINT AS d_right_count, SUM(CASE WHEN " + null_aware_right_expr + " IS NULL THEN " +
+			                right_alias + "." + mult + " ELSE 0 END)::BIGINT AS d_right_null_count\n  FROM " + aux_q +
+			                " " + left_alias + " JOIN " + right_delta_q + " " + right_alias + " ON " +
+			                (right_filter.empty() ? string("true") : right_filter) + "\n  WHERE " + right_ts +
+			                "\n  GROUP BY " + joined_group + "\n  HAVING SUM(" + right_alias + "." + mult +
+			                ") <> 0 OR SUM(CASE WHEN " + null_aware_right_expr + " IS NULL THEN " + right_alias + "." +
+			                mult + " ELSE 0 END) <> 0");
+			auto stats_arm = "SELECT " + left_cols_csv + " FROM " + dright_stats_q;
+			key_arms.push_back(stats_arm);
+			aff_arms.push_back(std::move(stats_arm));
 		} else {
-			sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dright_stats_table) +
-			       " AS\n  SELECT COALESCE(SUM(" + right_alias + "." + string(openivm::MULTIPLICITY_COL) +
-			       "), 0)::BIGINT AS d_right_count, COALESCE(SUM(CASE WHEN " + null_aware_right_expr +
-			       " IS NULL THEN " + right_alias + "." + string(openivm::MULTIPLICITY_COL) +
-			       " ELSE 0 END), 0)::BIGINT AS d_right_null_count\n  FROM " + right_delta_q + " " + right_alias +
-			       "\n  WHERE " + right_ts + right_delta_filter + ";\n\n";
-			sql += "UPDATE " + aux_q + " SET _right_count = _right_count + (SELECT d_right_count FROM " +
-			       SqlUtils::QuoteIdentifier(dright_stats_table) +
-			       "), _right_null_count = _right_null_count + (SELECT d_right_null_count FROM " +
-			       SqlUtils::QuoteIdentifier(dright_stats_table) + ") WHERE EXISTS (SELECT 1 FROM " +
-			       SqlUtils::QuoteIdentifier(dright_stats_table) +
-			       " WHERE d_right_count <> 0 OR d_right_null_count <> 0);\n\n";
-			sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(right_stats_table) +
-			       " AS\n  SELECT count(*)::BIGINT AS _right_count, count(*) FILTER (WHERE " + null_aware_right_expr +
-			       " IS NULL)::BIGINT AS _right_null_count FROM " + right_table + " " + right_alias + right_filter_sql +
-			       ";\n\n";
+			create_temp(dright_stats_table, "\n  SELECT COALESCE(SUM(" + right_alias + "." + mult +
+			                                    "), 0)::BIGINT AS d_right_count, COALESCE(SUM(CASE WHEN " +
+			                                    null_aware_right_expr + " IS NULL THEN " + right_alias + "." + mult +
+			                                    " ELSE 0 END), 0)::BIGINT AS d_right_null_count\n  FROM " +
+			                                    right_delta_q + " " + right_alias + "\n  WHERE " + right_ts +
+			                                    right_delta_filter);
+			if (stats_table.empty()) {
+				throw InternalException("NOT IN view '%s' has no right-side statistics table", view_name);
+			}
+			create_temp(right_stats_table,
+			            "\n  SELECT _right_count AS _old_right_count, _right_null_count AS _old_right_null_count, "
+			            "_right_count + d_right_count AS _right_count, _right_null_count + d_right_null_count AS "
+			            "_right_null_count FROM " +
+			                stats_q + " CROSS JOIN " + dright_stats_q);
+			sql += "UPDATE " + stats_q +
+			       " SET _right_count = rs._right_count, _right_null_count = "
+			       "rs._right_null_count FROM " +
+			       right_stats_q + " rs;\n\n";
+			aff_arms.push_back("SELECT " + left_cols_csv + " FROM " + aux_q + " WHERE EXISTS (SELECT 1 FROM " +
+			                   right_stats_q + " rs WHERE " + stats_crossing + ")");
 		}
 	}
+	create_temp(old_table, " SELECT _aux.*, (" +
+	                           SemiAntiVisibleExpr(join_type, null_aware_anti, null_aware_left_col, "_aux") +
+	                           ") AS openivm_saj_visible FROM " + aux_q + " _aux SEMI JOIN (" +
+	                           SemiAntiTupleSet(left_cols, left_types, identity, aff_arms) + ") _aff ON " +
+	                           left_match("_aff", "_aux"));
 
-	sql += "MERGE INTO " + aux_q + " _aux USING " + SqlUtils::QuoteIdentifier(dleft_table) + " i ON " + aux_i_match +
-	       "\nWHEN MATCHED THEN UPDATE SET _left_count = _aux._left_count + i.dmult;\n\n";
+	if (null_aware_anti && !correlated_right_filter) {
+		// Visibility reads only whether the counts are zero, so tuples change only when one crosses zero.
+		sql += "UPDATE " + aux_q + " SET _right_count = rs._right_count, _right_null_count = rs._right_null_count " +
+		       "FROM " + right_stats_q + " rs WHERE " + stats_crossing + ";\n\n";
+	}
 
+	// One MERGE applies every affected tuple's changes: it updates the counts, inserts new tuples with
+	// their current matches, and removes tuples whose left rows are gone.
+	string keys = SemiAntiTupleSet(left_cols, left_types, identity, key_arms);
+	string set_stats;
 	string insert_cols = left_cols_csv + ", _left_count, _match_count";
-	string insert_stats_select;
-	string insert_stats_from;
+	string insert_values = SqlUtils::JoinQualifiedQuotedColumns(left_cols, "_d") +
+	                       ", _d.openivm_saj_dmult, COALESCE(_d.new_match_count, 0)";
+	string source_stats;
+	string source_joins;
 	if (null_aware_anti) {
 		insert_cols += ", _right_count, _right_null_count";
+		insert_values += ", _d.new_right_count, _d.new_right_null_count";
 		if (correlated_right_filter) {
-			string right_filter_i = RewriteQualifiedAliasPrefix(right_filter, left_alias, "i");
-			insert_stats_select = ", (SELECT count(*)::BIGINT FROM " + right_table + " " + right_alias + " WHERE " +
-			                      right_filter_i + "), (SELECT count(*) FILTER (WHERE " + null_aware_right_expr +
-			                      " IS NULL)::BIGINT FROM " + right_table + " " + right_alias + " WHERE " +
-			                      right_filter_i + ")";
+			source_joins += "\n  LEFT JOIN " + dright_stats_q + " st ON " + left_match("st", "k");
+			set_stats = ", _right_count = _aux._right_count + COALESCE(_d.d_right_count, 0), _right_null_count = "
+			            "_aux._right_null_count + COALESCE(_d.d_right_null_count, 0)";
+			string right_filter_k = RightConditionFor(right_filter, left_alias, "k");
+			string right_expr_k = RightConditionFor(null_aware_right_expr, left_alias, "k");
+			source_stats = ", st.d_right_count, st.d_right_null_count, (SELECT count(*)::BIGINT FROM " + right_table +
+			               " " + right_alias + " WHERE " + right_filter_k +
+			               ") AS new_right_count, (SELECT count(*) FILTER (WHERE " + right_expr_k +
+			               " IS NULL)::BIGINT FROM " + right_table + " " + right_alias + " WHERE " + right_filter_k +
+			               ") AS new_right_null_count";
 		} else {
-			insert_stats_select = ", rs._right_count, rs._right_null_count";
-			insert_stats_from = "\nCROSS JOIN " + SqlUtils::QuoteIdentifier(right_stats_table) + " rs";
+			source_joins += "\n  CROSS JOIN " + right_stats_q + " rs";
+			source_stats = ", rs._right_count AS new_right_count, rs._right_null_count AS new_right_null_count";
 		}
 	}
-	sql += "INSERT INTO " + aux_q + " (" + insert_cols + ")\nSELECT " + left_cols_i +
-	       ", i.dmult, COALESCE(mc._match_count, 0)::BIGINT" + insert_stats_select + "\nFROM " +
-	       SqlUtils::QuoteIdentifier(dleft_table) + " i\nLEFT JOIN " + aux_q + " _aux ON " + aux_i_match +
-	       "\nLEFT JOIN (\n  SELECT " + left_cols_l + ", COUNT(*)::BIGINT AS _match_count\n  FROM " +
-	       SqlUtils::QuoteIdentifier(dleft_table) + " " + left_alias + " JOIN " + right_table + " " + right_alias +
-	       " ON " + match_predicate + "\n  GROUP BY " + left_cols_l + "\n) mc ON " +
-	       SqlUtils::BuildNullSafeMatch(left_cols, "mc", "i") + insert_stats_from +
-	       "\nWHERE _aux._left_count IS NULL AND i.dmult > 0;\n\n";
+	string source = "SELECT " + SqlUtils::JoinQualifiedQuotedColumns(left_cols, "k") +
+	                ", COALESCE(l.openivm_saj_dmult, 0)::BIGINT AS openivm_saj_dmult, COALESCE(r.openivm_saj_dmatch, "
+	                "0)::BIGINT AS openivm_saj_dmatch, mc._match_count AS "
+	                "new_match_count" +
+	                source_stats + "\n  FROM (" + keys + ") k\n  LEFT JOIN " + dleft_q + " l ON " +
+	                left_match("l", "k") + "\n  LEFT JOIN " + dright_q + " r ON " + left_match("r", "k") +
+	                "\n  LEFT JOIN (SELECT " + joined_grouped + ", COUNT(*)::BIGINT AS _match_count FROM " + dleft_q +
+	                " " + left_alias + " JOIN " + right_table + " " + right_alias + " ON " + match_predicate +
+	                " GROUP BY " + joined_group + ") mc ON " + left_match("mc", "k") + source_joins;
+	string aux_match = left_match("_aux", "_d");
+	string set_counts = "_left_count = _aux._left_count + _d.openivm_saj_dmult, _match_count = _aux._match_count + "
+	                    "_d.openivm_saj_dmatch" +
+	                    set_stats;
+	if (single_action_merge) {
+		// A target whose MERGE takes one action (DuckLake) applies the same changes in steps.
+		string changes_q = SqlUtils::QuoteIdentifier("openivm_saj_changes_" + view_name);
+		create_temp("openivm_saj_changes_" + view_name, " " + source);
+		sql += "MERGE INTO " + aux_q + " _aux USING " + changes_q + " _d ON " + aux_match +
+		       "\nWHEN MATCHED THEN UPDATE SET " + set_counts + ";\n\n";
+		sql += "INSERT INTO " + aux_q + " (" + insert_cols + ") SELECT " + insert_values + " FROM " + changes_q +
+		       " _d WHERE _d.openivm_saj_dmult > 0 AND NOT EXISTS (SELECT 1 FROM " + old_q + " _aux WHERE " +
+		       aux_match + ");\n\n";
+		sql += "DELETE FROM " + aux_q + " WHERE _left_count <= 0;\n\n";
+	} else {
+		sql += "MERGE INTO " + aux_q + " _aux USING (\n  " + source + "\n) _d ON " + aux_match +
+		       "\nWHEN MATCHED AND _aux._left_count + _d.openivm_saj_dmult <= 0 THEN DELETE\nWHEN MATCHED THEN UPDATE "
+		       "SET " +
+		       set_counts + "\nWHEN NOT MATCHED AND _d.openivm_saj_dmult > 0 THEN INSERT (" + insert_cols +
+		       ") VALUES (" + insert_values + ");\n\n";
+	}
 
-	sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(aff_table) + " AS\nSELECT " + left_cols_old +
-	       " FROM " + SqlUtils::QuoteIdentifier(old_table) + " _old LEFT JOIN " + aux_q + " _cur ON " + old_cur_match +
-	       "\nWHERE _cur._left_count IS NULL OR _old._left_count IS DISTINCT FROM _cur._left_count OR "
-	       "_old._visible IS DISTINCT FROM (" +
-	       cur_visible + ")\nUNION\nSELECT " + left_cols_cur + " FROM " + aux_q + " _cur LEFT JOIN " +
-	       SqlUtils::QuoteIdentifier(old_table) + " _old ON " + old_cur_match +
-	       "\nWHERE _old._left_count IS NULL OR _old._left_count IS DISTINCT FROM _cur._left_count OR "
-	       "_old._visible IS DISTINCT FROM (" +
-	       cur_visible + ");\n\n";
+	// The affected tuples now: those that existed before, and new ones.
+	string cur_keys = SemiAntiTupleSet(
+	    left_cols, left_types, identity,
+	    {"SELECT " + left_cols_csv + " FROM " + old_q, "SELECT " + left_cols_csv + " FROM " + dleft_q});
+	string cur_rows = aux_q + " _cur SEMI JOIN (" + cur_keys + ") _aff ON " + aff_cur_match;
+	if (distinct_output) {
+		// Each output of an affected tuple is recomputed from all aux tuples sharing it.
+		string aff_out_q = SqlUtils::QuoteIdentifier("openivm_saj_aff_out_" + view_name);
+		string aff_out_match = SqlUtils::BuildNullSafeMatch(output_cols, "_ao", "_d");
+		create_temp("openivm_saj_aff_out_" + view_name, "\nSELECT " + output_old + " FROM " + old_q +
+		                                                    " _old\nUNION\nSELECT " + output_cur + " FROM " + cur_rows);
+		sql += "DELETE FROM " + data_table + " AS _d WHERE EXISTS (SELECT 1 FROM " + aff_out_q + " _ao WHERE " +
+		       aff_out_match + ");\n\n";
+		sql += "INSERT INTO " + data_table + " " +
+		       SemiAntiDataRowsSQL(aux_q, cur_visible, output_cols, true,
+		                           " AND EXISTS (SELECT 1 FROM " + aff_out_q + " _ao WHERE " +
+		                               SqlUtils::BuildNullSafeMatch(output_cols, "_ao", "_cur") + ")") +
+		       ";\n\n";
+	} else {
+		// The net change of each output: its visible rows now minus before.
+		create_temp("openivm_saj_net_" + view_name,
+		            "\nSELECT " + identity.GroupedSelect(output_cols, output_types) +
+		                ", SUM(openivm_saj_cnt)::BIGINT AS openivm_saj_cnt FROM (\n  SELECT " + output_old +
+		                ", -_old._left_count AS openivm_saj_cnt FROM " + old_q +
+		                " _old WHERE _old.openivm_saj_visible AND _old._left_count > 0" + "\n  UNION ALL\n  SELECT " +
+		                output_cur + ", _cur._left_count FROM " + cur_rows + "\n  WHERE " + cur_visible +
+		                " AND _cur._left_count > 0\n) GROUP BY " + identity.KeyList(output_cols, output_types) +
+		                " HAVING SUM(openivm_saj_cnt) <> 0");
+		sql += "DELETE FROM " + data_table + " WHERE rowid IN (\n  SELECT _v.rowid FROM (\n    SELECT rowid, " +
+		       SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_r") + ", ROW_NUMBER() OVER (PARTITION BY " +
+		       identity.KeyList(output_cols, output_types, "_r.") + " ORDER BY rowid) AS openivm_saj_rn FROM " +
+		       data_table + " _r SEMI JOIN " + net_q + " _n ON " + output_match("_n", "_r") +
+		       " AND _n.openivm_saj_cnt < 0\n  ) _v JOIN " + net_q + " _d ON " + data_match +
+		       " WHERE _v.openivm_saj_rn <= -_d.openivm_saj_cnt\n);\n\n";
+		sql += "INSERT INTO " + data_table + " SELECT " + SqlUtils::JoinQualifiedQuotedColumns(output_cols, "_n") +
+		       " FROM " + net_q + " _n, generate_series(1, _n.openivm_saj_cnt) WHERE _n.openivm_saj_cnt > 0;\n\n";
+	}
 
-	sql += "WITH _old_rows AS (\n  SELECT " + output_old + " FROM " + SqlUtils::QuoteIdentifier(old_table) +
-	       " _old JOIN " + SqlUtils::QuoteIdentifier(aff_table) + " _aff ON " + aff_old_match +
-	       ", generate_series(1, _old._left_count::BIGINT)\n  WHERE _old._visible AND _old._left_count > 0" +
-	       "\n), "
-	       "_net AS (\n  SELECT " +
-	       output_cols_csv + ", COUNT(*)::BIGINT AS _cnt FROM _old_rows GROUP BY " + output_cols_csv +
-	       "\n)\nDELETE FROM " + data_table + " WHERE rowid IN (\n  SELECT _v.rowid FROM (\n    SELECT rowid, " +
-	       output_cols_csv + ", ROW_NUMBER() OVER (PARTITION BY " + output_cols_csv + " ORDER BY rowid) AS _rn FROM " +
-	       data_table + "\n  ) _v JOIN _net _d ON " + data_match + " WHERE _v._rn <= _d._cnt\n);\n\n";
-
-	sql += "INSERT INTO " + data_table + " SELECT " + output_cur + "\nFROM " + aux_q + " _cur JOIN " +
-	       SqlUtils::QuoteIdentifier(aff_table) + " _aff ON " + aff_cur_match +
-	       ", generate_series(1, _cur._left_count::BIGINT)\nWHERE " + cur_visible + " AND _cur._left_count > 0;\n\n";
-
-	sql += "DELETE FROM " + aux_q + " WHERE _left_count <= 0;\n";
-	sql += "DROP TABLE IF EXISTS " + SqlUtils::QuoteIdentifier(old_table) + ";\nDROP TABLE IF EXISTS " +
-	       SqlUtils::QuoteIdentifier(dleft_table) + ";\nDROP TABLE IF EXISTS " +
-	       SqlUtils::QuoteIdentifier(dright_table) + ";\nDROP TABLE IF EXISTS " +
-	       SqlUtils::QuoteIdentifier(dright_stats_table) + ";\nDROP TABLE IF EXISTS " +
-	       SqlUtils::QuoteIdentifier(right_stats_table) + ";\nDROP TABLE IF EXISTS " +
-	       SqlUtils::QuoteIdentifier(aff_table) + ";\n";
+	// A refresh on its own connection ends the temp tables with it; a program that runs in the caller's
+	// connection (transaction, pipeline) drops them.
+	if (drop_temp_tables) {
+		for (auto &name : temp_tables) {
+			sql += "DROP TABLE IF EXISTS " + SqlUtils::QuoteIdentifier(name) + ";\n";
+		}
+	}
 
 	OPENIVM_DEBUG_PRINT("[CompileSemiAntiRecompute] %s join, %zu left cols, aux=%s\n",
 	                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(join_type)], left_cols.size(), aux_table.c_str());

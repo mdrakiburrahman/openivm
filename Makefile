@@ -23,6 +23,13 @@ test_release_internal: test_window_cascade_compiled
 test_window_cascade_compiled:
 	python3 test/integration/test_window_cascade_compiled.py ./build/release/duckdb
 
+.PHONY: test_spark_compiled_programs
+
+test_release_internal: test_spark_compiled_programs
+
+test_spark_compiled_programs:
+	python3 test/integration/test_spark_compiled_programs.py ./build/release/duckdb
+
 .PHONY: test_scheduler_catalog
 
 test_release_internal: test_scheduler_catalog

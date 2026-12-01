@@ -734,3 +734,323 @@ SELECT count(*) FROM ((SELECT * FROM sph_minmax_mv
         EXCEPT ALL SELECT * FROM sph_minmax_mv));
 ----
 0
+
+# With two changing inputs, keep the unchanged dimension scan outside the union of delta arms: the
+# changing join is compiled as one leaf and joined with the steady dimension once (main: twice).
+statement ok
+CREATE TABLE sph_changing_fact(id INT, d INT, e INT);
+
+statement ok
+CREATE TABLE sph_changing_dim(id INT, v INT);
+
+statement ok
+CREATE TABLE sph_steady_dim(id INT, v INT);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_shared_dim_mv AS
+SELECT f.id, d.v AS changing_value, e.v AS steady_value
+FROM sph_changing_fact f
+JOIN sph_changing_dim d ON f.d = d.id
+JOIN sph_steady_dim e ON f.e = e.id;
+
+query TI
+SELECT refresh_type_name,
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_steady_dim`'))
+FROM openivm_compile_with_facts(
+    'sph_shared_dim_mv',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"GENERAL","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openivm_delta_sph_changing_fact`');
+----
+SIMPLE_PROJECTION	1
+
+# With only the fact changing there is a single delta term, so nothing is shared and the plan stays
+# as on main (two projection CTEs, one scan per dimension).
+query TIIII
+SELECT refresh_type_name,
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_steady_dim`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_dim`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_fact`')),
+       len(regexp_extract_all(sql, '(?m)^t\d+_projection \('))
+FROM openivm_compile_with_facts(
+    'sph_shared_dim_mv',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"UNCHANGED","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openivm_delta_sph_changing_fact`');
+----
+SIMPLE_PROJECTION	1	1	1	2
+
+# A FULL OUTER join below the unchanged input is not shared (only inner joins are), but delta terms
+# of the declared-unchanged dimension are dropped. Main scans: steady 3 plus 4 steady deltas, and
+# 4 base / 6 delta scans of each changing input; never more here.
+statement ok
+CREATE MATERIALIZED VIEW sph_full_outer_mv AS
+SELECT f.id AS fact_id, d.id AS dim_id, e.v AS steady_value
+FROM sph_changing_fact f
+FULL OUTER JOIN sph_changing_dim d ON f.d = d.id
+JOIN sph_steady_dim e ON coalesce(f.e, d.v) = e.id;
+
+query TIIIIII
+SELECT refresh_type_name,
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_steady_dim`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_steady_dim`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_fact`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_fact`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_dim`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_dim`'))
+FROM openivm_compile_with_facts(
+    'sph_full_outer_mv',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"GENERAL","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openivm_delta_sph_changing_fact`');
+----
+SIMPLE_PROJECTION	3	0	2	4	2	4
+
+# Aggregates use inclusion-exclusion. The steady dimension's delta terms are dropped and the changing
+# join is compiled once beside it. Main: steady 3 + 4 steady deltas, fact and changing dim 3 + 4 each.
+statement ok
+CREATE MATERIALIZED VIEW sph_shared_dim_agg AS
+SELECT e.v AS steady_value, SUM(d.v) AS total, COUNT(*) AS n
+FROM sph_changing_fact f
+JOIN sph_changing_dim d ON f.d = d.id
+JOIN sph_steady_dim e ON f.e = e.id
+GROUP BY e.v;
+
+query TIIIIII
+SELECT refresh_type_name,
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_steady_dim`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_steady_dim`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_fact`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_fact`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_dim`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_dim`'))
+FROM openivm_compile_with_facts(
+    'sph_shared_dim_agg',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"GENERAL","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openivm_delta_sph_changing_fact`');
+----
+AGGREGATE_GROUP	1	0	1	2	1	2
+
+# Declared shapes are facts for every compile-only target: the DuckDB program drops those terms too.
+query I
+SELECT len(regexp_extract_all(sql, '"openivm_delta_sph_steady_dim"|openivm_delta_sph_steady_dim'))
+FROM openivm_compile_with_facts(
+    'sph_shared_dim_agg',
+    '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"GENERAL","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND contains(sql, 'openivm_delta_sph_changing_fact') AND contains(sql, 'sph_steady_dim');
+----
+0
+
+# The steady dimension joined first: inner joins are reassociated so it sits above the join of the two
+# changing inputs, and it is scanned once (main: twice). Every other relation keeps main's count.
+statement ok
+CREATE MATERIALIZED VIEW sph_dim_first_mv AS
+SELECT f.id, d.v AS changing_value, e.v AS steady_value
+FROM sph_steady_dim e
+JOIN sph_changing_fact f ON f.e = e.id
+JOIN sph_changing_dim d ON f.d = d.id;
+
+query TIIIII
+SELECT refresh_type_name,
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_steady_dim`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_fact`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_fact`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_dim`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_dim`'))
+FROM openivm_compile_with_facts(
+    'sph_dim_first_mv',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"GENERAL","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openivm_delta_sph_changing_fact`');
+----
+SIMPLE_PROJECTION	1	1	1	1	2
+
+# Only inner join trees are shared: with the steady dimension LEFT JOINed the plan keeps main's
+# scans (steady twice).
+statement ok
+CREATE MATERIALIZED VIEW sph_left_steady_mv AS
+SELECT f.id, d.v AS changing_value, e.v AS steady_value
+FROM sph_changing_fact f
+JOIN sph_changing_dim d ON f.d = d.id
+LEFT JOIN sph_steady_dim e ON f.e = e.id;
+
+query TIIIII
+SELECT refresh_type_name,
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_steady_dim`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_fact`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_fact`')),
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_changing_dim`')),
+       len(regexp_extract_all(sql, '`openivm_delta_sph_changing_dim`'))
+FROM openivm_compile_with_facts(
+    'sph_left_steady_mv',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"GENERAL","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openivm_delta_sph_changing_fact`');
+----
+SIMPLE_PROJECTION	2	1	1	1	2
+
+# Refresh correctness for the shared-join view: load all inputs, then batch conflicting DML on the
+# two changing inputs only (the steady dimension stays unchanged, matching the declared shape).
+statement ok
+INSERT INTO sph_steady_dim SELECT i, i * 10 FROM range(6) r(i);
+
+statement ok
+INSERT INTO sph_changing_dim SELECT i, i * 100 FROM range(5) r(i);
+
+statement ok
+INSERT INTO sph_changing_fact SELECT i, i % 5, i % 6 FROM range(30) r(i);
+
+statement ok
+INSERT INTO sph_changing_fact SELECT * FROM sph_changing_fact WHERE id < 4;
+
+statement ok
+PRAGMA refresh('sph_shared_dim_mv');
+
+statement ok
+PRAGMA refresh('sph_full_outer_mv');
+
+statement ok
+PRAGMA refresh('sph_shared_dim_agg');
+
+statement ok
+PRAGMA refresh('sph_dim_first_mv');
+
+statement ok
+INSERT INTO sph_changing_fact SELECT i, i % 5, i % 6 FROM range(100, 110) r(i);
+
+statement ok
+UPDATE sph_changing_fact SET d = (d + 1) % 5 WHERE id % 4 = 0;
+
+statement ok
+DELETE FROM sph_changing_fact WHERE id % 7 = 1;
+
+statement ok
+UPDATE sph_changing_fact SET e = NULL WHERE id = 104;
+
+statement ok
+INSERT INTO sph_changing_fact VALUES (200, NULL, 1), (201, 2, NULL), (2, 2, 2);
+
+statement ok
+UPDATE sph_changing_dim SET v = v + 1 WHERE id = 2;
+
+statement ok
+DELETE FROM sph_changing_dim WHERE id = 3;
+
+statement ok
+INSERT INTO sph_changing_dim VALUES (3, 333), (7, 700), (2, 222);
+
+# With these pending deltas (and data-dependent join order) the Spark program still scans the steady
+# dimension once.
+query TI
+SELECT refresh_type_name,
+       len(regexp_extract_all(sql, '(?i)from\s+`[^`]+`\.`main`\.`sph_steady_dim`'))
+FROM openivm_compile_with_facts(
+    'sph_shared_dim_mv',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_changing_fact":"GENERAL","sph_changing_dim":"GENERAL","sph_steady_dim":"UNCHANGED"}}'
+)
+WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, '`openivm_delta_sph_changing_fact`');
+----
+SIMPLE_PROJECTION	1
+
+statement ok
+PRAGMA refresh('sph_shared_dim_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_shared_dim_mv
+        EXCEPT ALL SELECT f.id, d.v, e.v FROM sph_changing_fact f
+            JOIN sph_changing_dim d ON f.d = d.id JOIN sph_steady_dim e ON f.e = e.id)
+    UNION ALL (SELECT f.id, d.v, e.v FROM sph_changing_fact f
+            JOIN sph_changing_dim d ON f.d = d.id JOIN sph_steady_dim e ON f.e = e.id
+        EXCEPT ALL SELECT * FROM sph_shared_dim_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('sph_full_outer_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_full_outer_mv
+        EXCEPT ALL SELECT f.id, d.id, e.v FROM sph_changing_fact f
+            FULL OUTER JOIN sph_changing_dim d ON f.d = d.id JOIN sph_steady_dim e ON coalesce(f.e, d.v) = e.id)
+    UNION ALL (SELECT f.id, d.id, e.v FROM sph_changing_fact f
+            FULL OUTER JOIN sph_changing_dim d ON f.d = d.id JOIN sph_steady_dim e ON coalesce(f.e, d.v) = e.id
+        EXCEPT ALL SELECT * FROM sph_full_outer_mv));
+----
+0
+
+statement ok
+PRAGMA refresh('sph_shared_dim_agg');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_shared_dim_agg
+        EXCEPT ALL SELECT e.v, SUM(d.v), COUNT(*) FROM sph_changing_fact f
+            JOIN sph_changing_dim d ON f.d = d.id JOIN sph_steady_dim e ON f.e = e.id GROUP BY e.v)
+    UNION ALL (SELECT e.v, SUM(d.v), COUNT(*) FROM sph_changing_fact f
+            JOIN sph_changing_dim d ON f.d = d.id JOIN sph_steady_dim e ON f.e = e.id GROUP BY e.v
+        EXCEPT ALL SELECT * FROM sph_shared_dim_agg));
+----
+0
+
+statement ok
+PRAGMA refresh('sph_dim_first_mv');
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sph_dim_first_mv
+        EXCEPT ALL SELECT f.id, d.v, e.v FROM sph_steady_dim e
+            JOIN sph_changing_fact f ON f.e = e.id JOIN sph_changing_dim d ON f.d = d.id)
+    UNION ALL (SELECT f.id, d.v, e.v FROM sph_steady_dim e
+            JOIN sph_changing_fact f ON f.e = e.id JOIN sph_changing_dim d ON f.d = d.id
+        EXCEPT ALL SELECT * FROM sph_dim_first_mv));
+----
+0
+
+# An empty shape is unknown, so it outranks UNCHANGED for the same table whatever order the facts are read in: the
+# table's delta terms stay in the program (aggregate: inclusion-exclusion; projection: N-term telescoping).
+statement ok
+CREATE TABLE sph_shape_a(id INT, k INT, v INT);
+
+statement ok
+CREATE TABLE sph_shape_b(id INT, k INT, v INT);
+
+statement ok
+CREATE MATERIALIZED VIEW sph_shape_agg AS
+SELECT sph_shape_b.k, COUNT(*) AS n FROM sph_shape_a JOIN sph_shape_b ON sph_shape_a.k = sph_shape_b.id
+GROUP BY sph_shape_b.k;
+
+statement ok
+CREATE MATERIALIZED VIEW sph_shape_proj AS
+SELECT sph_shape_a.id, sph_shape_b.v FROM sph_shape_a JOIN sph_shape_b ON sph_shape_a.k = sph_shape_b.id;
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_agg',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"main.sph_shape_a":"","sph_shape_a":"UNCHANGED","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_agg',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_shape_a":"UNCHANGED","main.sph_shape_a":"","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_proj',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"main.sph_shape_a":"","sph_shape_a":"UNCHANGED","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true
+
+query I
+SELECT len(regexp_extract_all(string_agg(sql, ' '), 'openivm_delta_sph_shape_a`')) > 0
+FROM openivm_compile_with_facts('sph_shape_proj',
+    '{"target_dialect":"spark","compile_only":true,"delta_shape":{"sph_shape_a":"UNCHANGED","main.sph_shape_a":"","sph_shape_b":"GENERAL"}}')
+WHERE stmt_kind = 'data';
+----
+true

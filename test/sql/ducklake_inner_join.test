@@ -1918,6 +1918,53 @@ SELECT COUNT(*) FROM ((SELECT * FROM expected_concat_scope) EXCEPT ALL (SELECT *
 ----
 0
 
+# Snapshot metadata names the DuckLake source itself, even when it starts with the native delta prefix.
+statement ok
+CREATE SCHEMA dl.prefixed_fact_alt;
+
+statement ok
+CREATE TABLE dl.main.openivm_delta_named(id INT, v INT);
+
+statement ok
+CREATE TABLE dl.prefixed_fact_alt.openivm_delta_named(id INT, v INT);
+
+statement ok
+INSERT INTO dl.main.openivm_delta_named VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO dl.prefixed_fact_alt.openivm_delta_named VALUES (1, 100), (2, 200);
+
+statement ok
+CREATE MATERIALIZED VIEW prefixed_fact_mv AS
+SELECT a.id, b.v FROM dl.main.openivm_delta_named a JOIN dl.prefixed_fact_alt.openivm_delta_named b USING (id);
+
+# Create ignores internal-looking source names. Supply existing snapshot metadata to exercise compilation.
+statement ok
+INSERT INTO openivm_delta_tables
+    (view_name, table_name, last_snapshot_id, source_catalog, source_schema, catalog_type)
+SELECT view_name, 'dl.' || schema_name || '.openivm_delta_named', (SELECT max(id) FROM dl.current_snapshot()),
+       'dl', schema_name, 'ducklake'
+FROM openivm_views CROSS JOIN (VALUES ('main'), ('prefixed_fact_alt')) s(schema_name)
+WHERE view_sql_name = 'prefixed_fact_mv';
+
+statement ok
+INSERT INTO dl.prefixed_fact_alt.openivm_delta_named VALUES (1, 110), (1, 120);
+
+statement ok
+UPDATE dl.prefixed_fact_alt.openivm_delta_named SET v = 111 WHERE v = 110;
+
+statement ok
+DELETE FROM dl.prefixed_fact_alt.openivm_delta_named WHERE v IN (120, 200);
+
+query I
+SELECT count(*) > 0
+FROM openivm_compile_with_facts('prefixed_fact_mv',
+    '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"openivm_delta_named":"UNCHANGED"}}')
+WHERE stmt_kind = 'data' AND sql LIKE '%openivm_delta_named%'
+    AND regexp_matches(sql, 'ducklake_table_(changes|insertions|deletions)');
+----
+true
+
 statement ok
 UPDATE dl.concat_scope_b SET v=9 WHERE k='ax';
 
