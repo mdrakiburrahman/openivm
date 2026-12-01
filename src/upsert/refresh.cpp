@@ -322,7 +322,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		bool has_downstream = cross_system && !split_native && !split_protocol && probe_meta.HasDownstreamViews(vn);
 		bool standalone_ducklake = cross_system && !split_native && !split_protocol && !has_downstream &&
 		                           probe_meta.IsDuckLakeCatalog(view_catalog_name);
-		bool atomic_ducklake_data = cross_system && !split_native && (split_protocol || has_downstream || standalone_ducklake);
+		bool atomic_ducklake_data =
+		    cross_system && !split_native && (split_protocol || has_downstream || standalone_ducklake);
 		// Source-delta cleanup outside the database the data transaction writes (or, for native
 		// data, outside the metadata catalog) is collected instead of inlined: one transaction
 		// cannot write two databases. Every data step that runs in a transaction collects it.
