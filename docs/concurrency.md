@@ -9,7 +9,7 @@ day to day. For the mechanics behind this (the mutation gate, cursor bookkeeping
 | Situation | What happens |
 |---|---|
 | Reading a native MV while it refreshes | You see the view before or after the refresh, never in between: a native refresh commits in one transaction. |
-| Reading a DuckLake MV while it refreshes | Not atomic today: a reader can briefly see groups missing or half-published. The final state is correct ([#88](https://github.com/ila/openivm/issues/88)). |
+| Reading a DuckLake MV while it refreshes | Each view publishes atomically. Readers see the previous or the new committed result. |
 | Two refreshes at once | Serialized: the second waits for the first to finish. |
 | Writing to a tracked table while a refresh runs | Serialized with the refresh. |
 | Writing to two different tracked tables at once | Serialized with each other (see [below](#one-gate-per-database)). |
@@ -29,7 +29,6 @@ A table is *tracked* when at least one materialized view reads from it.
   `disabled_optimizers` setting without synchronization, and concurrent queries can read it mid-change. The refresh
   also leaves the setting overwritten afterwards ([#89](https://github.com/ila/openivm/issues/89)). Until this is
   fixed, avoid running heavy concurrent queries against a database while it refreshes.
-- **DuckLake refreshes are not atomic for readers** ([#88](https://github.com/ila/openivm/issues/88)).
 - **A long transaction blocks everything tracked** ([#90](https://github.com/ila/openivm/issues/90)); see below.
 
 ## One gate per database
@@ -60,11 +59,9 @@ sources and do not count.
 - **No source changed:** every read saw the recorded snapshot. The view's watermark becomes the snapshot up to which
   the check ran, which has the same source state. A change committed after the check has a higher snapshot id and is
   applied by the next refresh, including one that lands between a transactional data commit and the watermark write.
-- **A source changed:** the refresh may have read part of that change. A native view's data transaction is rolled
-  back before it commits, and so is a DuckLake view's when its metadata is placed in a configured metadata catalog or
-  when downstream views read its changes. Other DuckLake views have already committed their data statements one by
-  one, so their watermarks are not written and the interruption marker stays set. Either way the refresh retries at
-  once; for a view whose marker stays set the retry is a full recompute.
+- **A source changed:** OpenIVM rolls back the data transaction if it detects the change before the data commit.
+  For a standalone DuckLake view, it also checks after the commit before advancing the watermarks. OpenIVM retries
+  immediately. If the interruption marker stays set, the retry recomputes the view.
 
 After three attempts that each saw a source change, the refresh fails with `changed while refreshing`. Nothing is
 lost: the view keeps its last stored watermark, or stays marked for a full recompute by the next refresh.

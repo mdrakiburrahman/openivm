@@ -21,6 +21,36 @@ LOAD sqlite_scanner;
 statement ok
 ATTACH '__TEST_DIR__/ducklake_aggregate.db' AS dl (TYPE ducklake);
 
+# A standalone scalar aggregate updates the backing row and replaces its
+# published row in one lake snapshot, so readers never see an empty result.
+statement ok
+CREATE TABLE dl.atomic_source(id INT, amount INT);
+INSERT INTO dl.atomic_source VALUES (1, 10), (2, 20), (3, NULL);
+CREATE MATERIALIZED VIEW dl.atomic_total AS SELECT SUM(amount) AS total FROM dl.atomic_source;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'atomic_total';
+----
+1
+
+statement ok
+UPDATE dl.atomic_source SET amount = 11 WHERE id = 1;
+DELETE FROM dl.atomic_source WHERE id = 1;
+INSERT INTO dl.atomic_source VALUES (1, 17), (4, 100);
+DELETE FROM dl.atomic_source WHERE id = 4;
+CREATE TEMP TABLE publish_before AS SELECT id FROM dl.current_snapshot();
+
+statement ok
+PRAGMA refresh('dl.atomic_total');
+
+query III
+SELECT id - (SELECT id FROM publish_before),
+       (SELECT count(*) FROM (FROM dl.atomic_total EXCEPT ALL SELECT SUM(amount) FROM dl.atomic_source)),
+       (SELECT count(*) FROM (SELECT SUM(amount) FROM dl.atomic_source EXCEPT ALL FROM dl.atomic_total))
+FROM dl.current_snapshot();
+----
+1	0	0
+
 # ==========================================
 # SUM + COUNT grouped aggregate
 # ==========================================
