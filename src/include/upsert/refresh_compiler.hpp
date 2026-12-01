@@ -77,6 +77,9 @@ struct AggregateGroupsOutcome {
 
 string CompileAggregateGroups(const string &view_name, const vector<string> &column_names,
                               const AggregateGroupsOptions &options, AggregateGroupsOutcome *outcome = nullptr);
+bool ScalarAggregateNeedsOutputBindings(const vector<string> &column_names,
+                                        const DerivedAggregateOutputInfo &derived_outputs);
+
 string CompileSimpleAggregates(const string &view_name, const vector<string> &column_names,
                                const string &view_query_sql = "", bool has_minmax = false,
                                const string &delta_ts_filter = "", const string &catalog_prefix = "",

@@ -5,6 +5,8 @@
 #include "compile_facts.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/parser_plan_helpers.hpp"
+#include "core/plan_rewrite.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
 #include "core/time_travel_pins.hpp"
@@ -302,6 +304,28 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 		rendered = cte_list->ToQuery(true, output_names);
 	});
 	return SqlUtils::StripTrailingSemicolon(rendered);
+}
+
+static DerivedAggregateOutputInfo BindStoredScalarOutputs(Connection &con, const string &view_query_sql,
+                                                          const vector<string> &output_names,
+                                                          const string &current_catalog) {
+	DerivedAggregateOutputInfo outputs;
+	con.context->RunFunctionInTransaction([&]() {
+		auto statement = SqlUtils::TryParseSelect(view_query_sql);
+		if (!statement) {
+			return;
+		}
+		auto &context = *con.context;
+		Planner planner(context);
+		planner.CreatePlan(std::move(statement));
+		InlineCtesIfPresent(context, *planner.binder, planner.plan);
+		planner.plan->ResolveOperatorTypes();
+		if (planner.plan->GetColumnBindings().size() == output_names.size()) {
+			auto facts = BuildCreateMVPlanFacts(planner.plan.get(), current_catalog);
+			outputs = ExtractDerivedAggregateOutputs(context, *planner.plan, facts, output_names, {});
+		}
+	});
+	return outputs;
 }
 
 struct TrackedSourceInput {
@@ -1253,6 +1277,22 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	refresh_plan.delta_flags = fast_paths;
 	auto agg_types = metadata.GetAggregateTypes(view_name);
 	auto derived_output_info = metadata.GetDerivedAggregateOutputs(view_name);
+	string scalar_outputs_metadata_sql;
+	if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && !has_minmax &&
+	    ScalarAggregateNeedsOutputBindings(column_names, derived_output_info)) {
+		auto columns = SqlUtils::WithoutMultiplicity(column_names);
+		derived_output_info = BindStoredScalarOutputs(con, view_query_sql, columns, default_db);
+		if (!derived_output_info.complete || ScalarAggregateNeedsOutputBindings(columns, derived_output_info)) {
+			throw BinderException("Could not resolve legacy scalar aggregate outputs for '%s'", view_name);
+		}
+		OPENIVM_DEBUG_PRINT("[UPSERT] Recovered bound scalar aggregate outputs for %s\n", view_name.c_str());
+		if (!active_facts.compile_only && view_record && view_record->view.count("derived_aggregate_outputs_json")) {
+			scalar_outputs_metadata_sql =
+			    "UPDATE " + views_metadata_table + " SET derived_aggregate_outputs_json = " +
+			    Value(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info)).ToSQLString() +
+			    " WHERE view_name = " + Value(view_name).ToSQLString() + ";\n";
+		}
+	}
 	DerivedAggregateOutputRenderer render_derived_output;
 	if (active_facts.target_dialect != SqlDialect::DUCKDB && !derived_output_info.outputs.empty()) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Rendering %zu derived aggregate outputs in the target dialect\n",
@@ -2336,7 +2376,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// remove only rows consumed by all views. Cross-catalog cleanup remains deferred
 	// until commit by BuildDeltaCleanupSQL.
 	string meta_post_sql = update_timestamp_query + snapshot_update_query + "\n" + delete_from_delta_table_query +
-	                       (direct_native_refresh ? "" : in_progress_sql(false));
+	                       scalar_outputs_metadata_sql + (direct_native_refresh ? "" : in_progress_sql(false));
 	OPENIVM_DEBUG_PRINT("[UPSERT] Source delta cleanup follows consumer watermark updates for '%s'\n",
 	                    view_name.c_str());
 	if (active_facts.target_dialect == SqlDialect::SPARK) {

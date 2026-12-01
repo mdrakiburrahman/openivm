@@ -191,8 +191,7 @@ static bool IsDecomposedSumAlias(const string &alias) {
 	return StringUtil::StartsWith(alias, openivm::SUM_COL_PREFIX) ||
 	       StringUtil::StartsWith(alias, openivm::VAR_SQ_COL_PREFIX) ||
 	       StringUtil::StartsWith(alias, openivm::VAR_SQP_COL_PREFIX) ||
-	       ((StringUtil::StartsWith(alias, openivm::FINITE_SUM_COL_PREFIX) ||
-	         StringUtil::StartsWith(alias, openivm::LARGE_SUM_COL_PREFIX)) &&
+	       (StringUtil::StartsWith(alias, openivm::FINITE_SUM_COL_PREFIX) &&
 	        StringUtil::EndsWith(alias, "_decomposed"));
 }
 
@@ -214,9 +213,8 @@ void RewriteNonFiniteSumInputs(ClientContext &context, Binder &binder, unique_pt
 		}
 		auto argument = sum.GetChildren()[0]->Copy();
 		// Decomposed AVG and variance already know whether the underlying input is empty.
-		auto state_suffix = to_string(index) + (IsDecomposedSumAlias(sum.GetAlias().GetIdentifierName())
-		                                           ? "_decomposed"
-		                                           : "");
+		auto state_suffix =
+		    to_string(index) + (IsDecomposedSumAlias(sum.GetAlias().GetIdentifierName()) ? "_decomposed" : "");
 		auto argument_type = argument->GetReturnType();
 		auto positive_infinity = Value::DOUBLE(std::numeric_limits<double>::infinity()).DefaultCastAs(argument_type);
 		auto negative_infinity = Value::DOUBLE(-std::numeric_limits<double>::infinity()).DefaultCastAs(argument_type);
@@ -399,7 +397,9 @@ void InjectSumNonNullCounts(ClientContext &context, unique_ptr<LogicalOperator> 
 		    sum.GetChildren().size() != 1) {
 			continue;
 		}
-		if (IsDecomposedSumAlias(sum.GetAlias().GetIdentifierName())) {
+		auto sum_alias = sum.GetAlias().GetIdentifierName();
+		// The large lane is only read when nonzero. Its NULL count would duplicate the finite lane's count.
+		if (IsDecomposedSumAlias(sum_alias) || StringUtil::StartsWith(sum_alias, openivm::LARGE_SUM_COL_PREFIX)) {
 			continue;
 		}
 
