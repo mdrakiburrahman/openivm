@@ -959,7 +959,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 				if (rebound->recovered && !views_metadata_table.empty()) {
 					// Store what CREATE now records, so later refreshes skip planning the view.
 					auto columns = RefreshMetadata::SerializeWindowColumns(
-					    partition_cols, saved_result_diff.value_or(rebound->requires_result_diff), true);
+					    partition_cols, saved_result_diff.value_or(rebound->requires_result_diff), true,
+					    metadata.GetWindowCreationCollation(view_name));
 					auto lineage =
 					    BuildRefreshLineageJson({RefreshMetadata::WindowPartitionLineageToJson(rebound->lineage)});
 					recovered_metadata_sql = "UPDATE " + views_metadata_table +

@@ -2324,7 +2324,8 @@ string CompileProjectionsFilters(const string &view_name, const vector<string> &
 
 string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
-                              string *appended_rows, const RowIdentity &identity) {
+                              string *appended_rows, const RowIdentity &identity, bool name_insert_columns,
+                              const string &net_table) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2335,6 +2336,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		                            data_table, delta_view);
 	}
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
+	auto insert_target = name_insert_columns ? data_table + " (" + select_columns + ")" : data_table;
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
 
 	if (insert_only) {
@@ -2347,7 +2349,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		if (appended_rows) {
 			*appended_rows = rows;
 		}
-		return "INSERT INTO " + data_table + " " + rows + ";\n";
+		return "INSERT INTO " + insert_target + " " + rows + ";\n";
 	}
 
 	// Consolidate and delete copies by the same representation-aware identity. SQL equality
@@ -2417,6 +2419,12 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	string cte_body = "SELECT " + StringUtil::Join(net_columns, ", ") + ",\n    SUM(" + mul + ") AS _net\n  FROM " +
 	                  delta_view + ts_where + "\n  GROUP BY " + StringUtil::Join(group_keys, ", ") + "\n  HAVING SUM(" +
 	                  mul + ") != 0";
+	string prepare_net;
+	if (!net_table.empty()) {
+		// Shared publication consumes the same net tuples that drive this upsert.
+		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body + ";\n";
+		cte_body = "SELECT * FROM " + net_table;
+	}
 
 	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
 	// negative net tuples to the MV first so duplicate ranking only touches affected
@@ -2451,11 +2459,11 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	string insert_query = "WITH openivm_net AS (\n  " + cte_body +
 	                      "\n)\n"
 	                      "INSERT INTO " +
-	                      data_table + " SELECT " + select_columns +
+	                      insert_target + " SELECT " + select_columns +
 	                      "\nFROM openivm_net, generate_series(1, openivm_net._net::BIGINT)\nWHERE "
 	                      "openivm_net._net > 0;\n";
 
-	return delete_query + insert_query;
+	return prepare_net + delete_query + insert_query;
 }
 
 string CompileFullRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix,

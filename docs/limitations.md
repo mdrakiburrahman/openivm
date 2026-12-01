@@ -260,11 +260,11 @@ other dialects.
   view evaluated at read time (a HAVING predicate, an `ORDER BY ... LIMIT` wrapper) follow
   the reading session's collation, like any DuckDB view.
 
-- **Refresh in a multi-statement query string.** `PRAGMA refresh` resolves view metadata
-  when DuckDB expands the pragma, before earlier statements in the same query string have
-  run. A single `duckdb -c "CREATE MATERIALIZED VIEW ...; PRAGMA refresh(...)"` call
-  therefore fails with *"Table with name openivm_views does not exist"* on a fresh database.
-  Run the statements separately, from a script, or at the prompt.
+- **Refresh after overlapping native writes inside an explicit transaction.** A native
+  refresh that runs in the caller's transaction reports a conflict if another connection
+  committed to a tracked source outside the caller's snapshot and the caller also wrote
+  to that source. This includes writes before the refresh in the same client call. Retry
+  in a fresh transaction.
 
 - **Window functions over DuckLake with non-output partition keys or unsupported lineage
   shapes** fall back to full recompute (`DELETE FROM data; INSERT INTO data SELECT * FROM

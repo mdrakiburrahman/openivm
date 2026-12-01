@@ -333,3 +333,50 @@ query I
 FROM chk('dl.n_cw', 'e_cw');
 ----
 0
+
+# A native target over a DuckLake source can recover the metadata in the
+# refresh transaction. Keep the legacy collation when committing that recovery.
+statement ok
+SET default_collation = 'nocase';
+CREATE MATERIALIZED VIEW native_legacy_cw AS
+SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+SET default_collation = '';
+UPDATE openivm_views
+SET default_collation = NULL, lineage_json = NULL,
+    group_columns = regexp_replace(group_columns, ',"requires_result_diff":"[^"]+"', '')
+WHERE view_sql_name = 'native_legacy_cw';
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'native_legacy_cw';
+----
+5
+
+foreach i 20 30
+
+statement ok
+INSERT INTO dl.wt VALUES ({i}, 1, 'AL', 2), ({i} + 1, 1, 'aL', 3);
+UPDATE dl.wt SET name = 'al' WHERE id = {i};
+DELETE FROM dl.wt WHERE id IN (11, {i} + 1);
+
+statement ok
+PRAGMA refresh('native_legacy_cw');
+
+statement ok
+SET default_collation = 'nocase';
+CREATE OR REPLACE TABLE e_cw AS
+SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+SET default_collation = '';
+
+query I
+FROM chk('native_legacy_cw', 'e_cw');
+----
+0
+
+query III
+SELECT default_collation IS NULL, contains(group_columns, '"recovered":"true"'),
+       contains(group_columns, '"creation_collation":"nocase"')
+FROM openivm_views WHERE view_sql_name = 'native_legacy_cw';
+----
+true	true	true
+
+endloop

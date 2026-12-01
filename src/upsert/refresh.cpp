@@ -1291,6 +1291,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	auto view_record = metadata.LoadView(view_name);
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	auto sources = metadata.GetDeltaSources(view_name);
+	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
 	const bool has_join = metadata.HasJoin(view_name);
 	conservative_activity.has_join = has_join || sources.size() > 1;
@@ -1300,6 +1301,11 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	for (auto &source : sources) {
 		conservative_activity.active_delta_table_names.push_back(source.table_name);
 		if (!StringUtil::CIEquals(source.catalog_type, "ducklake")) {
+			const auto &catalog = source.catalog_name.empty() ? view_catalog_name : source.catalog_name;
+			const auto &schema = source.schema_name.empty() ? view_schema_name : source.schema_name;
+			auto table =
+			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema));
+			lock_state.VerifyRefreshSourceSnapshot(catalog, schema, table, !shapes_are_exact);
 			continue;
 		}
 		auto loc = ResolveDuckLakeSourceLocation(metadata_con, view_name, source.table_name, view_catalog_name,
@@ -1380,7 +1386,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, view_name, false, attached_db_catalog_name,
 	                       attached_db_schema_name, nullptr, nullptr, nullptr, &conservative_activity, nullptr, &facts,
 	                       &metadata_con, nullptr, true, &deferred_cleanup, view_record);
-	TransactionalMVLockState::Get(context).DeferDeltaCleanup(std::move(deferred_cleanup));
+	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
 	// can distinguish them from deltas retained for other consumers.
