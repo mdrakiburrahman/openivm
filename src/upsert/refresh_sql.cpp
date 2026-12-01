@@ -900,7 +900,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		RequireMaintainableSemiAntiLeft(metadata, meta, view_name);
 		auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, aux_source_table);
 		RowIdentity identity;
-		if (meta.derived_left) {
+		if (active_facts.target_dialect == SqlDialect::DUCKDB) {
 			con.context->RunFunctionInTransaction([&] {
 				identity = BindRefreshRowIdentity(planning_context, active_facts.target_dialect, left_source,
 				                                  meta.left_alias, meta.left_cols, meta.left_exprs);
@@ -1779,7 +1779,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			RequireMaintainableSemiAntiLeft(metadata, aux_meta, view_name);
 			RowIdentity aux_identity {Settings::Get<DefaultCollationSetting>(planning_context),
 			                          active_facts.target_dialect};
-			if (aux_meta.derived_left && active_facts.target_dialect == SqlDialect::DUCKDB) {
+			if (active_facts.target_dialect == SqlDialect::DUCKDB) {
 				con.context->RunFunctionInTransaction([&] {
 					auto &table = Catalog::GetEntry<TableCatalogEntry>(planning_context,
 					                                                   QualifiedName(Identifier(internal_catalog_name),

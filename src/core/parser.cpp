@@ -1575,11 +1575,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		emit_aux("create_mv_semi_anti_aux", meta.aux_table, "semi_anti_aux_meta_json", RefreshMetadata::ToJson(meta),
 		         [&](const string &aux_target) {
 			         auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, qualify_source);
-			         RowIdentity identity;
-			         if (meta.derived_left) {
-				         identity = BindRefreshRowIdentity(context, SqlDialect::DUCKDB, left_source, meta.left_alias,
-				                                           meta.left_cols, meta.left_exprs);
-			         }
+			         auto identity = BindRefreshRowIdentity(context, SqlDialect::DUCKDB, left_source, meta.left_alias,
+			                                                meta.left_cols, meta.left_exprs);
 			         return BuildSemiAntiAuxStateCreateSQL(
 			             aux_target, left_source, meta.left_alias,
 			             SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source), meta.right_alias,
