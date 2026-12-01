@@ -103,7 +103,8 @@ string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, con
 string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
                               const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
-                              bool insert_only = false, string *appended_rows = nullptr);
+                              bool insert_only = false, string *appended_rows = nullptr,
+                              bool name_insert_columns = false, const string &net_table = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
@@ -162,9 +163,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 /// `sum_out` identifies the raw SUM output when metadata has no input lineage.
 string CompileDistinctIncremental(const string &view_name, const RefreshMetadata::DistinctAuxMeta &meta,
                                   const string &delta_source, const string &last_update,
-                                  const vector<string> &column_names, const AggregateGroupsOptions &options,
+                                  const vector<string> &column_names, AggregateGroupsOptions options,
                                   const DerivedAggregateOutputInfo &derived_outputs,
-                                  const std::function<string(const string &)> &render_input_expression = {});
+                                  const std::function<string(const string &)> &render_input_expression,
+                                  const string &selected_input_relation);
 string DistinctSelectionInputSQL(const RefreshMetadata::DistinctAuxMeta &meta, const string &candidate_table);
 string BuildDistinctSelectionCreateSQL(const string &target_table, const RefreshMetadata::DistinctAuxMeta &meta,
                                        const string &candidate_table);

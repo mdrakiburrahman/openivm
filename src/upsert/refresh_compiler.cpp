@@ -1374,9 +1374,14 @@ static string NonFiniteAggregatePredicate(const vector<string> &columns,
 	vector<string> tests;
 	for (auto &column : columns) {
 		auto expression = value(column);
-		tests.push_back(dialect == SqlDialect::DUCKDB
-		                    ? "NOT isfinite(" + expression + ")"
-		                    : "(isnan(" + expression + ") OR abs(" + expression + ") = CAST('Infinity' AS DOUBLE))");
+		if (dialect == SqlDialect::DUCKDB) {
+			tests.push_back("NOT isfinite(" + expression + ")");
+		} else if (dialect == SqlDialect::POSTGRES) {
+			tests.push_back("((" + expression + ") = CAST('NaN' AS DOUBLE PRECISION) OR abs(" + expression +
+			                ") = CAST('Infinity' AS DOUBLE PRECISION))");
+		} else {
+			tests.push_back("(isnan(" + expression + ") OR abs(" + expression + ") = CAST('Infinity' AS DOUBLE))");
+		}
 	}
 	return StringUtil::Join(tests, " OR ");
 }
@@ -1695,10 +1700,21 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		                    "→ group-recompute\n",
 		                    view_name.c_str());
 	}
-	// The heuristic only describes legacy metadata. A bound output expression can
-	// use maintained SUM/COUNT columns even when the AVG alias is not stored.
-	if (!use_derived_output_merge && (has_orphan_derived || has_computed_over_derived)) {
-		needs_group_recompute = true;
+	if (has_orphan_derived || has_computed_over_derived) {
+		// Metadata can contain a formula for one projection while omitting a
+		// renamed AVG. Every output needs a known aggregate or finalizer.
+		bool all_outputs_bound = false;
+		if (use_derived_output_merge) {
+			unordered_set<string> bound_outputs;
+			for (auto &input : options.aggregate_inputs) {
+				bound_outputs.insert(SqlUtils::QuoteIdentifier(input.output_column));
+			}
+			all_outputs_bound = std::all_of(aggregates.begin(), aggregates.end(), [&](const string &column) {
+				return bound_outputs.count(column) || decomp.derived_cols.count(column) ||
+				       quoted_derived_output_expressions.count(column);
+			});
+		}
+		needs_group_recompute |= !all_outputs_bound;
 	}
 
 	// has_minmax=true is set by TWO unrelated conditions in the classifier:
@@ -2469,7 +2485,7 @@ string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, con
 string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
                               const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
-                              string *appended_rows) {
+                              string *appended_rows, bool name_insert_columns, const string &net_table) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2480,6 +2496,7 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		                            data_table, delta_view);
 	}
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
+	auto insert_target = name_insert_columns ? data_table + " (" + select_columns + ")" : data_table;
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
 
 	if (insert_only) {
@@ -2492,7 +2509,7 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		if (appended_rows) {
 			*appended_rows = rows;
 		}
-		return "INSERT INTO " + data_table + " " + rows + ";\n";
+		return "INSERT INTO " + insert_target + " " + rows + ";\n";
 	}
 
 	// Consolidate and delete copies by the same representation-aware identity. SQL equality
@@ -2562,6 +2579,12 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	string cte_body = "SELECT " + StringUtil::Join(net_columns, ", ") + ",\n    SUM(" + mul + ") AS _net\n  FROM " +
 	                  delta_view + ts_where + "\n  GROUP BY " + StringUtil::Join(group_keys, ", ") + "\n  HAVING SUM(" +
 	                  mul + ") != 0";
+	string prepare_net;
+	if (!net_table.empty()) {
+		// Shared publication consumes the same net tuples that drive this upsert.
+		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body + ";\n";
+		cte_body = "SELECT * FROM " + net_table;
+	}
 
 	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
 	// negative net tuples to the MV first so duplicate ranking only touches affected
@@ -2596,11 +2619,11 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	string insert_query = "WITH openivm_net AS (\n  " + cte_body +
 	                      "\n)\n"
 	                      "INSERT INTO " +
-	                      data_table + " SELECT " + select_columns +
+	                      insert_target + " SELECT " + select_columns +
 	                      "\nFROM openivm_net, generate_series(1, openivm_net._net::BIGINT)\nWHERE "
 	                      "openivm_net._net > 0;\n";
 
-	return delete_query + insert_query;
+	return prepare_net + delete_query + insert_query;
 }
 
 string CompileFullRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix,

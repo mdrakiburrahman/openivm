@@ -483,22 +483,66 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			bool fail_data_statement = !fail_data_point.empty();
 			bool guarded_repair = program.find(NONFINITE_REPAIR_MARKER) != string::npos;
 			bool split_program = profiler.Enabled() || (retry_plan && retry_plan->IsActive()) || lease.Active() ||
-			                     crash_after_view_delta || fail_data_statement || guarded_repair;
-			if (!split_program) {
+			                     crash_after_view_delta || fail_data_statement;
+			if (!split_program && !guarded_repair) {
 				executed_statement_count++;
 				return exec_con.Query(program);
 			}
 
 			auto statements = SqlUtils::SplitSQLStatements(program);
-			unique_ptr<QueryResult> program_result;
 			bool repair_needed = true;
+			auto read_repair_flag = [&](QueryResult &flag_result) {
+				if (!guarded_repair || flag_result.ColumnCount() != 1 ||
+				    flag_result.GetNames()[0] != NONFINITE_REPAIR_FLAG) {
+					return;
+				}
+				auto rows = flag_result.Collection().GetRows();
+				repair_needed = std::any_of(rows.begin(), rows.end(), [](const ColumnDataRow &row) {
+					auto flag = row.GetValue(0);
+					return !flag.IsNull() && flag.GetValue<bool>();
+				});
+				OPENIVM_DEBUG_PRINT("[REFRESH] %s non-finite aggregate repair\n", repair_needed ? "Run" : "Skip");
+			};
+			auto skip_repair = [&]() {
+				if (archive_enabled) {
+					skipped_repair_program = &program;
+					set_archived_program();
+				}
+			};
+			if (!split_program) {
+				// Use one query on each side of the repair decision. Both batches
+				// share the transaction and DuckDB retains the MERGE's flag result.
+				auto repair = std::find_if(statements.begin(), statements.end(), [](const string &statement) {
+					return StringUtil::StartsWith(statement, NONFINITE_REPAIR_MARKER);
+				});
+				auto execute_batch = [&](idx_t begin, idx_t end) {
+					string batch;
+					for (idx_t i = begin; i < end; i++) {
+						batch += statements[i] + "\n;\n";
+					}
+					executed_statement_count += end - begin;
+					return exec_con.Query(batch);
+				};
+				idx_t repair_index = repair - statements.begin();
+				auto prefix_result = execute_batch(0, repair_index);
+				if (prefix_result->HasError() || repair == statements.end()) {
+					return prefix_result;
+				}
+				for (auto *current = prefix_result.get(); current; current = current->next.get()) {
+					read_repair_flag(*current);
+				}
+				if (!repair_needed) {
+					skip_repair();
+					repair_index++;
+				}
+				return execute_batch(repair_index, statements.size());
+			}
+
+			unique_ptr<QueryResult> program_result;
 			for (idx_t stmt_idx = 0; stmt_idx < statements.size(); stmt_idx++) {
 				if (guarded_repair && !repair_needed &&
 				    StringUtil::StartsWith(statements[stmt_idx], NONFINITE_REPAIR_MARKER)) {
-					if (archive_enabled) {
-						skipped_repair_program = &program;
-						set_archived_program();
-					}
+					skip_repair();
 					continue;
 				}
 				executed_statement_count++;
@@ -519,15 +563,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				if (program_result->HasError()) {
 					break;
 				}
-				if (guarded_repair && program_result->ColumnCount() == 1 &&
-				    program_result->GetNames()[0] == NONFINITE_REPAIR_FLAG) {
-					auto rows = program_result->Collection().GetRows();
-					repair_needed = std::any_of(rows.begin(), rows.end(), [](const ColumnDataRow &row) {
-						auto flag = row.GetValue(0);
-						return !flag.IsNull() && flag.GetValue<bool>();
-					});
-					OPENIVM_DEBUG_PRINT("[REFRESH] %s non-finite aggregate repair\n", repair_needed ? "Run" : "Skip");
-				}
+				read_repair_flag(*program_result);
 				if (crash_after_view_delta && WritesViewDelta(statements[stmt_idx], vn)) {
 					MetadataLocator::FailPoint(context, "after_view_delta");
 				}
@@ -1311,6 +1347,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
                                                MaterializedViewNames &view_names) {
 	RefreshMetadata metadata(metadata_con, &context);
 	auto sources = metadata.GetDeltaSources(view_name);
+	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
 	const bool has_join = metadata.HasJoin(view_name);
 	conservative_activity.has_join = has_join || sources.size() > 1;
@@ -1320,6 +1357,11 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	for (auto &source : sources) {
 		conservative_activity.active_delta_table_names.push_back(source.table_name);
 		if (!StringUtil::CIEquals(source.catalog_type, "ducklake")) {
+			const auto &catalog = source.catalog_name.empty() ? view_catalog_name : source.catalog_name;
+			const auto &schema = source.schema_name.empty() ? view_schema_name : source.schema_name;
+			auto table =
+			    BaseTableNameFromDeltaKey(RefreshMetadata::SourceTableName(source.table_name, catalog, schema));
+			lock_state.VerifyRefreshSourceSnapshot(catalog, schema, table, !shapes_are_exact);
 			continue;
 		}
 		auto loc = ResolveDuckLakeSourceLocation(metadata_con, view_name, source.table_name, view_catalog_name,
@@ -1400,7 +1442,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, view_name, false, attached_db_catalog_name,
 	                       attached_db_schema_name, nullptr, nullptr, nullptr, &conservative_activity, nullptr, &facts,
 	                       &metadata_con, nullptr, true, &deferred_cleanup);
-	TransactionalMVLockState::Get(context).DeferDeltaCleanup(std::move(deferred_cleanup));
+	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
 	// can distinguish them from deltas retained for other consumers.

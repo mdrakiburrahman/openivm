@@ -35,9 +35,9 @@ SELECT * FROM regional_totals ORDER BY region;
 -- US  | 150 | 2
 ```
 
-Run these statements at the prompt or from a SQL file, not as one `-c` argument or one
-multi-statement client call: DuckDB expands `PRAGMA refresh` before the preceding
-`CREATE MATERIALIZED VIEW` in the same batch has run, so the view is not found yet.
+Run these statements at the prompt, from a SQL file, or in one multi-statement DuckDB
+client call. DuckDB executes the preceding `CREATE MATERIALIZED VIEW` and `INSERT`
+before it expands `PRAGMA refresh`.
 
 Views with `REFRESH EVERY` are maintained automatically by a background daemon. See [automatic refresh](docs/refresh/automatic-refresh.md).
 

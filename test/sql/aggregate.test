@@ -7557,6 +7557,12 @@ CREATE VIEW repaired_avg_group_expected AS
            CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
     FROM (SELECT * FROM repaired_avg_input ORDER BY id DESC) t GROUP BY g;
 
+query TI
+SELECT view_sql_name,type FROM openivm_views WHERE view_sql_name LIKE 'repaired_avg_%_mv' ORDER BY view_sql_name;
+----
+repaired_avg_group_mv	0
+repaired_avg_scalar_mv	1
+
 statement ok
 DELETE FROM repaired_avg_input WHERE id = 1;
 INSERT INTO repaired_avg_input VALUES (4,3,7);
@@ -7604,6 +7610,15 @@ SELECT type FROM openivm_views WHERE view_sql_name = 'repaired_distinct_mv';
 ----
 8
 
+query II
+SELECT count(*) FILTER (WHERE contains(sql, 'openivm_distinct_count_')),
+       count(*) FILTER (WHERE contains(sql, '.`repaired_distinct_input`'))
+FROM openivm_compile_with_facts('repaired_distinct_mv',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'openivm_repaired');
+----
+1	0
+
 statement ok
 DELETE FROM repaired_distinct_input WHERE id IN (1,3);
 INSERT INTO repaired_distinct_input VALUES (5,'-0.0'), (6,12);
@@ -7641,6 +7656,13 @@ CREATE MATERIALIZED VIEW repaired_quoted_mv AS SELECT SUM("net amount") AS s FRO
 CREATE MATERIALIZED VIEW repaired_exact_mv AS SELECT COUNT(*)::DOUBLE / 0.0 AS s FROM repaired_quoted_input;
 CREATE VIEW repaired_exact_expected AS SELECT COUNT(*)::DOUBLE / 0.0 AS s FROM repaired_quoted_input;
 
+query TI
+SELECT view_sql_name,type FROM openivm_views WHERE view_sql_name IN ('repaired_exact_mv','repaired_quoted_mv')
+ORDER BY view_sql_name;
+----
+repaired_exact_mv	1
+repaired_quoted_mv	1
+
 query II
 SELECT count(*) FILTER (WHERE contains(sql, '`net amount`')),
        count(*) FILTER (WHERE contains(sql, '"net amount"') OR contains(sql, '"system"'))
@@ -7672,3 +7694,44 @@ SELECT (SELECT count(*) FROM (FROM repaired_exact_mv EXCEPT ALL FROM repaired_ex
 
 statement ok
 RESET threads;
+
+# A key-derived output cannot authorize adding deltas to a renamed AVG
+# whose formula is absent from the stored aggregate output bindings.
+statement ok
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE orphan_avg_input(g INT, x INT);
+INSERT INTO orphan_avg_input VALUES (1,1),(1,3);
+CREATE MATERIALIZED VIEW orphan_avg_mv AS
+SELECT g, a AS renamed, g + 1 AS k FROM (SELECT g, AVG(x) AS a FROM orphan_avg_input GROUP BY g) s;
+CREATE VIEW orphan_avg_expected AS
+SELECT g, a AS renamed, g + 1 AS k FROM (SELECT g, AVG(x) AS a FROM orphan_avg_input GROUP BY g) s;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'orphan_avg_mv';
+----
+0
+
+statement ok
+INSERT INTO orphan_avg_input VALUES (1,8),(2,90);
+UPDATE orphan_avg_input SET x = 91 WHERE g = 2;
+DELETE FROM orphan_avg_input WHERE g = 2;
+
+statement ok
+PRAGMA refresh('orphan_avg_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM orphan_avg_mv EXCEPT ALL FROM orphan_avg_expected)),
+       (SELECT count(*) FROM (FROM orphan_avg_expected EXCEPT ALL FROM orphan_avg_mv));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_recompute_')),
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_current_'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'orphan_avg_mv';
+----
+1	0
+
+statement ok
+RESET openivm_archive_compiled_sql;
