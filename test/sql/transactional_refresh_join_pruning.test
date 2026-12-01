@@ -223,3 +223,40 @@ SELECT (SELECT count(*) FROM (SELECT * FROM txn_down EXCEPT ALL
             EXCEPT ALL SELECT * FROM txn_down));
 ----
 0	0
+
+# The batch is one ClientContext::Query call. The refresh sees tb's writes
+# when it determines which join terms can be pruned.
+statement ok
+SET openivm_archive_compiled_sql = true;
+SET openivm_cascade_refresh = 'off';
+BEGIN;
+SELECT COUNT(*) FROM tb;
+
+statement ok
+INSERT INTO tb VALUES (1, 21, 1000), (2, 22, 1001), (NULL, 23, 1002);
+UPDATE tb SET v = 2000 WHERE v IN (1000, 1001, 1002);
+DELETE FROM tb WHERE k = 22 AND v = 2000;
+PRAGMA refresh('txn_agg');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM txn_agg EXCEPT ALL
+            SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id GROUP BY tc.k)),
+       (SELECT count(*) FROM (SELECT tc.k, SUM(ta.v), COUNT(*) FROM ta JOIN tb ON ta.k = tb.id JOIN tc ON ta.v = tc.id
+            GROUP BY tc.k EXCEPT ALL SELECT * FROM txn_agg));
+----
+0	0
+
+query I
+SELECT count(*) = 1
+FROM openivm_compiled_statements s
+JOIN openivm_compiled_programs p USING (view_name, operation, version)
+WHERE p.view_sql_name = 'txn_agg' AND p.operation = 'refresh'
+  AND contains(s.sql, 'INSERT INTO memory.main.openivm_delta___openivm_mv_')
+  AND contains(s.sql, 'openivm_delta_tb')
+  AND NOT contains(s.sql, 'openivm_delta_ta')
+  AND NOT contains(s.sql, 'openivm_delta_tc');
+----
+true
+
+statement ok
+COMMIT;
