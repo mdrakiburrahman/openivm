@@ -212,9 +212,6 @@ string BaseTableNameFromDeltaKey(const string &delta_key);
 string BuildStandardDeltaRowsSQL(const string &delta_table_sql, const string &last_update,
                                  const string &extra_predicate = "");
 string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool deleted_only = false);
-string BuildFullOuterUnmatchedGroups(RefreshMetadata &metadata, const string &view_name,
-                                     const vector<string> &delta_table_names, const vector<string> &group_columns,
-                                     const string &view_query_sql, const vector<GroupRecomputeDeltaSpec> &delta_specs);
 
 // `upsert_columns` and `upsert_types` describe the data table when it carries a unique key index.
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,

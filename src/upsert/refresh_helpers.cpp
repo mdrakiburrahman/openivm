@@ -56,41 +56,48 @@ string ResolveDeltaMetadataKey(RefreshMetadata &metadata, const string &view_nam
 	candidates.push_back(IncrementalTableNames::DataTableName(SqlUtils::LastIdentifierPart(table_name)));
 	candidates.push_back(SqlUtils::DeltaName(table_name));
 	candidates.push_back(SqlUtils::DeltaName(SqlUtils::LastIdentifierPart(table_name)));
-	for (auto &dt : delta_table_names) {
-		auto loc = metadata.GetSourceLocation(view_name, dt);
-		auto parts = ParseLineageSourceName(table_name, BaseTableNameFromDeltaKey(loc.table_name));
-		bool matches = false;
-		for (const auto &candidate : candidates) {
-			matches = matches || StringUtil::CIEquals(loc.table_name, candidate);
-		}
-		if (!matches) {
-			// Auxiliary definitions retain public SQL names; chained sources store
-			// the parent's internal key in their physical delta/visible-table name.
-			auto owner = PublishedSourceViewName(loc.table_name);
-			matches = StringUtil::CIEquals(metadata.GetViewSQLName(owner), parts.back());
-			if (matches) {
-				// The public name is qualified by the MV's schema, while its publication
-				// can live in a separate internal schema.
-				auto public_location = metadata.GetStoredViewLocation(owner, loc.catalog_name, loc.schema_name);
-				loc.catalog_name = public_location.catalog_name;
-				loc.schema_name = public_location.schema_name;
+	// Direct name matches first: the public-name lookup below reads metadata for every other source.
+	for (bool by_public_name : {false, true}) {
+		for (auto &dt : delta_table_names) {
+			auto loc = metadata.GetSourceLocation(view_name, dt);
+			auto parts = ParseLineageSourceName(table_name, BaseTableNameFromDeltaKey(loc.table_name));
+			bool matches = false;
+			for (const auto &candidate : candidates) {
+				matches = matches || StringUtil::CIEquals(loc.table_name, candidate);
 			}
-		}
-		if (!matches) {
-			continue;
-		}
-		if (parts.size() > 1) {
-			if (parts.size() == 3 && (!StringUtil::CIEquals(loc.catalog_name, parts[0]) ||
-			                          !StringUtil::CIEquals(loc.schema_name, parts[1]))) {
+			if (matches == by_public_name) {
 				continue;
 			}
-			if (parts.size() == 2 && !StringUtil::CIEquals(loc.schema_name, parts[0]) &&
-			    !(StringUtil::CIEquals(loc.catalog_name, parts[0]) && loc.schema_name == DEFAULT_SCHEMA)) {
+			if (!matches) {
+				// Auxiliary definitions retain public SQL names; chained sources store
+				// the parent's internal key in their physical delta/visible-table name.
+				auto owner = PublishedSourceViewName(loc.table_name);
+				matches = StringUtil::CIEquals(metadata.GetViewSQLName(owner), parts.back());
+				if (matches) {
+					// The public name is qualified by the MV's schema, while its publication
+					// can live in a separate internal schema.
+					auto public_location = metadata.GetStoredViewLocation(owner, loc.catalog_name, loc.schema_name);
+					loc.catalog_name = public_location.catalog_name;
+					loc.schema_name = public_location.schema_name;
+				}
+			}
+			if (!matches) {
 				continue;
 			}
+			if (parts.size() > 1) {
+				if (parts.size() == 3 && (!StringUtil::CIEquals(loc.catalog_name, parts[0]) ||
+				                          !StringUtil::CIEquals(loc.schema_name, parts[1]))) {
+					continue;
+				}
+				if (parts.size() == 2 && !StringUtil::CIEquals(loc.schema_name, parts[0]) &&
+				    !(StringUtil::CIEquals(loc.catalog_name, parts[0]) && loc.schema_name == DEFAULT_SCHEMA)) {
+					continue;
+				}
+			}
+			OPENIVM_DEBUG_PRINT("[UPSERT] Source '%s' resolves to delta metadata '%s'\n", table_name.c_str(),
+			                    dt.c_str());
+			return dt;
 		}
-		OPENIVM_DEBUG_PRINT("[UPSERT] Source '%s' resolves to delta metadata '%s'\n", table_name.c_str(), dt.c_str());
-		return dt;
 	}
 	return SqlUtils::DeltaName(SqlUtils::LastIdentifierPart(table_name));
 }
@@ -249,62 +256,6 @@ string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool
 	    BuildDuckLakeSignedDeltaRelation({spec.ducklake_catalog, spec.ducklake_schema, spec.base_table},
 	                                     spec.last_snapshot_id, spec.current_snapshot_id),
 	    "", predicate);
-}
-
-// Delta substitution finds matched groups, but not the null-extended groups that
-// appear/disappear when a match is gained or lost. Restrict the opposite side by
-// changed join keys, then evaluate both null-extended projections to recover them.
-string BuildFullOuterUnmatchedGroups(RefreshMetadata &metadata, const string &view_name,
-                                     const vector<string> &delta_table_names, const vector<string> &group_columns,
-                                     const string &view_query_sql, const vector<GroupRecomputeDeltaSpec> &delta_specs) {
-	auto joins = FojJoinInfo::ParseAll(metadata, view_name, delta_table_names);
-	string groups;
-	for (const auto &join : joins) {
-		if (join.left_col.empty() || join.right_col.empty() || join.dt_left_name.empty() ||
-		    join.dt_right_name.empty() || StringUtil::CIEquals(join.left_table, join.right_table)) {
-			continue;
-		}
-		for (const auto &spec : delta_specs) {
-			bool left = StringUtil::CIEquals(spec.source_sql, join.left_table);
-			if (!left && !StringUtil::CIEquals(spec.source_sql, join.right_table)) {
-				continue;
-			}
-			const auto &other_table = left ? join.right_table : join.left_table;
-			const auto &source_key = left ? join.left_col : join.right_col;
-			const auto &other_key = left ? join.right_col : join.left_col;
-			auto source_ref = SqlUtils::FindTableReference(view_query_sql, spec.source_sql);
-			auto other_ref = SqlUtils::FindTableReference(view_query_sql, other_table);
-			if (source_ref.empty() || other_ref.empty()) {
-				continue;
-			}
-			auto delta = BuildGroupRecomputeDeltaRowsSQL(spec);
-			string other_rows = "SELECT * FROM " + other_ref;
-			for (const auto &other_spec : delta_specs) {
-				if (StringUtil::CIEquals(other_spec.source_sql, other_table)) {
-					// Deleted opposite-side rows can carry an old unmatched group too.
-					other_rows += " UNION ALL SELECT * FROM " + BuildGroupRecomputeDeltaRowsSQL(other_spec);
-				}
-			}
-			string affected_other = "(SELECT openivm_other.* FROM (" + other_rows +
-			                        ") openivm_other WHERE EXISTS (SELECT 1 FROM " + delta +
-			                        " openivm_changed WHERE openivm_other." + SqlUtils::QuoteIdentifier(other_key) +
-			                        " = openivm_changed." + SqlUtils::QuoteIdentifier(source_key) + "))";
-			auto append_groups = [&](const string &source_rows, const string &opposite_rows) {
-				auto query = SqlUtils::ReplaceTableReferences(view_query_sql, source_ref, source_rows);
-				query = SqlUtils::ReplaceTableReferences(query, other_ref, opposite_rows);
-				if (!groups.empty()) {
-					groups += "\nUNION\n";
-				}
-				groups += "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) + " FROM (" + query +
-				          ") openivm_unmatched_groups";
-			};
-			append_groups(delta, "(SELECT * FROM " + other_ref + " WHERE false)");
-			append_groups("(SELECT * FROM " + source_ref + " WHERE false)", affected_other);
-		}
-	}
-	OPENIVM_DEBUG_PRINT("[UPSERT] Full outer unmatched group discovery for %s: %zu edges, %zu changed sources\n",
-	                    view_name.c_str(), joins.size(), delta_specs.size());
-	return groups;
 }
 
 static string BuildDeleteInsertRefreshSQL(const string &data_table, const string &view_query_sql,

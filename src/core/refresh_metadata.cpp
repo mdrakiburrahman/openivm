@@ -20,6 +20,9 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -1561,36 +1564,37 @@ RefreshMetadata::DeltaChangeStats RefreshMetadata::GetStandardDeltaChangeStats(c
 vector<RefreshMetadata::DeltaChangeStats>
 RefreshMetadata::GetStandardDeltaChangeStats(const vector<pair<string, string>> &deltas_and_watermarks) {
 	vector<DeltaChangeStats> stats(deltas_and_watermarks.size());
+	// One UNION ALL of per-delta aggregates keyed by position: it plans far faster than a scalar subquery
+	// per delta, and unlike a grouped union it never hashes the pending rows of large deltas.
 	vector<string> counts;
-	for (auto &delta : deltas_and_watermarks) {
-		if (delta.second.empty()) {
-			continue;
-		}
-		counts.push_back("(SELECT [COUNT(*), COALESCE(SUM(CASE WHEN " + string(openivm::MULTIPLICITY_COL) +
-		                 " < 0 THEN 1 ELSE 0 END), 0)] FROM " + delta.first + " WHERE " +
-		                 string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(delta.second) +
-		                 "'::TIMESTAMP)");
-	}
-	unique_ptr<QueryResult> result;
-	if (counts.size() > 1) {
-		result = con.Query("SELECT " + StringUtil::Join(counts, ", "));
-	}
-	idx_t column = 0;
 	for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
 		auto &delta = deltas_and_watermarks[i];
 		if (delta.second.empty()) {
 			continue;
 		}
-		if (!result || result->HasError() || result->RowCount() != 1) {
+		counts.push_back("SELECT " + std::to_string(i) + "::BIGINT, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE " +
+		                 string(openivm::MULTIPLICITY_COL) + " < 0)::BIGINT FROM " + delta.first + " WHERE " +
+		                 string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(delta.second) +
+		                 "'::TIMESTAMP");
+	}
+	auto result = counts.size() > 1 ? con.Query(StringUtil::Join(counts, "\nUNION ALL\n")) : nullptr;
+	vector<bool> answered(deltas_and_watermarks.size(), false);
+	if (result && !result->HasError()) {
+		auto &collection = result->Collection();
+		for (idx_t row = 0; row < collection.Count(); row++) {
+			auto index = collection.GetValue(0, row).GetValue<int64_t>();
+			stats[index].ok = true;
+			stats[index].total = collection.GetValue(1, row).GetValue<int64_t>();
+			stats[index].deletes = collection.GetValue(2, row).GetValue<int64_t>();
+			answered[index] = true;
+		}
+	}
+	for (idx_t i = 0; i < deltas_and_watermarks.size(); i++) {
+		auto &delta = deltas_and_watermarks[i];
+		if (!delta.second.empty() && !answered[i]) {
 			// One unreadable delta must not make the others unverified.
 			stats[i] = GetStandardDeltaChangeStats(delta.first, delta.second);
-			continue;
 		}
-		auto pair = result->Collection().GetValue(column++, 0);
-		auto &values = ListValue::GetChildren(pair);
-		stats[i].ok = true;
-		stats[i].total = values[0].GetValue<int64_t>();
-		stats[i].deletes = values[1].GetValue<int64_t>();
 	}
 	return stats;
 }
@@ -1610,6 +1614,31 @@ static string InformationSchemaRelationFilter(const string &catalog_name, const 
 vector<string> RefreshMetadata::GetTableColumns(const string &catalog_name, const string &schema_name,
                                                 const string &table_name) {
 	vector<string> columns;
+	// The catalog answers directly; information_schema.columns lists every column of every table first.
+	bool resolved = false;
+	try {
+		con.context->RunFunctionInTransaction([&]() {
+			QueryErrorContext error_context;
+			auto entry = Catalog::GetEntry(
+			    *con.context,
+			    SqlUtils::QualifyLookup(
+			        EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name)), error_context),
+			        Identifier(catalog_name.empty() ? INVALID_CATALOG : catalog_name),
+			        Identifier(schema_name.empty() ? INVALID_SCHEMA : schema_name)),
+			    OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+				for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+					columns.push_back(column.GetName().GetIdentifierName());
+				}
+				resolved = true;
+			}
+		});
+	} catch (std::exception &) {
+		columns.clear();
+	}
+	if (resolved) {
+		return columns;
+	}
 	auto result = con.Query("SELECT column_name FROM information_schema.columns WHERE " +
 	                        InformationSchemaRelationFilter(catalog_name, schema_name, table_name) +
 	                        " ORDER BY ordinal_position");
@@ -2311,8 +2340,16 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::SemiAnti
 	io.Str("aux_table", m.aux_table);
 	io.Enum("join_type", m.join_type, SEMI_ANTI_JOIN_TYPE_NAMES);
 	io.Str("left_table", m.left_table);
+	io.Bool("derived_left", m.derived_left, Presence::OPTIONAL);
+	io.Bool("left_nonlinear", m.left_nonlinear, Presence::OPTIONAL);
+	io.Str("left_scope_col", m.left_scope_col, Presence::OPTIONAL);
+	io.Arr("left_scope_cols", m.left_scope_cols, Presence::OPTIONAL);
+	io.Str("left_scope_collation", m.left_scope_collation, Presence::OPTIONAL);
 	io.Str("left_alias", m.left_alias);
 	io.Str("right_table", m.right_table);
+	io.Bool("derived_right", m.derived_right, Presence::OPTIONAL);
+	io.Bool("right_nonlinear", m.right_nonlinear, Presence::OPTIONAL);
+	io.Bool("distinct_output", m.distinct_output, Presence::OPTIONAL);
 	io.Str("right_alias", m.right_alias);
 	io.Str("predicate", m.predicate);
 	io.Str("post_filter", m.post_filter, Presence::OPTIONAL);
@@ -2732,6 +2769,32 @@ vector<string> RefreshMetadata::ExpectedSemiAntiAuxColumns(const SemiAntiAuxMeta
 	return expected;
 }
 
+string RefreshMetadata::SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta) {
+	if (!meta.null_aware || meta.join_type != SemiAntiJoinType::ANTI || meta.null_aware_left_col.empty() ||
+	    meta.null_aware_right_expr.empty()) {
+		return "";
+	}
+	// A right filter or NOT IN expression that reads the left tuple gives every tuple its own counts.
+	for (auto *text : {&meta.right_filter, &meta.null_aware_right_expr}) {
+		if (text->empty()) {
+			continue;
+		}
+		bool correlated = false;
+		for (auto &expression : Parser::GetBuiltinParser().ParseExpressionList(*text)) {
+			ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+			    *expression, [&](const ColumnRefExpression &column) {
+				    correlated = correlated ||
+				                 (column.ColumnNames().size() >= 2 &&
+				                  StringUtil::CIEquals(column.ColumnNames()[0].GetIdentifierName(), meta.left_alias));
+			    });
+		}
+		if (correlated) {
+			return "";
+		}
+	}
+	return meta.aux_table + "_rstats";
+}
+
 vector<string> RefreshMetadata::GetAuxiliaryTables(const string &view_name) {
 	vector<string> tables;
 	DistinctAuxMeta distinct;
@@ -2752,6 +2815,12 @@ vector<string> RefreshMetadata::GetAuxiliaryTables(const string &view_name) {
 	SemiAntiAuxMeta semi;
 	if (GetSemiAntiAuxMeta(view_name, semi)) {
 		tables.push_back(semi.aux_table);
+		tables.push_back(StaleAuxTableName(semi.aux_table));
+		auto stats = SemiAntiRightStatsTable(semi);
+		if (!stats.empty()) {
+			tables.push_back(stats);
+			tables.push_back(StaleAuxTableName(stats));
+		}
 	}
 	return tables;
 }
@@ -2781,7 +2850,10 @@ bool RefreshMetadata::AuxStateNeedsRepair(const string &view_name, const string 
 	}
 	SemiAntiAuxMeta semi;
 	if (GetSemiAntiAuxMeta(view_name, semi) &&
-	    !TableColumnsMatch(catalog_name, schema_name, semi.aux_table, ExpectedSemiAntiAuxColumns(semi))) {
+	    (!TableColumnsMatch(catalog_name, schema_name, semi.aux_table, ExpectedSemiAntiAuxColumns(semi)) ||
+	     (!SemiAntiRightStatsTable(semi).empty() &&
+	      !TableColumnsMatch(catalog_name, schema_name, SemiAntiRightStatsTable(semi),
+	                         {"_right_count", "_right_null_count"})))) {
 		return true;
 	}
 	return false;

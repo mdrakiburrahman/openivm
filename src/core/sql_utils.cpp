@@ -71,6 +71,81 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+// Mirrors DuckDB's collation binding: a column's own collation, else the default; these compare bytes.
+static bool IsByteWiseCollation(const string &collation) {
+	auto name = StringUtil::Lower(collation);
+	return name.empty() || name == "binary" || name == "c" || name == "posix";
+}
+
+bool SqlUtils::ContainsCollatedString(const LogicalType &type, const string &default_collation) {
+	return TypeVisitor::Contains(type, [&](const LogicalType &child) {
+		auto own = StringType::GetCollation(child);
+		return child.id() == LogicalTypeId::VARCHAR && !IsByteWiseCollation(own.empty() ? default_collation : own);
+	});
+}
+
+string RowIdentity::KeySQL(const string &value, const LogicalType &type) const {
+	if (dialect != SqlDialect::DUCKDB || !SqlUtils::ContainsCollatedString(type, collation)) {
+		return "";
+	}
+	// A binary collation compares bytes at no extra cost; nested values compare their serialized form.
+	return type.id() == LogicalTypeId::VARCHAR ? value + " COLLATE \"binary\""
+	                                           : "openivm_internal_value_key(" + value + ")";
+}
+
+vector<LogicalType> RowIdentity::TypesOf(const vector<string> &names) const {
+	vector<LogicalType> result;
+	for (auto &name : names) {
+		auto it = std::find(columns.begin(), columns.end(), name);
+		result.push_back(it == columns.end() ? LogicalType::INTEGER : types[it - columns.begin()]);
+	}
+	return result;
+}
+
+string RowIdentity::Join(const vector<string> &names, const vector<LogicalType> &name_types, const string &separator,
+                         const std::function<string(idx_t, const string &, const string &)> &term,
+                         const Quote &quote) const {
+	D_ASSERT(names.size() == name_types.size());
+	vector<string> terms;
+	for (idx_t i = 0; i < names.size(); i++) {
+		auto name = quote ? quote(names[i]) : SqlUtils::QuoteIdentifier(names[i]);
+		auto rendered = names[i] == openivm::MULTIPLICITY_COL ? "" : term(i, name, KeySQL(name, name_types[i]));
+		if (!rendered.empty()) {
+			terms.push_back(std::move(rendered));
+		}
+	}
+	return StringUtil::Join(terms, separator);
+}
+
+string RowIdentity::KeyList(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix,
+                            const Quote &quote) const {
+	return Join(
+	    names, name_types, ", ",
+	    [&](idx_t i, const string &name, const string &key) {
+		    return key.empty() ? prefix + name : KeySQL(prefix + name, name_types[i]);
+	    },
+	    quote);
+}
+
+string RowIdentity::GroupedSelect(const vector<string> &names, const vector<LogicalType> &name_types,
+                                  const string &prefix, const Quote &quote) const {
+	return Join(
+	    names, name_types, ", ",
+	    [&](idx_t, const string &name, const string &key) {
+		    return key.empty() ? prefix + name : "any_value(" + prefix + name + ") AS " + name;
+	    },
+	    quote);
+}
+
+string RowIdentity::Match(const vector<string> &names, const vector<LogicalType> &name_types, const string &left,
+                          const string &right) const {
+	return Join(names, name_types, " AND ", [&](idx_t i, const string &name, const string &key) {
+		return key.empty() ? left + "." + name + " IS NOT DISTINCT FROM " + right + "." + name
+		                   : KeySQL(left + "." + name, name_types[i]) + " IS NOT DISTINCT FROM " +
+		                         KeySQL(right + "." + name, name_types[i]);
+	});
+}
+
 void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
 	auto &db_config = DBConfig::GetConfig(to);
 	ExtensionOption option;
@@ -523,6 +598,25 @@ void SqlUtils::WriteFile(const string &filename, bool append, const string &comp
 
 string SqlUtils::EscapeSingleQuotes(const string &input) {
 	return StringUtil::Replace(input, "'", "''");
+}
+
+void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		auto &select = node.Cast<SelectNode>();
+		for (auto &expression : select.select_list) {
+			callback(*expression);
+		}
+		for (auto &expression : select.groups.group_expressions) {
+			callback(*expression);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				callback(**clause);
+			}
+		}
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+	    node, [&](unique_ptr<ParsedExpression> &expression) { callback(*expression); });
 }
 
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
