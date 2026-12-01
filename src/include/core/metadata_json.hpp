@@ -142,12 +142,28 @@ inline vector<string> ExtractJsonObjectsFromArray(const string &json, const stri
 	int depth = 0;
 	bool in_string = false;
 	bool escaped = false;
+	bool after_comma = false;
 	size_t object_start = string::npos;
 	for (pos++; pos < json.size(); pos++) {
 		char c = json[pos];
-		// Callers requesting a complete object array must reject scalar elements.
-		if (parsed_complete && depth == 0 && c != '{' && c != ']' && c != ',' && !StringUtil::CharacterIsSpace(c)) {
-			return objects;
+		// A complete array requires objects separated by exactly one comma.
+		if (parsed_complete && depth == 0) {
+			if (StringUtil::CharacterIsSpace(c)) {
+				continue;
+			}
+			if (c == ',') {
+				if (objects.empty() || after_comma) {
+					return objects;
+				}
+				after_comma = true;
+				continue;
+			}
+			const bool starts_object = c == '{' && (objects.empty() || after_comma);
+			const bool closes_array = c == ']' && !after_comma;
+			if (!starts_object && !closes_array) {
+				return objects;
+			}
+			after_comma = false;
 		}
 		if (in_string) {
 			if (escaped) {

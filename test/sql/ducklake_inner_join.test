@@ -2075,3 +2075,31 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# A dangling comma must not turn an incomplete path into its first lookup.
+statement ok
+UPDATE openivm_views
+SET lineage_json = replace(lineage_json, '},null]', '},]')
+WHERE view_sql_name = 'quoted_lineage_mv';
+
+query I
+SELECT contains(lineage_json, '},]') FROM openivm_views WHERE view_sql_name = 'quoted_lineage_mv';
+----
+true
+
+statement ok
+INSERT INTO dl.quoted_lineage_fact VALUES (10,15),(20,16);
+UPDATE dl.quoted_lineage_fact SET k = 20 WHERE amount IN (12,15);
+DELETE FROM dl.quoted_lineage_fact WHERE amount IN (13,15);
+
+statement ok
+PRAGMA refresh('dl.quoted_lineage_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.quoted_lineage_mv EXCEPT ALL FROM quoted_lineage_expected)
+    UNION ALL
+    (FROM quoted_lineage_expected EXCEPT ALL FROM dl.quoted_lineage_mv)
+);
+----
+0
