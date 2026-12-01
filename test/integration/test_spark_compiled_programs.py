@@ -169,6 +169,57 @@ def base_scans(table: str) -> str:
     return rf"(?i)from\s+`[^`]+`\.`main`\.`{table}`"
 
 
+def run_distinct_repair(binary: Path, database: Path) -> None:
+    query = """
+        SELECT SUM(y) AS s FROM (
+            SELECT CASE WHEN x = 0 THEN signbit(x)::DOUBLE ELSE x END AS y
+            FROM (SELECT DISTINCT x FROM {source}) d
+        ) p
+    """
+    setup = """
+        SET threads = 1;
+        SET openivm_disable_daemon = true;
+        SET openivm_distinct_aux_state = true;
+        CREATE TABLE t(id INT, x DOUBLE);
+        INSERT INTO t VALUES (1,'-0.0'), (2,'0.0'), (3,'Infinity'), (4,5);
+    """
+    # Give the reference DISTINCT the sign whose support the existing state retains.
+    expected = query.format(source="(SELECT * FROM t ORDER BY id DESC)")
+    run_duckdb(binary, database, setup + f"CREATE MATERIALIZED VIEW mv AS {query.format(source='t')};")
+    view_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';")
+    if view_type != "8":
+        raise AssertionError(f"distinct_repair: expected type 8, got {view_type}")
+    batches = [
+        """
+        DELETE FROM t WHERE id IN (1,3);
+        INSERT INTO t VALUES (5,'-0.0'), (6,12);
+        UPDATE t SET x = 9 WHERE id = 6;
+        DELETE FROM t WHERE id = 6;
+        """,
+        """
+        DELETE FROM t WHERE x = 0;
+        INSERT INTO t VALUES (7,15);
+        UPDATE t SET x = 16 WHERE id = 7;
+        DELETE FROM t WHERE id = 7;
+        """,
+    ]
+    for batch in batches:
+        program = compile_program(binary, database, "mv", "spark", {})
+        replay = spark_to_duckdb(";\n".join(program) + ";\n")
+        check = f"""
+            SELECT (SELECT count(*) FROM (FROM mv EXCEPT ALL {expected})),
+                   (SELECT count(*) FROM ({expected} EXCEPT ALL FROM mv));
+        """
+        mismatches = run_duckdb(binary, database, "SET threads = 1;\n" + batch + replay + check)
+        diff = mismatches.splitlines()[-1]
+        if diff != "0,0":
+            raise AssertionError(f"distinct_repair: expected equal bags after replay, got {diff}")
+        repair = [stmt for stmt in program if "openivm_repaired" in stmt]
+        if len(repair) != 1 or "openivm_distinct_count_" not in repair[0]:
+            raise AssertionError("distinct_repair: expected the repair to use the maintained DISTINCT state")
+    print("distinct_repair: ok")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_spark_compiled_programs.py /path/to/duckdb")
@@ -295,6 +346,7 @@ def main():
             "PRAGMA openivm_declare_rely_fk('a', 'k', 'b', 'id');",
             after_compile_sql="INSERT INTO b VALUES (16777217, 0, 0);",
         )
+        run_distinct_repair(binary, root / "distinct_repair.db")
 
 
 if __name__ == "__main__":
