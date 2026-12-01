@@ -37,6 +37,7 @@ struct GroupRecomputeDeltaSpec {
 
 struct GroupRecomputeOutputOptions {
 	vector<string> data_columns;
+	vector<LogicalType> data_column_types;
 	bool indexed = false;
 	RefreshPublicationScope *publication_scope = nullptr;
 	std::function<string(const string &, const vector<string> &)> render_query;

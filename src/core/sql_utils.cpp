@@ -986,6 +986,14 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 	sql += "DELETE FROM " + data_table + " AS openivm_old\nWHERE (" + nullable_key +
 	       ")\n   OR NOT EXISTS (\n  SELECT 1 FROM " + temp_table + " AS openivm_new WHERE " + keep_match + "\n);\n";
 	sql += BuildKeyedUpsertSQL(data_table, temp_table, unique_keys, columns);
+	sql += BuildRecomputedKeySignFixupSQL(data_table, temp_table, unique_keys, columns, column_types);
+	sql += "DROP TABLE IF EXISTS " + temp_table + ";\n";
+	return sql;
+}
+
+string SqlUtils::BuildRecomputedKeySignFixupSQL(const string &data_table, const string &source,
+                                                const vector<string> &keys, const vector<string> &columns,
+                                                const vector<LogicalType> &column_types) {
 	// The upsert never rewrites a matched key, so a floating zero key would keep a sign that
 	// the recomputed group no longer has. Adopt the recomputed representative, as the plain
 	// DELETE+INSERT form does. The indexed key makes this update a delete+insert.
@@ -995,7 +1003,7 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 	for (idx_t index = 0; index < columns.size() && index < column_types.size(); index++) {
 		auto id = column_types[index].id();
 		if ((id != LogicalTypeId::FLOAT && id != LogicalTypeId::DOUBLE) ||
-		    std::find(unique_keys.begin(), unique_keys.end(), columns[index]) == unique_keys.end()) {
+		    std::find(keys.begin(), keys.end(), columns[index]) == keys.end()) {
 			continue;
 		}
 		auto key = QuoteIdentifier(columns[index]);
@@ -1004,13 +1012,12 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 		                       NegativeZeroSQL("openivm_new." + key, SqlDialect::DUCKDB));
 		assignments.push_back(key + " = openivm_new." + key);
 	}
-	if (!assignments.empty()) {
-		sql += "UPDATE " + data_table + " AS v SET " + StringUtil::Join(assignments, ", ") + " FROM " + temp_table +
-		       " AS openivm_new WHERE " + BuildNullSafeKeyPredicate(unique_keys, "v.", "openivm_new.") + " AND (" +
-		       StringUtil::Join(zero_keys, " OR ") + ") AND (" + StringUtil::Join(sign_changes, " OR ") + ");\n";
+	if (assignments.empty()) {
+		return "";
 	}
-	sql += "DROP TABLE IF EXISTS " + temp_table + ";\n";
-	return sql;
+	return "UPDATE " + data_table + " AS v SET " + StringUtil::Join(assignments, ", ") + " FROM " + source +
+	       " AS openivm_new WHERE " + BuildNullSafeKeyPredicate(keys, "v.", "openivm_new.") + " AND (" +
+	       StringUtil::Join(zero_keys, " OR ") + ") AND (" + StringUtil::Join(sign_changes, " OR ") + ");\n";
 }
 
 string SqlUtils::StripTrailingSemicolon(string sql) {

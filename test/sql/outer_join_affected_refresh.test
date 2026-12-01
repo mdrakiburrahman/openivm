@@ -80,6 +80,20 @@ FROM openivm_compile_with_facts('mv_expr', '{"target_dialect":"spark","compile_o
 ----
 1	0
 
+foreach dialect duckdb spark
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(lower(sql), 'insert into')
+                         AND contains(sql, 'openivm_delta___openivm_mv_')) > 0,
+       count(*) FILTER (WHERE '{dialect}' = 'spark' AND regexp_matches(lower(sql),
+          'create or replace temp table|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
+FROM openivm_compile_with_facts('mv_expr',
+    '{"target_dialect":"{dialect}","compile_only":true,"force_view_delta_cascade":true}');
+----
+1	0
+
+endloop
+
 statement ok
 INSERT INTO d VALUES (4,40),(4,50),(5,50),(7,70);
 UPDATE d SET v = 41 WHERE id = 4 AND v = 40;
@@ -193,3 +207,49 @@ SELECT (SELECT count(*) FROM (FROM mv_lh_child EXCEPT ALL FROM expected_lh_child
        (SELECT count(*) FROM (FROM expected_lh_child EXCEPT ALL FROM mv_lh_child));
 ----
 0	0
+
+# A keyed recompute must publish the sign of the recomputed floating group
+# key. SQL equality alone cannot observe that the representative changed.
+statement ok
+CREATE TABLE signed_l(id INT, k DOUBLE);
+CREATE TABLE signed_r(id INT, v INT);
+INSERT INTO signed_l VALUES (1,'-0.0'::DOUBLE);
+INSERT INTO signed_r VALUES (1,10);
+CREATE VIEW expected_signed AS
+SELECT signed_l.k, SUM(signed_r.v) AS s, COUNT(*) AS n
+FROM signed_l LEFT JOIN signed_r ON signed_l.id = signed_r.id
+GROUP BY signed_l.k HAVING COUNT(*) > 0;
+CREATE MATERIALIZED VIEW mv_signed AS
+SELECT signed_l.k, SUM(signed_r.v) AS s, COUNT(*) AS n
+FROM signed_l LEFT JOIN signed_r ON signed_l.id = signed_r.id
+GROUP BY signed_l.k HAVING COUNT(*) > 0;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_signed';
+----
+4
+
+restart
+
+statement ok
+SET openivm_disable_daemon = true;
+
+foreach key 0.0 -0.0
+
+statement ok
+DELETE FROM signed_l WHERE id = 1;
+INSERT INTO signed_l VALUES (1,'{key}'::DOUBLE);
+UPDATE signed_r SET v = v + 10 WHERE id = 1;
+
+statement ok
+PRAGMA refresh('mv_signed');
+
+query II
+SELECT (SELECT count(*) FROM (SELECT signbit(k), s, n FROM mv_signed
+                             EXCEPT ALL SELECT signbit(k), s, n FROM expected_signed)),
+       (SELECT count(*) FROM (SELECT signbit(k), s, n FROM expected_signed
+                             EXCEPT ALL SELECT signbit(k), s, n FROM mv_signed));
+----
+0	0
+
+endloop

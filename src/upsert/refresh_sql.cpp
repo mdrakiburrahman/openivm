@@ -1333,7 +1333,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Primary outer-join deltas do not name every NULL-extended row. The
 		// source-delta variants can discover both the matched and padded keys.
 		refresh_plan.refresh_type = RefreshType::GROUP_RECOMPUTE;
-		bool scope_publication = active_facts.target_dialect == SqlDialect::DUCKDB && !publication_query.empty() &&
+		use_transient_mv_delta = false;
+		// Spark's split statements use the portable snapshot companion below.
+		const bool force_raw_delta =
+		    dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && active_facts.force_view_delta_cascade;
+		emit_cascade_delta_for_recompute = force_raw_delta && active_facts.target_dialect == SqlDialect::DUCKDB;
+		has_downstream |= force_raw_delta;
+		bool scope_publication = !emit_cascade_delta_for_recompute &&
+		                         active_facts.target_dialect == SqlDialect::DUCKDB && !publication_query.empty() &&
 		                         !global_publication && std::all_of(keys.begin(), keys.end(), [&](const string &key) {
 			                         return std::find(publication_columns.begin(), publication_columns.end(), key) !=
 			                                publication_columns.end();
@@ -1344,13 +1351,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (indexed || active_facts.target_dialect == SqlDialect::SPARK) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 		}
+		if (indexed && std::any_of(column_types.begin(), column_types.end(),
+		                           [](const LogicalType &type) { return type.IsFloating(); })) {
+			for (idx_t i = 0; i < column_names.size(); i++) {
+				if (column_names[i] != openivm::MULTIPLICITY_COL) {
+					output.data_column_types.push_back(column_types[i]);
+				}
+			}
+		}
 		if (active_facts.target_dialect == SqlDialect::SPARK) {
 			output.render_query = [&](const string &query, const vector<string> &names) {
 				return RenderStoredViewQueryForDialect(con, query, names, active_facts.target_dialect,
 				                                       view_time_travel_pins);
 			};
 		}
-		return compile_group_recompute(keys, affected_mode, "", false, output);
+		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, output);
 	};
 	AggregateGroupsOutcome aggregate_outcome;
 	vector<GroupRecomputeDeltaSpec> aggregate_recompute_delta_specs;
@@ -1983,9 +1998,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		has_downstream = true;
 	}
 	bool recompute_handles_own_cascade_delta =
-	    aggregate_outcome.handled_cascade_delta ||
-	    (emit_cascade_delta_for_recompute && (dispatch_refresh_type == RefreshType::WINDOW_PARTITION ||
-	                                          dispatch_refresh_type == RefreshType::GROUP_RECOMPUTE));
+	    aggregate_outcome.handled_cascade_delta || emit_cascade_delta_for_recompute;
 	bool split_safe_full_refresh_cascade =
 	    dispatch_refresh_type == RefreshType::FULL_REFRESH && active_facts.target_dialect == SqlDialect::SPARK;
 	auto build_snapshot_companion = [&]() {
