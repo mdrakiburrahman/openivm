@@ -1566,19 +1566,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		auto delta_specs = build_group_recompute_specs();
 		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
-		string unmatched_groups;
-		if (source_has_full_outer) {
-			unmatched_groups = BuildFullOuterUnmatchedGroups(metadata, view_name, delta_table_names, group_cols,
-			                                                 view_query_sql, delta_specs);
-		}
 		const bool has_source_deletes =
 		    fast_paths.retracts_on_insert ||
 		    (active_facts.compile_only ? !active_facts.assume_insert_only
 		                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
 		upsert_query = CompileGroupRecompute(*con.context, view_name, view_query_sql, group_cols, delta_specs,
 		                                     internal_catalog_prefix, emit_cascade_delta_for_recompute, affected_mode,
-		                                     unmatched_groups, metadata.GetGroupRecomputeAffectedQuery(view_name),
-		                                     has_source_deletes, active_facts.target_dialect);
+		                                     metadata.GetGroupRecomputeAffectedQuery(view_name), has_source_deletes,
+		                                     active_facts.target_dialect);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: GROUP_RECOMPUTE "
 		                    "(%zu group cols, %zu sources, "
 		                    "affected_mode=%s)\n",
