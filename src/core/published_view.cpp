@@ -3,6 +3,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
+#include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
@@ -17,24 +18,32 @@ string PublishedViewName(const string &view_name) {
 	return string(openivm::VISIBLE_TABLE_PREFIX) + view_name;
 }
 
-bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema,
-                           const string &view_name) {
-	bool snapshot_publication = false;
+static bool IsPublicationView(ClientContext &context, const string &catalog, const string &schema, const string &name) {
+	bool is_view = false;
 	auto lookup = [&]() {
 		auto entry = Catalog::GetEntry(
 		    context,
-		    SqlUtils::QualifyLookup(
-		        EntryLookupInfo(CatalogType::VIEW_ENTRY, QualifiedName(Identifier(PublishedViewName(view_name)))),
-		        Identifier(catalog), Identifier(schema)),
+		    SqlUtils::QualifyLookup(EntryLookupInfo(CatalogType::VIEW_ENTRY, QualifiedName(Identifier(name))),
+		                            Identifier(catalog), Identifier(schema)),
 		    OnEntryNotFound::RETURN_NULL);
-		snapshot_publication = entry && entry->type == CatalogType::VIEW_ENTRY;
+		is_view = entry && entry->type == CatalogType::VIEW_ENTRY;
 	};
 	if (context.transaction.HasActiveTransaction()) {
 		lookup();
 	} else {
 		context.RunFunctionInTransaction(lookup);
 	}
-	return snapshot_publication;
+	return is_view;
+}
+
+bool IsSnapshotPublication(ClientContext &context, const string &catalog, const string &schema,
+                           const string &view_name) {
+	return IsPublicationView(context, catalog, schema, PublishedViewName(view_name));
+}
+
+bool SharesNativePublicationStorage(ClientContext &context, const string &catalog, const string &schema,
+                                    const string &view_name) {
+	return IsPublicationView(context, catalog, schema, IncrementalTableNames::DataTableName(view_name));
 }
 
 void WarnSnapshotHistoryDeletion(ClientContext &context, LogicalOperator &plan) {
@@ -131,7 +140,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
                            const string &scope_rows, const vector<string> &delta_metadata_tables, bool consumers_absent,
-                           bool private_connection, const RowIdentity &identity) {
+                           bool private_connection, const RowIdentity &identity, const string &previous_rows) {
 	auto quote = [&](const string &name) {
 		return DialectQuoteIdent(name, dialect);
 	};
@@ -200,7 +209,8 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	string equality = null_safe_match(columns, false);
 	string scope = null_safe_match(scope_columns, true);
 	string scoped_query = query;
-	string old_query = "SELECT * FROM " + visible;
+	const auto &old_relation = previous_rows.empty() ? visible : previous_rows;
+	string old_query = "SELECT * FROM " + old_relation;
 	if (!scope.empty()) {
 		OPENIVM_DEBUG_PRINT("[PUBLISH] Scoping %s by %zu affected columns\n", view_name.c_str(), scope_columns.size());
 		auto raw_delta = scope_rows.empty() ? prefix + quote(SqlUtils::DeltaName(view_name)) : scope_rows;
@@ -211,7 +221,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		                     ? " SEMI JOIN " + raw_delta + " d ON " + scope
 		                     : " WHERE EXISTS (SELECT 1 FROM " + raw_delta + " d WHERE " + scope + ")";
 		scoped_query = "SELECT v.* FROM (" + query + ") v" + predicate;
-		old_query = "SELECT v.* FROM " + visible + " v" + predicate;
+		old_query = "SELECT v.* FROM " + old_relation + " v" + predicate;
 	}
 	// Diff the visible output, not the base query. In particular LIMIT refill and
 	// HAVING threshold crossings must retract the previously published rows.
@@ -249,17 +259,19 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		       StringUtil::Join(delta_columns, ", ") + ", CAST(sign(c." + weight + ") AS INTEGER), " + timestamp +
 		       " FROM " + changes + " c" + expansion + " WHERE EXISTS (" + consumers + ");\n";
 	}
-	// Replace only changed bags. DuckLake keeps its table identity and records the
-	// modifications in snapshots; native consumers read the explicit signed delta.
-	if (dialect == SqlDialect::DUCKDB) {
-		sql += "DELETE FROM " + visible + " AS v USING " + changes + " d WHERE " + equality + ";\n";
-		sql += "INSERT INTO " + visible + " SELECT v.* FROM " + next + " v SEMI JOIN " + changes + " d ON " + equality +
-		       ";\n";
-	} else {
-		sql +=
-		    "DELETE FROM " + visible + " AS v WHERE EXISTS (SELECT 1 FROM " + changes + " d WHERE " + equality + ");\n";
-		sql += "INSERT INTO " + visible + " SELECT v.* FROM " + next + " v WHERE EXISTS (SELECT 1 FROM " + changes +
-		       " d WHERE " + equality + ");\n";
+	// Shared storage already contains the new rows. A separate publication
+	// replaces only affected bags, preserving its physical relation identity.
+	if (previous_rows.empty()) {
+		if (dialect == SqlDialect::DUCKDB) {
+			sql += "DELETE FROM " + visible + " AS v USING " + changes + " d WHERE " + equality + ";\n";
+			sql += "INSERT INTO " + visible + " SELECT v.* FROM " + next + " v SEMI JOIN " + changes + " d ON " +
+			       equality + ";\n";
+		} else {
+			sql += "DELETE FROM " + visible + " AS v WHERE EXISTS (SELECT 1 FROM " + changes + " d WHERE " + equality +
+			       ");\n";
+			sql += "INSERT INTO " + visible + " SELECT v.* FROM " + next + " v WHERE EXISTS (SELECT 1 FROM " + changes +
+			       " d WHERE " + equality + ");\n";
+		}
 	}
 	if (!private_connection) {
 		// A private refresh connection discards its temporary stages when it closes.
@@ -271,6 +283,37 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	}
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Compiled visible-row publication for %s\n", view_name.c_str());
 	return sql + clear_delta;
+}
+
+string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &appended_rows,
+                                     const vector<string> &publication_columns, const string &metadata_table,
+                                     const vector<string> &delta_metadata_tables, const string &net_table,
+                                     bool consumers_absent) {
+	auto name = SqlUtils::DeltaName(PublishedViewName(view_name));
+	auto target = prefix + SqlUtils::QuoteIdentifier(name);
+	if (consumers_absent) {
+		return "DELETE FROM " + target + ";\n";
+	}
+	auto columns = SqlUtils::JoinQuotedColumns(publication_columns);
+	auto consumers = RefreshMetadata::BuildDeltaConsumersSQL(target, name, metadata_table, delta_metadata_tables);
+	string source;
+	if (net_table.empty()) {
+		D_ASSERT(!appended_rows.empty());
+		// Downstream row-based consumers need one signed record per appended copy.
+		source = "SELECT *, CAST(1 AS INTEGER) AS openivm_multiplicity FROM (" + appended_rows + ") openivm_appended";
+	} else {
+		auto repeats = SqlUtils::BuildRowRepetitionSQL("abs(n._net)", "repetitions", SqlDialect::DUCKDB);
+		source = "SELECT n.*, CAST(sign(n._net) AS INTEGER) AS openivm_multiplicity FROM " + net_table + " n" + repeats;
+	}
+	auto sql = "INSERT INTO " + target + " (" + columns + ", openivm_multiplicity, openivm_timestamp) SELECT " +
+	           columns + ", openivm_multiplicity, " + openivm::UTC_NOW_SQL + " FROM (SELECT *, CAST(0 AS BIGINT) AS " +
+	           openivm::PUBLISHED_ORDINAL_COL + " FROM (" + source + ") signed_rows) openivm_pending WHERE EXISTS (" +
+	           consumers + ");\n";
+	if (!net_table.empty()) {
+		sql += "DROP TABLE " + net_table + ";\n";
+	}
+	return sql + RefreshMetadata::BuildDeltaCleanupSQL(target, name, metadata_table, nullptr, delta_metadata_tables, "",
+	                                                   "", "", true);
 }
 
 } // namespace duckdb

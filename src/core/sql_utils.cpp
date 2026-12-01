@@ -1086,9 +1086,11 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 
 string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
                                        const vector<string> &unique_keys, const string &temp_table,
-                                       const vector<string> &columns, const vector<LogicalType> &column_types) {
+                                       const vector<string> &columns, const vector<LogicalType> &column_types,
+                                       bool insert_by_name) {
 	if (unique_keys.empty() || temp_table.empty()) {
-		return "DELETE FROM " + data_table + ";\n" + "INSERT INTO " + data_table + " " + view_query_sql + ";\n";
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + (insert_by_name ? " BY NAME " : " ") +
+		       view_query_sql + ";\n";
 	}
 	// Safe form for data tables carrying a UNIQUE index. `DELETE FROM t; INSERT INTO t ...` re-inserts
 	// keys deleted earlier in the same transaction, and DuckDB's on-disk unique index still reports

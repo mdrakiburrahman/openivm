@@ -1024,7 +1024,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 					    partition_cols,
 					    recover_input_delta ? rebound->requires_result_diff
 					                        : saved_result_diff.value_or(rebound->requires_result_diff),
-					    true);
+					    true, metadata.GetWindowCreationCollation(view_name));
 					auto lineage =
 					    BuildRefreshLineageJson({RefreshMetadata::WindowPartitionLineageToJson(rebound->lineage)});
 					recovered_metadata_sql = "UPDATE " + views_metadata_table +
