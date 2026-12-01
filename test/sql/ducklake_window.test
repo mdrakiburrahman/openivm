@@ -2284,18 +2284,18 @@ SELECT count(*) FROM (
 endloop
 
 # DuckLake stores the original spelling of a partition key that metadata records in its
-# prepared form. The change feed still scopes refresh by that key.
+# prepared form, even when another physical column has that spelling.
 statement ok
 SET openivm_archive_compiled_sql = true;
-CREATE TABLE dl.quoted_scope_src (id INT, "g,1" VARCHAR, val INT);
-INSERT INTO dl.quoted_scope_src SELECT i, chr((97 + i % 4)::INT), (i * 7) % 13 FROM range(30) t(i);
+CREATE TABLE dl.quoted_scope_src (id INT, "g,1" VARCHAR, g_1 VARCHAR, val INT);
+INSERT INTO dl.quoted_scope_src SELECT i, chr((97 + i % 4)::INT), 'unrelated', (i * 7) % 13 FROM range(30) t(i);
 CREATE VIEW quoted_scope_expected AS
-    SELECT id, "g,1", val, row_number() OVER (PARTITION BY "g,1" ORDER BY val, id) AS rn FROM dl.quoted_scope_src;
+    SELECT id, "g,1", g_1, val, row_number() OVER (PARTITION BY "g,1" ORDER BY val, id) AS rn FROM dl.quoted_scope_src;
 CREATE MATERIALIZED VIEW dl.quoted_scope_mv AS
-    SELECT id, "g,1", val, row_number() OVER (PARTITION BY "g,1" ORDER BY val, id) AS rn FROM dl.quoted_scope_src;
+    SELECT id, "g,1", g_1, val, row_number() OVER (PARTITION BY "g,1" ORDER BY val, id) AS rn FROM dl.quoted_scope_src;
 
 statement ok
-INSERT INTO dl.quoted_scope_src VALUES (100, 'b', 1), (101, 'e', 2);
+INSERT INTO dl.quoted_scope_src VALUES (100, 'b', 'unrelated', 1), (101, 'e', 'unrelated', 2);
 UPDATE dl.quoted_scope_src SET val = 99 WHERE id = 1;
 UPDATE dl.quoted_scope_src SET "g,1" = 'a' WHERE id = 2;
 DELETE FROM dl.quoted_scope_src WHERE id IN (3, 101);
@@ -2348,6 +2348,73 @@ SELECT count(*) FROM (
 ----
 0
 
+# DuckLake stores raw window outputs without collation and restores it in the public view.
+statement ok
+SET SESSION default_collation = 'nocase';
+CREATE TABLE dl.explicit_collation_src (id INT, k INT, label VARCHAR);
+INSERT INTO dl.explicit_collation_src VALUES (1,1,'A'),(2,1,'a'),(3,2,'B');
+CREATE VIEW explicit_collation_expected AS
+    SELECT id, k, label COLLATE "binary" AS "raw,label", label COLLATE nocase AS folded,
+           count(*) OVER (PARTITION BY k ORDER BY id) AS n
+    FROM dl.explicit_collation_src;
+CREATE MATERIALIZED VIEW dl.explicit_collation_mv AS
+    SELECT id, k, label COLLATE "binary" AS "raw,label", label COLLATE nocase AS folded,
+           count(*) OVER (PARTITION BY k ORDER BY id) AS n
+    FROM dl.explicit_collation_src;
+
+statement ok
+INSERT INTO dl.explicit_collation_src VALUES (4,1,'a'),(5,2,'b');
+UPDATE dl.explicit_collation_src SET label='A' WHERE id IN (2,4);
+DELETE FROM dl.explicit_collation_src WHERE id=4;
+
+statement ok
+PRAGMA refresh('dl.explicit_collation_mv');
+
+query I
+WITH actual AS (
+    SELECT id, k, hex("raw,label"), hex(folded), n, "raw,label" = 'a', folded = 'a' FROM dl.explicit_collation_mv
+), expected AS (
+    SELECT id, k, hex("raw,label"), hex(folded), n, "raw,label" = 'a', folded = 'a' FROM explicit_collation_expected
+)
+SELECT count(*) FROM ((FROM actual EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM actual));
+----
+0
+
+statement ok
+SET SESSION default_collation = '';
+
+# Renaming a native source column preserves the DuckLake window's creation collation.
+statement ok
+SET SESSION default_collation = '';
+CREATE TABLE creation_collation_rename_src (id INT, k VARCHAR, v INT);
+INSERT INTO creation_collation_rename_src VALUES (1,'A',7),(2,'a',8),(3,'B',9),(4,'b',10);
+CREATE MATERIALIZED VIEW dl.creation_collation_rename_mv AS
+    SELECT id, k AS p, v, count(*) OVER (PARTITION BY k) AS n FROM creation_collation_rename_src;
+ALTER TABLE creation_collation_rename_src RENAME COLUMN k TO renamed;
+CREATE VIEW creation_collation_rename_expected AS
+    SELECT id, renamed AS p, v, count(*) OVER (PARTITION BY renamed) AS n FROM creation_collation_rename_src;
+
+statement ok
+INSERT INTO creation_collation_rename_src VALUES (5,'A',12),(6,'a',13);
+UPDATE creation_collation_rename_src SET v=20 WHERE id IN (1,5);
+DELETE FROM creation_collation_rename_src WHERE id=5;
+SET SESSION default_collation = 'nocase';
+
+statement ok
+PRAGMA refresh('dl.creation_collation_rename_mv');
+
+statement ok
+SET SESSION default_collation = '';
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.creation_collation_rename_mv EXCEPT ALL FROM creation_collation_rename_expected)
+    UNION ALL
+    (FROM creation_collation_rename_expected EXCEPT ALL FROM dl.creation_collation_rename_mv)
+);
+----
+0
+
 # DuckLake binds the saved original SQL under the same collation as CREATE.
 statement ok
 SET SESSION default_collation = '';
@@ -2375,6 +2442,39 @@ SELECT count(*) FROM (
     (FROM dl.creation_collation_mv EXCEPT ALL FROM creation_collation_expected)
     UNION ALL
     (FROM creation_collation_expected EXCEPT ALL FROM dl.creation_collation_mv)
+);
+----
+0
+
+# A LIMIT above a DuckLake window can refill from an unchanged partition.
+statement ok
+CREATE TABLE dl.outer_limit_src (id INT, k VARCHAR, v INT);
+INSERT INTO dl.outer_limit_src VALUES (1,'A',7),(2,'B',8),(3,'B',9);
+CREATE VIEW outer_limit_expected AS
+    SELECT id, k, v, sum(v) OVER (PARTITION BY k ORDER BY id) AS total
+    FROM dl.outer_limit_src ORDER BY id LIMIT 1;
+CREATE MATERIALIZED VIEW dl.outer_limit_mv AS
+    SELECT id, k, v, sum(v) OVER (PARTITION BY k ORDER BY id) AS total
+    FROM dl.outer_limit_src ORDER BY id LIMIT 1;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'outer_limit_mv';
+----
+5
+
+statement ok
+INSERT INTO dl.outer_limit_src VALUES (4,'A',12);
+UPDATE dl.outer_limit_src SET v=20 WHERE id IN (1,4);
+DELETE FROM dl.outer_limit_src WHERE id IN (1,4);
+
+statement ok
+PRAGMA refresh('dl.outer_limit_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.outer_limit_mv EXCEPT ALL FROM outer_limit_expected)
+    UNION ALL
+    (FROM outer_limit_expected EXCEPT ALL FROM dl.outer_limit_mv)
 );
 ----
 0

@@ -357,13 +357,17 @@ void PreserveBinaryCollationsForSerialization(LogicalOperator &plan) {
 	}
 }
 
+static bool CarriesCollation(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty();
+}
+
 string DuckLakeInitialLoadQuery(string query, const vector<string> &column_names,
                                 const vector<LogicalType> &column_types) {
 	D_ASSERT(column_names.size() == column_types.size());
 	vector<string> replacements;
 	for (idx_t i = 0; i < column_names.size(); i++) {
 		const auto &type = column_types[i];
-		if (!TypeVisitor::Contains(type, IsExplicitBinaryCollation)) {
+		if (!TypeVisitor::Contains(type, CarriesCollation)) {
 			continue;
 		}
 		auto column = SqlUtils::QuoteIdentifier(column_names[i]);
@@ -376,10 +380,6 @@ string DuckLakeInitialLoadQuery(string query, const vector<string> &column_names
 		return query;
 	}
 	return "SELECT * REPLACE (" + StringUtil::Join(replacements, ", ") + ") FROM (" + query + ") openivm_initial";
-}
-
-static bool CarriesCollation(const LogicalType &type) {
-	return type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty();
 }
 
 // A NULL typed with the collations of `type`, at any nesting depth. Array elements keep their stored form.
@@ -3196,11 +3196,14 @@ static const Expression *InjectiveKeyCastChild(const Expression &key, const Crea
 	if (!BoundCastExpression::IsCast(key)) {
 		return nullptr;
 	}
-	const auto &child = BoundCastExpression::Child(key.Cast<BoundFunctionExpression>());
+	const auto &cast = key.Cast<BoundFunctionExpression>();
+	const auto &child = BoundCastExpression::Child(cast);
 	const auto &from = child.GetReturnType();
 	const auto &to = key.GetReturnType();
-	// An integer cast either keeps the value exactly or fails, so every stored result names one input value.
-	bool exact_integer = from.IsIntegral() && to.IsIntegral() && !from.HasAlias() && !to.HasAlias();
+	// An integer CAST either keeps the value or fails. TRY_CAST also needs to fit every input to avoid
+	// merging out-of-range keys with NULL.
+	bool exact_integer = from.IsIntegral() && to.IsIntegral() && !from.HasAlias() && !to.HasAlias() &&
+	                     (!BoundCastExpression::IsTryCast(cast) || BoundCastExpression::CastIsInvertible(from, to));
 	return IsInjectiveTextCast(from, to) || exact_integer ? &WindowKeyExpression(child, facts) : nullptr;
 }
 
@@ -3525,27 +3528,22 @@ static unordered_set<string> NullExtendedWindowSources(const CreateMVPlanFacts &
 }
 
 vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const vector<string> &column_names) {
-	optional<vector<string>> sanitized_names;
-	// The key under its stored column name. DuckLake can store the original spelling of a
-	// name that metadata records in its prepared form, at the same output position. Only a
-	// single key is mapped: a composite scope keeps its existing choice of one exact key.
-	auto physical_key = [&](const string &spec) {
-		auto parsed = RefreshMetadata::ParseWindowColumn(spec);
-		if (std::find(column_names.begin(), column_names.end(), parsed.first) != column_names.end()) {
-			return spec;
-		}
-		if (!sanitized_names) {
-			sanitized_names = PrepareOutputNames(nullptr, column_names);
-		}
-		auto match = std::find_if(sanitized_names->begin(), sanitized_names->end(),
-		                          [&](const string &name) { return StringUtil::CIEquals(name, parsed.first); });
-		return match == sanitized_names->end() ? string()
-		                                       : RefreshMetadata::SerializeWindowColumn(
-		                                             column_names[match - sanitized_names->begin()], parsed.second);
-	};
 	if (partition_cols.size() == 1) {
-		auto key = physical_key(partition_cols[0]);
-		return key.empty() ? vector<string>() : vector<string> {std::move(key)};
+		// Match the prepared alias first. An unrelated raw alias can have the same spelling.
+		auto parsed = RefreshMetadata::ParseWindowColumn(partition_cols[0]);
+		auto prepared = PrepareOutputNames(nullptr, column_names);
+		auto match = std::find_if(prepared.begin(), prepared.end(),
+		                          [&](const string &name) { return StringUtil::CIEquals(name, parsed.first); });
+		if (match != prepared.end()) {
+			const auto &physical = column_names[match - prepared.begin()];
+			return physical == parsed.first
+			           ? partition_cols
+			           : vector<string> {RefreshMetadata::SerializeWindowColumn(physical, parsed.second)};
+		}
+		if (std::find(column_names.begin(), column_names.end(), parsed.first) != column_names.end()) {
+			return partition_cols;
+		}
+		return {};
 	}
 	// Preserve the existing single-key change-feed path when a quoted
 	// identifier adds a second common key. Filtering by the previously

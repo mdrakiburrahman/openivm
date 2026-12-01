@@ -2419,3 +2419,40 @@ SELECT (SELECT count(*) FROM ((FROM exists_key_mv EXCEPT ALL FROM exists_key_exp
                               UNION ALL (FROM not_exists_key_expected EXCEPT ALL FROM not_exists_key_mv)));
 ----
 0	0	0
+
+# A narrowing TRY_CAST can merge distinct partitions with a NULL output key.
+statement ok
+CREATE TABLE try_scope_src (id INT, g INT, v INT);
+CREATE TABLE try_scope_dim (g INT, w INT);
+INSERT INTO try_scope_src VALUES (1,200,7),(2,200,8),(3,21,5),(4,300,9);
+INSERT INTO try_scope_dim VALUES (200,1),(21,5),(300,2);
+CREATE VIEW try_scope_expected AS
+    SELECT t.id, TRY_CAST(t.g AS TINYINT) AS g8, t.v, d.w, sum(t.v) OVER (PARTITION BY t.g ORDER BY t.id) AS s
+    FROM try_scope_src t JOIN try_scope_dim d ON t.g=d.g;
+CREATE MATERIALIZED VIEW try_scope_mv AS
+    SELECT t.id, TRY_CAST(t.g AS TINYINT) AS g8, t.v, d.w, sum(t.v) OVER (PARTITION BY t.g ORDER BY t.id) AS s
+    FROM try_scope_src t JOIN try_scope_dim d ON t.g=d.g;
+
+statement ok
+INSERT INTO try_scope_src VALUES (5,200,10),(6,21,12);
+UPDATE try_scope_src SET v=30 WHERE id IN (1,5);
+DELETE FROM try_scope_src WHERE id=5;
+
+query I
+SELECT bool_or(contains(sql, 'openivm_window_current'))
+FROM openivm_compile_with_facts('try_scope_mv', '{"target_dialect":"duckdb","compile_only":true}')
+WHERE stmt_kind = 'data';
+----
+true
+
+statement ok
+PRAGMA refresh('try_scope_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM try_scope_mv EXCEPT ALL FROM try_scope_expected)
+    UNION ALL
+    (FROM try_scope_expected EXCEPT ALL FROM try_scope_mv)
+);
+----
+0

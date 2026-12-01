@@ -39,6 +39,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/planner/bind_context.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -452,6 +453,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Plan the raw SELECT query separately for IVM plan rewrite + LPTS conversion
 	vector<string> output_names;
 	vector<LogicalType> output_types;
+	vector<string> original_output_names;
+	vector<LogicalType> original_output_types;
 	unique_ptr<AstNode> initial_load_ast;
 	idx_t visible_output_count = DConstants::INVALID_INDEX;
 	string group_recompute_affected_query;
@@ -478,6 +481,12 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    HasQueryDependentBinding(*select_statement.node, *select_plan, *select_planner.binder,
 		                             select_planner.properties.always_require_rebind);
 		auto select_output_names = IdentifiersToStrings(select_planner.names);
+		if (target_is_ducklake) {
+			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
+			original_output_names = IdentifiersToStrings(
+			    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
+			original_output_types = select_planner.types;
+		}
 		visible_output_count = select_output_names.size();
 		add_create_profile_step("create_compile_select_plan", select_parse_plan_start);
 
@@ -1175,6 +1184,15 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		                    "initial data table: %s\n",
 		                    view_query.c_str());
 	}
+	if (ducklake_window_partition && top_k_suffix.size() > top_k_order_suffix.size()) {
+		// The original SQL retains the bound. A refill can come from an unchanged partition.
+		view_model.window_requires_result_diff = true;
+		stored_query_retains_top_k = true;
+		OPENIVM_DEBUG_PRINT("[CREATE MV] Diffing DuckLake window results for a stored outer LIMIT\n");
+	}
+	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
+	const auto &physical_output_names = ducklake_original_window ? original_output_names : output_names;
+	const auto &physical_output_types = ducklake_original_window ? original_output_types : output_types;
 	add_create_profile_step("create_compile_classification", classification_start, model_profile_detail);
 
 	DebugPrintDeltaViewModel(view_model, analysis, aggregate_columns.size());
@@ -1752,8 +1770,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			initial_query = SqlUtils::ReplaceTableReferences(meta.selected_view_sql, "openivm_distinct_selected",
 			                                                 get_aux_state_target(meta.SelectionTable()));
 		}
-		if (target_is_ducklake && !lpts_fallback) {
-			initial_query = DuckLakeInitialLoadQuery(std::move(initial_query), output_names, output_types);
+		if (target_is_ducklake && (!lpts_fallback || ducklake_original_window)) {
+			initial_query =
+			    DuckLakeInitialLoadQuery(std::move(initial_query), physical_output_names, physical_output_types);
 		}
 		ddl.push_back("create table " + initial_load_target + " as " + initial_query);
 	}
@@ -1852,11 +1871,11 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(PublishedViewName(view_name)));
 		vector<string> visible_columns;
 		vector<LogicalType> visible_types;
-		for (idx_t index = 0; index < output_names.size(); index++) {
-			auto &name = output_names[index];
+		for (idx_t index = 0; index < physical_output_names.size(); index++) {
+			auto &name = physical_output_names[index];
 			if (!IncrementalTableNames::IsInternalColumn(name)) {
 				visible_columns.push_back(name);
-				visible_types.push_back(output_types[index]);
+				visible_types.push_back(physical_output_types[index]);
 			}
 		}
 		visible_columns.push_back(openivm::PUBLISHED_ORDINAL_COL);
