@@ -147,10 +147,16 @@ m_union_join	false	true
 m_union_mat	true	false
 m_union_repeat	true	false
 
-query I
-SELECT COUNT(*)
-FROM openivm_compile_with_facts('m_don', '{"compile_only":true,"target_dialect":"spark"}')
-WHERE contains(lower(sql), 'try(') OR contains(lower(sql), 'openivm_internal_value_key')
-   OR contains(lower(sql), 'list_transform') OR contains(lower(sql), 'unnest(range');
+foreach dialect duckdb spark
+
+query III
+SELECT COUNT(*) FILTER (WHERE contains(lower(sql), 'try(') OR contains(lower(sql), 'openivm_internal_value_key')
+                          OR contains(lower(sql), 'list_transform') OR contains(lower(sql), 'unnest(range')),
+       COUNT(*) FILTER (WHERE contains(lower(sql), 'openivm_current_')) > 0,
+       COUNT(*) FILTER (WHERE starts_with(lower(sql), 'insert into') AND contains(lower(sql), 'openivm_delta___openivm_mv_')) > 0
+FROM openivm_compile_with_facts('m_don',
+    '{"compile_only":true,"target_dialect":"{dialect}","force_view_delta_cascade":true}');
 ----
-0
+0	true	true
+
+endloop

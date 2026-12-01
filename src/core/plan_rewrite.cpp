@@ -1630,6 +1630,9 @@ static ColumnBinding AddScopePresence(Binder &binder, unique_ptr<LogicalOperator
 
 static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
                                     bool has_aggregate) {
+	// DISTINCT is rewritten before this pass. A projection key pushed through
+	// its counting aggregate would reference a column absent from the group.
+	has_aggregate = has_aggregate || SpineAggregate(FindAggregateOutputSpine(plan.get()));
 	auto outer_join = FindFirstOuterJoinBindings(plan.get(), has_aggregate);
 	if (!outer_join.found) {
 		return;

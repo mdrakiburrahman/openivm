@@ -1293,12 +1293,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// Excluded:
 	//   - source_has_full_outer — handled by BuildFullOuterAffectedGroupRefresh
 	//     with its own semantics.
-	//   - AGGREGATE_HAVING — CompileGroupRecompute substitutes delta-only
-	//     scans into the view query and applies HAVING to partial aggregates
-	//     (e.g. filters SUM(delta) > 100 instead of SUM(base + delta) > 100),
-	//     missing groups whose full sum crosses the threshold via the delta.
-	//     AGGREGATE_HAVING also stores hidden helper columns (openivm_count_star)
-	//     in <mv>__ivm_data that the bare view_query_sql does not project.
+	//   - AGGREGATE_HAVING — an outer-join path below discovers additional
+	//     NULL-extended keys before publishing changed groups.
 	// Compile-only callers receive the refresh SQL template and re-run it against their own deltas,
 	// so every source counts as active even when its local delta is empty.
 	auto group_recompute_sources = fast_paths.active_delta_table_names;
@@ -1308,6 +1304,60 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto build_group_recompute_specs = [&]() {
 		return BuildGroupRecomputeDeltaSpecs(metadata, view_name, con, group_recompute_sources, view_catalog_name,
 		                                     view_schema_name, attached_db_catalog_name, attached_db_schema_name);
+	};
+	auto compile_group_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
+	                                   const string &affected_query, bool emit_cascade,
+	                                   const GroupRecomputeOutputOptions &output = {}) -> string {
+		if (group_recompute_sources.empty() && !active_facts.compile_only) {
+			OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE has no active deltas after filtering\n");
+			return "";
+		}
+		if (affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
+			// Scope even unchanged UNION arms to the keys discovered on the active arms.
+			group_recompute_sources = delta_table_names;
+		}
+		auto delta_specs = build_group_recompute_specs();
+		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
+		bool has_source_deletes =
+		    fast_paths.retracts_on_insert ||
+		    (active_facts.compile_only ? !active_facts.assume_insert_only
+		                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
+		OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE (%zu group cols, %zu sources, affected_mode=%s)\n", keys.size(),
+		                    delta_specs.size(), GroupRecomputeAffectedModeName(affected_mode));
+		return CompileGroupRecompute(*con.context, view_name, view_query_sql, keys, delta_specs,
+		                             internal_catalog_prefix, emit_cascade, affected_mode, affected_query,
+		                             has_source_deletes, active_facts.target_dialect, output);
+	};
+	auto compile_join_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
+	                                  bool indexed = false) {
+		// The join's primary delta cannot name every changed key through a derived input.
+		// Compile the affected variants and skip primary delta production.
+		refresh_plan.refresh_type = RefreshType::GROUP_RECOMPUTE;
+		use_transient_mv_delta = false;
+		// Spark's split statements use the portable snapshot companion below.
+		const bool force_raw_delta =
+		    dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && active_facts.force_view_delta_cascade;
+		emit_cascade_delta_for_recompute = force_raw_delta && active_facts.target_dialect == SqlDialect::DUCKDB;
+		has_downstream |= force_raw_delta;
+		bool scope_publication = !emit_cascade_delta_for_recompute &&
+		                         active_facts.target_dialect == SqlDialect::DUCKDB && !publication_query.empty() &&
+		                         !global_publication && std::all_of(keys.begin(), keys.end(), [&](const string &key) {
+			                         return std::find(publication_columns.begin(), publication_columns.end(), key) !=
+			                                publication_columns.end();
+		                         });
+		GroupRecomputeOutputOptions output;
+		output.indexed = indexed;
+		output.publication_scope = scope_publication ? &retained_publication_scope : nullptr;
+		if (indexed || active_facts.target_dialect == SqlDialect::SPARK) {
+			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
+		}
+		if (active_facts.target_dialect == SqlDialect::SPARK) {
+			output.render_query = [&](const string &query, const vector<string> &names) {
+				return RenderStoredViewQueryForDialect(con, query, names, active_facts.target_dialect,
+				                                       view_time_travel_pins);
+			};
+		}
+		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, output);
 	};
 	AggregateGroupsOutcome aggregate_outcome;
 	vector<GroupRecomputeDeltaSpec> aggregate_recompute_delta_specs;
@@ -1346,12 +1396,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::AGGREGATE_HAVING: {
 		// Without HAVING MERGE every delta shape recomputes the affected groups.
 		bool having_merge = SqlUtils::GetBoolSetting(context, "openivm_having_merge", true);
-		// HAVING data has no match count: an insert into a null-extended side must retract
-		// the NULL-padded rows, so recompute the affected MIN/MAX groups instead (#211).
-		bool having_insert_only =
-		    having_merge && aggregate_insert_only &&
-		    (!source_has_left_join ||
-		     LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names));
+		if (source_has_left_join &&
+		    !LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names)) {
+			bool indexed = index_delta_view_catalog_entry && active_facts.target_dialect == SqlDialect::DUCKDB;
+			auto affected_mode = has_unstripped_having ? GroupRecomputeAffectedMode::CURRENT_DIFF
+			                                           : GroupRecomputeAffectedMode::SOURCE_DELTA;
+			upsert_query = compile_join_recompute(group_cols, affected_mode, indexed);
+			break;
+		}
+		bool having_insert_only = having_merge && aggregate_insert_only;
 		auto options = aggregate_options(!having_merge || has_minmax, having_insert_only);
 		options.use_current_diff_affected_keys = has_unstripped_having;
 		upsert_query = CompileAggregateGroups(view_name, column_names, options);
@@ -1529,29 +1582,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		break;
 	}
 	case RefreshType::SIMPLE_PROJECTION: {
-		if (metadata.HasJoin(view_name) && HasDerivedProjectionJoinInput(view_query_sql, source_has_left_join)) {
-			auto keys = SqlUtils::WithoutMultiplicity(column_names);
-			auto delta_specs = build_group_recompute_specs();
-			ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
-			const bool has_source_deletes =
-			    fast_paths.retracts_on_insert ||
-			    (active_facts.compile_only ? !active_facts.assume_insert_only
-			                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
-			emit_cascade_delta_for_recompute = active_facts.force_view_delta_cascade;
-			upsert_query = CompileGroupRecompute(*con.context, view_name, view_query_sql, keys, delta_specs,
-			                                     internal_catalog_prefix, emit_cascade_delta_for_recompute,
-			                                     GroupRecomputeAffectedMode::SOURCE_DELTA, "", has_source_deletes,
-			                                     active_facts.target_dialect);
-			refresh_plan.skip_projection_key_delta = true;
-			use_transient_mv_delta = false;
-			OPENIVM_DEBUG_PRINT("[UPSERT] Scoping projection refresh through a derived join input for %s\n",
-			                    view_name.c_str());
-			break;
-		}
-		if (!has_full_outer && !has_left_join &&
-		    TryBuildDuckLakeProjectionKeyRefresh(
-		        metadata, con, view_name, delta_table_names, data_table, view_query_sql, view_catalog_name,
-		        view_schema_name, attached_db_catalog_name, attached_db_schema_name, upsert_query, publication_scope)) {
+		bool derived_input =
+		    metadata.HasJoin(view_name) && HasDerivedProjectionJoinInput(view_query_sql, source_has_left_join);
+		if (derived_input || (source_has_left_join && !has_left_join && !has_full_outer &&
+		                      !LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names))) {
+			upsert_query = compile_join_recompute(SqlUtils::WithoutMultiplicity(column_names),
+			                                      GroupRecomputeAffectedMode::SOURCE_DELTA);
+		} else if (!has_full_outer && !has_left_join &&
+		           TryBuildDuckLakeProjectionKeyRefresh(metadata, con, view_name, delta_table_names, data_table,
+		                                                view_query_sql, view_catalog_name, view_schema_name,
+		                                                attached_db_catalog_name, attached_db_schema_name, upsert_query,
+		                                                publication_scope)) {
 			refresh_plan.skip_projection_key_delta = true;
 		} else {
 			upsert_query = CompileProjectionRefresh(
@@ -1876,30 +1917,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		throw InvalidInputException("SEMI_ANTI_RECOMPUTE view '%s' has no aux metadata", view_name);
 	}
 	case RefreshType::GROUP_RECOMPUTE: {
-		if (group_recompute_sources.empty() && !active_facts.compile_only) {
-			upsert_query = "";
-			OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE has no active deltas after filtering\n");
-			break;
-		}
-		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
-		if (affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
-			// Scope even unchanged UNION arms to the keys discovered on the active arms.
-			group_recompute_sources = delta_table_names;
-		}
-		auto delta_specs = build_group_recompute_specs();
-		ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
-		const bool has_source_deletes =
-		    fast_paths.retracts_on_insert ||
-		    (active_facts.compile_only ? !active_facts.assume_insert_only
-		                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
-		upsert_query = CompileGroupRecompute(*con.context, view_name, view_query_sql, group_cols, delta_specs,
-		                                     internal_catalog_prefix, emit_cascade_delta_for_recompute, affected_mode,
-		                                     metadata.GetGroupRecomputeAffectedQuery(view_name), has_source_deletes,
-		                                     active_facts.target_dialect);
-		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: GROUP_RECOMPUTE "
-		                    "(%zu group cols, %zu sources, "
-		                    "affected_mode=%s)\n",
-		                    group_cols.size(), delta_specs.size(), GroupRecomputeAffectedModeName(affected_mode));
+		upsert_query = compile_group_recompute(group_cols, metadata.GetGroupRecomputeAffectedMode(view_name),
+		                                       metadata.GetGroupRecomputeAffectedQuery(view_name),
+		                                       emit_cascade_delta_for_recompute);
 		break;
 	}
 	case RefreshType::TOP_K:
@@ -1976,10 +1996,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	bool split_safe_full_refresh_cascade =
 	    dispatch_refresh_type == RefreshType::FULL_REFRESH && active_facts.target_dialect == SqlDialect::SPARK;
 	auto build_snapshot_companion = [&]() {
-		auto rows = BuildSignedRowLists(column_names);
+		auto dialect = active_facts.target_dialect;
+		auto rows = BuildSignedRowLists(column_names, "", "", dialect);
 		string snapshot = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
-		string user_cols = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names));
-		pre_companion = "CREATE OR REPLACE TEMP TABLE " + snapshot + " AS SELECT * FROM " + data_table + ";\n";
+		auto data_columns = SqlUtils::WithoutMultiplicity(column_names);
+		string user_cols = StringUtil::Join(data_columns, data_columns.size(), ", ",
+		                                    [&](const string &column) { return DialectQuoteIdent(column, dialect); });
+		pre_companion = dialect == SqlDialect::SPARK
+		                    ? BuildRefreshStageSQL(snapshot, "SELECT * FROM " + data_table, dialect)
+		                    : "CREATE OR REPLACE TEMP TABLE " + snapshot + " AS SELECT * FROM " + data_table + ";\n";
 		post_companion = BuildDeltaResetSQL(delta_view_name, delta_ts_filter) + "INSERT INTO " + delta_view_name +
 		                 " (" + rows.columns + ") SELECT " + rows.old_rows + " FROM (SELECT " + user_cols + " FROM " +
 		                 snapshot + " EXCEPT ALL SELECT " + user_cols + " FROM " + data_table +
