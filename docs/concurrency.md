@@ -92,9 +92,11 @@ The daemon reads settings through its own connection, so use `SET GLOBAL` for se
 
 ## Batching statements
 
-DuckDB executes statements in a multi-statement client call in order. A refresh
-sees earlier DDL and DML in the same call. Inside an explicit transaction, it
-sees the caller's snapshot and any writes made by that transaction.
+DuckDB executes statements in a multi-statement client call in order. A native
+refresh that runs in the caller's transaction sees earlier DDL and DML in that
+call, including uncommitted changes. Cross-system refreshes that run on helper
+connections, including DuckLake targets with implicit control metadata, read
+committed changes. Commit source writes before refreshing those views.
 
 ## Side effects of loading OpenIVM
 

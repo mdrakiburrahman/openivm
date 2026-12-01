@@ -233,10 +233,11 @@ other dialects.
   - Materialized views cannot be created inside a PostgreSQL metadata catalog.
   - The view-matching signature columns are not stored in remote metadata catalogs.
 
-- **Refresh after overlapping native writes inside an explicit transaction.** A refresh
-  reports a transaction conflict if another connection committed to a tracked source
-  outside the caller's snapshot and the caller also wrote to that source. This includes
-  writes before the refresh in the same client call. Retry in a fresh transaction.
+- **Refresh after overlapping native writes inside an explicit transaction.** A native
+  refresh that runs in the caller's transaction reports a conflict if another connection
+  committed to a tracked source outside the caller's snapshot and the caller also wrote
+  to that source. This includes writes before the refresh in the same client call. Retry
+  in a fresh transaction.
 
 - **Window functions over DuckLake with non-output partition keys or unsupported lineage
   shapes** fall back to full recompute (`DELETE FROM data; INSERT INTO data SELECT * FROM

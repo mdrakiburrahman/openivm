@@ -17,15 +17,17 @@ waits behind an active mutation and refreshes once it acquires the gate.
 
 ## Snapshot isolation
 
-Autocommit refresh executes through a locked helper connection. Refresh inside an
-explicit transaction compiles metadata through a helper but executes the generated
-program in the caller transaction, so transaction-local DML and MV lifecycle changes
-remain visible and atomic. The mutation gate prevents another tracked writer or
-refresh from changing OpenIVM state while the refresh is active. DuckDB snapshot
-isolation additionally ensures:
+Autocommit refresh executes through a locked helper connection. A native refresh
+with metadata in the view's own catalog can execute its generated program in the
+caller's explicit transaction. Its planning helper reads a copy of the metadata
+visible to the caller, so transaction-local DML and MV lifecycle changes remain
+visible and atomic. Cross-system refreshes that execute on helper connections read
+committed changes. The mutation gate prevents another tracked writer or refresh
+from changing OpenIVM state while the refresh is active. When refresh runs in the
+caller's transaction, DuckDB snapshot isolation ensures:
 
 - The refresh reads a consistent snapshot of base tables and delta tables
-- The refresh sees transaction-local changes made before it acquired its snapshot
+- The refresh sees transaction-local changes made before it runs
 - Non-OpenIVM activity cannot change the refresh's visible snapshot
 
 Autocommit refresh uses the locked helper connection because DuckDB's query-pragma preprocessing ends the caller's
