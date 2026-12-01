@@ -50,6 +50,11 @@ def spark_to_duckdb(sql: str) -> str:
     sql = _lateral_view(sql.replace("`", '"'))
     sql = sql.replace("sequence(", "generate_series(").replace("array()", "[]::BIGINT[]")
     sql = re.sub(r"\.\* EXCEPT \(", ".* EXCLUDE (", sql)
+    sql = re.sub(
+        r'\bstruct\((CAST\([^()]+ AS (?:STRING|FLOAT|DOUBLE)\)) AS ("\w+")\)',
+        r"struct_pack(\2 := \1)",
+        sql,
+    )
     sql = sql.replace("<=>", " IS NOT DISTINCT FROM ")
     return re.sub(r"current_timestamp\(\)", "current_timestamp", sql)
 
@@ -236,6 +241,83 @@ SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
     print("signed_zero_snapshot_companion: ok")
 
 
+def run_nested_zero_snapshot_companion(binary: Path, root: Path) -> None:
+    database = root / "nested_zero_snapshot.db"
+    query = "SELECT a.id, d.payload FROM a LEFT JOIN d ON (CASE WHEN a.id < 0 THEN 0 ELSE a.id END) = d.id"
+    run_duckdb(
+        binary,
+        database,
+        f"""
+SET openivm_disable_daemon = true;
+CREATE SCHEMA ivm_scratch;
+SET openivm_internal_schema = 'ivm_scratch';
+CREATE TABLE a(id INT);
+CREATE TABLE d(id INT, payload STRUCT(v DOUBLE));
+INSERT INTO a VALUES (1), (2), (NULL);
+INSERT INTO d VALUES (1, {{'v':'-0.0'::DOUBLE}});
+CREATE MATERIALIZED VIEW mv AS {query};
+CREATE MATERIALIZED VIEW child AS SELECT id, signbit(payload.v) AS negative FROM mv;
+""",
+    )
+    view_name, view_type = run_duckdb(
+        binary, database, "SELECT view_name, type FROM openivm_views WHERE view_sql_name = 'mv';"
+    ).split(",")
+    child_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'child';")
+    if (view_type, child_type) != ("2", "2"):
+        raise AssertionError(f"Spark nested snapshot views must stay incremental, got types {view_type}, {child_type}")
+    program = compile_program(binary, database, "mv", "spark", {}, force_view_delta_cascade=True)
+    run_duckdb(
+        binary,
+        database,
+        """
+DELETE FROM d WHERE id = 1;
+INSERT INTO d VALUES (1, {'v':'0.0'::DOUBLE}), (3, {'v':5.0});
+UPDATE d SET payload = {'v':6.0} WHERE id = 3;
+DELETE FROM d WHERE id = 3;
+""",
+    )
+    deltas = {"raw_delta": "openivm_delta_", "visible_delta": "openivm_delta_openivm_visible_"}
+    for sql in program:
+        translated = spark_to_duckdb(sql)
+        target = re.match(r"\s*INSERT INTO\s+([^\s(]+)", translated, re.IGNORECASE)
+        for captured, prefix in deltas.items():
+            name = prefix + view_name
+            if target and target.group(1).replace('"', "").endswith("." + name):
+                translated += f"""
+CREATE TABLE {captured} AS
+SELECT id, payload, signbit(payload.v), openivm_multiplicity FROM ivm_scratch."{name}";
+"""
+        # A separate connection for each statement exercises persistent Spark stages.
+        run_duckdb(binary, database, translated)
+    comparisons = [
+        ("visible", "expected"),
+        ("backing", "expected"),
+        ("raw_delta", "signed"),
+        ("visible_delta", "signed"),
+    ]
+    differences = ",\n".join(
+        f"(SELECT count(*) FROM (FROM {left} EXCEPT ALL FROM {right}))"
+        for actual, expected in comparisons
+        for left, right in [(actual, expected), (expected, actual)]
+    )
+    mismatches = run_duckdb(
+        binary,
+        database,
+        f"""
+WITH visible AS (SELECT id, payload, signbit(payload.v) FROM mv),
+backing AS (SELECT id, payload, signbit(payload.v) FROM ivm_scratch."openivm_data_{view_name}"),
+expected AS (SELECT id, payload, signbit(payload.v) FROM ({query})),
+signed AS (VALUES (1, {{'v':'-0.0'::DOUBLE}}, true, -1), (1, {{'v':'0.0'::DOUBLE}}, false, 1))
+SELECT {differences};
+""",
+    )
+    if mismatches != "0,0,0,0,0,0,0,0":
+        raise AssertionError(
+            f"Spark nested snapshot mismatch in visible, backing, raw or published delta: {mismatches}"
+        )
+    print("nested_zero_snapshot_companion: ok")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_spark_compiled_programs.py /path/to/duckdb")
@@ -249,6 +331,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="openivm_spark_compiled_") as temp_dir:
         root = Path(temp_dir)
         run_signed_zero_snapshot_companion(binary, root)
+        run_nested_zero_snapshot_companion(binary, root)
         # The unchanged dimension is joined once above the shared delta of (a JOIN b).
         run_scenario(
             binary,
