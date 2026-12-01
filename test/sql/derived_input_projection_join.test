@@ -363,6 +363,58 @@ SELECT repr FROM m_distinct_case;
 ----
 61
 
+# A native consumer of the raw delta must see both signs of a SQL-equal replacement.
+statement ok
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE raw_keys(k INT);
+CREATE TABLE raw_values(k INT, v DOUBLE);
+INSERT INTO raw_keys VALUES (1), (1), (2);
+INSERT INTO raw_values VALUES (1, '-0.0'::DOUBLE);
+CREATE VIEW q_raw_parent AS
+SELECT r.v FROM (SELECT DISTINCT k FROM raw_keys) d JOIN raw_values r USING (k);
+CREATE MATERIALIZED VIEW m_raw_parent AS SELECT * FROM q_raw_parent;
+CREATE MATERIALIZED VIEW m_raw_child AS SELECT signbit(v) AS neg
+FROM openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7261775f706172656e74_;
+
+foreach mode incremental full
+
+statement ok
+INSERT INTO raw_values VALUES (3, '-0.0'::DOUBLE), (4, 2.0);
+UPDATE raw_values SET v=4.0 WHERE k=3;
+DELETE FROM raw_values WHERE k IN (1,3,4);
+INSERT INTO raw_values VALUES (1, (CASE WHEN '{mode}' = 'full' THEN '-0.0' ELSE '0.0' END)::DOUBLE);
+SET openivm_refresh_mode = '{mode}';
+PRAGMA refresh('m_raw_parent');
+RESET openivm_refresh_mode;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT signbit(v) FROM m_raw_parent EXCEPT ALL SELECT signbit(v) FROM q_raw_parent)),
+       (SELECT count(*) FROM (SELECT signbit(v) FROM q_raw_parent EXCEPT ALL SELECT signbit(v) FROM m_raw_parent));
+----
+0	0
+
+query II
+SELECT signbit(v) = ('{mode}' = 'incremental'), openivm_multiplicity
+FROM openivm_delta___openivm_mv_6d656d6f7279_6d61696e_6d5f7261775f706172656e74_
+ORDER BY openivm_multiplicity;
+----
+true	-1
+false	1
+
+statement ok
+PRAGMA refresh('m_raw_child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM m_raw_child EXCEPT ALL SELECT signbit(v) FROM q_raw_parent)),
+       (SELECT count(*) FROM (SELECT signbit(v) FROM q_raw_parent EXCEPT ALL FROM m_raw_child));
+----
+0	0
+
+endloop
+
+statement ok
+RESET openivm_cascade_refresh;
+
 # Derived join maintenance uses its own table even when native publication sharing is enabled.
 statement ok
 SET openivm_shared_native_publication = true;
@@ -506,3 +558,19 @@ SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name =
 1	false
 
 endloop
+
+# An idle legacy MV can migrate without writing to a source table.
+statement ok
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+SET openivm_skip_empty_deltas = false;
+PRAGMA refresh('m_shared_scope');
+RESET openivm_skip_empty_deltas;
+
+query III
+SELECT (SELECT count(*) FROM (FROM m_shared_scope EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM m_shared_scope)),
+       (SELECT count(*) FROM openivm_compile_with_facts('m_shared_scope',
+           '{"target_dialect":"spark","compile_only":true}')) > 0;
+----
+0	0	true

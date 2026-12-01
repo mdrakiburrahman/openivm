@@ -163,4 +163,4 @@ Publication stores a second copy of the visible output. Where the maintenance de
 
 On native DuckDB, `SET openivm_shared_native_publication = true` lets newly created unordered projection MVs with local metadata share their physical storage. An eligible projection has no outer join or hidden maintenance columns. Consumers keep reading the publication table and its signed delta. The setting is off by default and applies at creation. Reopening retains the chosen layout, and replacement uses the regular publication path while retaining downstream deltas.
 
-Projections that need scoped recompute through derived joins use separate maintenance storage. An older shared view with this shape separates that storage on its first DuckDB refresh. That refresh also enables Spark compilation for the view.
+Projections that need scoped recompute through derived joins use separate maintenance storage. DuckDB separates the storage of an older shared view when it runs a refresh, enabling Spark compilation for the view. If the view has no pending changes, set `openivm_skip_empty_deltas = false` before `PRAGMA refresh` and restore your previous setting afterward.

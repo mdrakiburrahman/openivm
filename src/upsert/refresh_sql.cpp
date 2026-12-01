@@ -1487,11 +1487,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Compile the affected variants and skip primary delta production.
 		refresh_plan.refresh_type = RefreshType::GROUP_RECOMPUTE;
 		use_transient_mv_delta = false;
-		// Spark's split statements use the portable snapshot companion below.
-		const bool force_raw_delta =
-		    dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && active_facts.force_view_delta_cascade;
-		emit_cascade_delta_for_recompute = force_raw_delta && active_facts.target_dialect == SqlDialect::DUCKDB;
-		has_downstream |= force_raw_delta;
+		// Emit both affected row images for native raw consumers. A set difference would
+		// cancel SQL-equal values that a downstream expression can distinguish.
+		const bool projection = dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION;
+		has_downstream |= projection && active_facts.force_view_delta_cascade;
+		emit_cascade_delta_for_recompute =
+		    projection && has_downstream && active_facts.target_dialect == SqlDialect::DUCKDB;
 		bool scope_publication = !emit_cascade_delta_for_recompute &&
 		                         active_facts.target_dialect == SqlDialect::DUCKDB && !publication_query.empty() &&
 		                         !global_publication && std::all_of(keys.begin(), keys.end(), [&](const string &key) {
@@ -2179,7 +2180,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	    aggregate_outcome.handled_cascade_delta || emit_cascade_delta_for_recompute;
 	bool split_safe_full_refresh_cascade =
 	    dispatch_refresh_type == RefreshType::FULL_REFRESH && active_facts.target_dialect == SqlDialect::SPARK;
-	bool split_safe_snapshot_cascade = false;
+	bool snapshot_cascade_is_netted = false;
 	auto build_snapshot_companion = [&]() {
 		auto dialect = active_facts.target_dialect;
 		auto rows = BuildSignedRowLists(column_names, "", "", dialect);
@@ -2214,8 +2215,26 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				user_cols = StringUtil::Join(encoded, ", ");
 				decoded_cols = StringUtil::Join(decoded, ", ");
 			}
-			split_safe_snapshot_cascade = true;
+		} else if (dialect == SqlDialect::DUCKDB) {
+			const auto collation = Settings::Get<DefaultCollationSetting>(context);
+			for (idx_t i = 0; i < column_names.size(); i++) {
+				const auto &name = column_names[i];
+				if (name == openivm::MULTIPLICITY_COL) {
+					continue;
+				}
+				const auto type = collated_data_types.find(name);
+				auto witness = SqlUtils::ValueIdentitySQL(
+				    SqlUtils::QuoteIdentifier(name), type == collated_data_types.end() ? column_types[i] : type->second,
+				    collation);
+				if (!witness.empty()) {
+					if (decoded_cols.empty()) {
+						decoded_cols = user_cols;
+					}
+					user_cols += ", " + witness;
+				}
+			}
 		}
+		snapshot_cascade_is_netted = true;
 		auto difference = [&](const string &positive, const string &negative) {
 			string query = "(SELECT " + user_cols + " FROM " + positive + " EXCEPT ALL SELECT " + user_cols + " FROM " +
 			               negative + ")";
@@ -2432,9 +2451,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	}
 	if (has_downstream) {
-		// The Spark snapshot difference is already netted and keeps floating representations.
+		// The snapshot difference already nets rows by their value identity.
 		if (skip_empty_enabled && !recompute_handles_own_cascade_delta && !split_safe_full_refresh_cascade &&
-		    !split_safe_snapshot_cascade) {
+		    !snapshot_cascade_is_netted) {
 			compact_delta_view_query =
 			    BuildCompactDeltaViewSQL(view_name, delta_view_name, column_names, delta_ts_filter);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compact delta-view query:\n%s\n", compact_delta_view_query.c_str());
