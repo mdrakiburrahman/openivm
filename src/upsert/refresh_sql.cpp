@@ -1,4 +1,5 @@
 #include "core/published_view.hpp"
+#include "core/parser_plan_helpers.hpp"
 #include "core/parser_sql_extractors.hpp"
 #include "upsert/refresh_internal.hpp"
 
@@ -684,6 +685,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string data_table_bare = IncrementalTableNames::DataTableName(view_name);
 	string data_table = internal_catalog_prefix + SqlUtils::QuoteIdentifier(data_table_bare);
 	RefreshType view_query_type = metadata.GetViewType(view_name);
+	const bool needs_group_key_collation =
+	    active_facts.target_dialect == SqlDialect::DUCKDB &&
+	    SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation) &&
+	    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::AGGREGATE_HAVING ||
+	     view_query_type == RefreshType::DISTINCT_INCREMENTAL || view_query_type == RefreshType::GROUP_RECOMPUTE);
 	OPENIVM_DEBUG_PRINT("[UPSERT] Looking up delta view '%s' in catalog '%s.%s'\n",
 	                    SqlUtils::DeltaName(view_name).c_str(), view_catalog_name.c_str(), view_schema_name.c_str());
 	optional_ptr<TableCatalogEntry> delta_view_catalog_entry;
@@ -706,7 +712,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Delta DDL round-trips types through DESCRIBE, which omits explicit collations.
 		// Window diffs and projection deletes compare the stored data columns.
 		if (target_is_native && active_facts.target_dialect == SqlDialect::DUCKDB &&
-		    (view_query_type == RefreshType::WINDOW_PARTITION ||
+		    (needs_group_key_collation || view_query_type == RefreshType::WINDOW_PARTITION ||
 		     (view_query_type == RefreshType::SIMPLE_PROJECTION &&
 		      Settings::Get<DefaultCollationSetting>(context).empty()))) {
 			const auto &entry = Catalog::GetEntry<TableCatalogEntry>(
@@ -1222,8 +1228,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
 			                                Identifier(SqlUtils::DeltaName(view_name))));
 			read_delta_columns(entry);
-			if (target_is_ducklake && view_query_type == RefreshType::WINDOW_PARTITION &&
-			    active_facts.target_dialect == SqlDialect::DUCKDB) {
+			if (target_is_ducklake && active_facts.target_dialect == SqlDialect::DUCKDB &&
+			    (view_query_type == RefreshType::WINDOW_PARTITION ||
+			     (needs_group_key_collation &&
+			      std::any_of(column_types.begin(), column_types.end(),
+			                  [](const LogicalType &type) { return type.id() == LogicalTypeId::VARCHAR; })))) {
 				// DuckLake strips collations from storage. The public view preserves the bound output types.
 				auto sql_name = metadata.GetViewSQLName(view_name);
 				auto &view = Catalog::GetEntry<ViewCatalogEntry>(
@@ -2113,6 +2122,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			try {
 				auto lpts_start = profile_now();
 				SqlDialect dialect = active_facts.target_dialect;
+				if (needs_group_key_collation) {
+					PreserveBinaryCollationsForSerialization(*plan);
+				}
 				auto ast = LogicalPlanToAst(con_ctx, plan, dialect,
 				                            dialect == SqlDialect::DUCKDB ? SnapshotResolver()
 				                                                          : view_time_travel_pins.Resolver(),
