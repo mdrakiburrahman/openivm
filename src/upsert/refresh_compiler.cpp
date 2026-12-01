@@ -1229,7 +1229,8 @@ static string BuildAffectedGroupRecomputeSQL(const string &view_name, const stri
 	const vector<string> no_keys;
 	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_subquery, "openivm_tgt", "AS openivm_tgt",
 	                                  "openivm_aff", match, match, affected_temp, output.indexed ? keys : no_keys,
-	                                  recompute_temp, output.publication_scope, output.data_columns, dialect);
+	                                  recompute_temp, output.publication_scope, output.data_columns, dialect,
+	                                  output.data_column_types);
 }
 
 // Columns whose equal values can differ in representation (-0.0 and 0.0), so the current diff

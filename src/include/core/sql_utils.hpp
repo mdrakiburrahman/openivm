@@ -152,6 +152,9 @@ public:
 	// keys first. Matched rows are updated in the target's storage order (see the definition).
 	static string BuildKeyedUpsertSQL(const string &data_table, const string &source, const vector<string> &keys,
 	                                  const vector<string> &columns, SqlDialect dialect = SqlDialect::DUCKDB);
+	static string BuildRecomputedKeySignFixupSQL(const string &data_table, const string &source,
+	                                             const vector<string> &keys, const vector<string> &columns,
+	                                             const vector<LogicalType> &column_types);
 	static string ReplaceAllOccurrences(string haystack, const string &needle, const string &replacement);
 	// Trim whitespace and one trailing ';' so the statement can be embedded as a subquery.
 	static string StripTrailingSemicolon(string sql);

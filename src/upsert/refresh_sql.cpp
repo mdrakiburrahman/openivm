@@ -1351,6 +1351,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (indexed || active_facts.target_dialect == SqlDialect::SPARK) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 		}
+		if (indexed && std::any_of(column_types.begin(), column_types.end(),
+		                           [](const LogicalType &type) { return type.IsFloating(); })) {
+			for (idx_t i = 0; i < column_names.size(); i++) {
+				if (column_names[i] != openivm::MULTIPLICITY_COL) {
+					output.data_column_types.push_back(column_types[i]);
+				}
+			}
+		}
 		if (active_facts.target_dialect == SqlDialect::SPARK) {
 			output.render_query = [&](const string &query, const vector<string> &names) {
 				return RenderStoredViewQueryForDialect(con, query, names, active_facts.target_dialect,
