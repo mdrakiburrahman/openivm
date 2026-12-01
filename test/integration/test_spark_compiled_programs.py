@@ -58,10 +58,14 @@ def is_delta_statement(sql: str) -> bool:
     return sql.lstrip().startswith("WITH") and re.search(r"\bt0_", sql) is not None and "INSERT INTO" in sql
 
 
-def compile_program(binary: Path, database: Path, view: str, dialect: str, shapes: dict) -> list:
+def compile_program(
+    binary: Path, database: Path, view: str, dialect: str, shapes: dict, force_view_delta_cascade: bool = False
+) -> list:
     facts = {"target_dialect": dialect, "compile_only": True}
     if shapes:
         facts["delta_shape"] = shapes
+    if force_view_delta_cascade:
+        facts["force_view_delta_cascade"] = True
     facts_json = json.dumps(facts).replace("'", "''")
     output = run_duckdb(
         binary,
@@ -169,6 +173,69 @@ def base_scans(table: str) -> str:
     return rf"(?i)from\s+`[^`]+`\.`main`\.`{table}`"
 
 
+def run_signed_zero_snapshot_companion(binary: Path, root: Path) -> None:
+    database = root / "signed_zero_snapshot.db"
+    query = "SELECT a.id, d.v, d.w FROM a LEFT JOIN d ON a.id % 7 = d.id"
+    run_duckdb(
+        binary,
+        database,
+        f"""
+SET openivm_disable_daemon = true;
+CREATE TABLE a(id INT);
+CREATE TABLE d(id INT, v DOUBLE, w FLOAT);
+INSERT INTO a VALUES (1), (2), (NULL);
+INSERT INTO d VALUES (1, '-0.0'::DOUBLE, '0.0'::FLOAT), (2, NULL, 42.5);
+CREATE MATERIALIZED VIEW mv AS {query};
+""",
+    )
+    raw_table, view_type = run_duckdb(
+        binary, database, "SELECT 'openivm_delta_' || view_name, type FROM openivm_views;"
+    ).split(",")
+    if view_type != "2":
+        raise AssertionError(f"Spark snapshot companion projection must stay incremental, got type {view_type}")
+    program = compile_program(binary, database, "mv", "spark", {}, force_view_delta_cascade=True)
+    if re.search(r"create( or replace)? temp(orary)? table|::integer", "\n".join(program), re.IGNORECASE):
+        raise AssertionError("Spark snapshot companion must use split-safe SQL")
+    delta_writes = [
+        i for i, sql in enumerate(program) if sql.lstrip().lower().startswith("insert into") and raw_table in sql
+    ]
+    if not delta_writes:
+        raise AssertionError("Spark snapshot companion did not produce the raw delta")
+    program.insert(delta_writes[-1] + 1, f"CREATE TABLE emitted AS SELECT * FROM {raw_table};")
+    run_duckdb(
+        binary,
+        database,
+        """
+INSERT INTO d VALUES (3, 10.0, 20.0);
+DELETE FROM d WHERE id = 1;
+UPDATE d SET v = 11.0 WHERE id = 3;
+INSERT INTO d VALUES (1, '0.0'::DOUBLE, '-0.0'::FLOAT);
+DELETE FROM d WHERE id = 3;
+""",
+    )
+    run_duckdb(binary, database, "\n".join(spark_to_duckdb(sql) for sql in program))
+    mismatches = run_duckdb(
+        binary,
+        database,
+        f"""
+WITH actual AS (SELECT id, v, w, signbit(v), signbit(w) FROM mv),
+expected AS (SELECT id, v, w, signbit(v), signbit(w) FROM ({query})),
+actual_delta AS (SELECT id, v, w, signbit(v), signbit(w), openivm_multiplicity FROM emitted),
+expected_delta AS (
+    SELECT 1, '-0.0'::DOUBLE, '0.0'::FLOAT, true, false, -1
+    UNION ALL SELECT 1, '0.0'::DOUBLE, '-0.0'::FLOAT, false, true, 1
+)
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual)),
+       (SELECT count(*) FROM (FROM actual_delta EXCEPT ALL FROM expected_delta)),
+       (SELECT count(*) FROM (FROM expected_delta EXCEPT ALL FROM actual_delta));
+""",
+    )
+    if mismatches != "0,0,0,0":
+        raise AssertionError(f"Spark snapshot companion differs in visible rows or signed raw delta: {mismatches}")
+    print("signed_zero_snapshot_companion: ok")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_spark_compiled_programs.py /path/to/duckdb")
@@ -181,6 +248,7 @@ def main():
     small = {t: 40 for t in "abcu"}
     with tempfile.TemporaryDirectory(prefix="openivm_spark_compiled_") as temp_dir:
         root = Path(temp_dir)
+        run_signed_zero_snapshot_companion(binary, root)
         # The unchanged dimension is joined once above the shared delta of (a JOIN b).
         run_scenario(
             binary,

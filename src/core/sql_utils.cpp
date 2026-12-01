@@ -10,6 +10,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -54,15 +55,93 @@ string SqlUtils::FloatingRepresentativeSQL(const string &value, const string &ne
 	       " END";
 }
 
+static string SparkFloatingValue(const string &value, const LogicalType &type, bool decode, idx_t depth) {
+	if (type.IsFloating()) {
+		auto target_type = decode ? (type.id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE") : "STRING";
+		return "CAST(" + value + " AS " + target_type + ")";
+	}
+	if (type.id() == LogicalTypeId::STRUCT) {
+		vector<string> fields;
+		bool changed = false;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			auto name = DialectQuoteIdent(field.first.GetIdentifierName(), SqlDialect::SPARK);
+			auto access = value + "." + name;
+			auto converted = SparkFloatingValue(access, field.second, decode, depth);
+			changed = changed || converted != access;
+			fields.push_back(converted + " AS " + name);
+		}
+		if (changed) {
+			return "CASE WHEN " + value + " IS NULL THEN NULL ELSE struct(" + StringUtil::Join(fields, ", ") + ") END";
+		}
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		const auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_element_" + to_string(depth);
+		auto converted = SparkFloatingValue(element, child_type, decode, depth + 1);
+		if (converted != element) {
+			return "transform(" + value + ", " + element + " -> " + converted + ")";
+		}
+	}
+	return value;
+}
+
+string SqlUtils::SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode) {
+	return SparkFloatingValue(value, type, decode, 0);
+}
+
 string SqlUtils::ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation) {
 	if (type.IsFloating()) {
 		return NegativeZeroSQL(value);
 	}
-	if (type.id() == LogicalTypeId::VARCHAR &&
-	    (!StringType::GetCollation(type).empty() || !default_collation.empty())) {
+	if (IsCollatedString(type, default_collation)) {
 		return "unhex(hex(" + value + "))";
 	}
 	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
+}
+
+string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+                                       const string &default_collation) {
+	if (type.IsFloating()) {
+		return NegativeZeroSQL(value, dialect);
+	}
+	if (dialect != SqlDialect::DUCKDB) {
+		return "";
+	}
+	if (IsCollatedString(type, default_collation)) {
+		// Byte comparison, without copying the string. Only for comparisons: the type stays VARCHAR.
+		return "(" + value + ") COLLATE \"binary\"";
+	}
+	if (ContainsCollatedString(type, default_collation)) {
+		return RowIdentity {default_collation, dialect}.KeySQL(value, type);
+	}
+	if (type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).IsFloating()) {
+		// Among SQL-equal lists only the signs of zeros differ.
+		return "list_transform(" + value + ", lambda openivm_element: signbit(openivm_element))";
+	}
+	if (IsTextIdentityType(type)) {
+		return "CAST(" + value + " AS VARCHAR)";
+	}
+	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
+}
+
+bool SqlUtils::IsTextIdentityType(const LogicalType &type) {
+	// Among SQL-equal values, the text form still shows interval components and the
+	// signs of nested floating zeros. A VARIANT keeps the serialized value key.
+	return !type.IsFloating() && EqualityCanHideValueIdentity(type) &&
+	       !TypeVisitor::Contains(type, [](const LogicalType &child) { return child.id() == LogicalTypeId::VARIANT; });
+}
+
+bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
+	return type.id() == LogicalTypeId::VARCHAR &&
+	       (!StringType::GetCollation(type).empty() || !default_collation.empty());
+}
+
+void SqlUtils::CopyDefaultCollation(ClientContext &from, ClientContext &to) {
+	auto collation = Settings::Get<DefaultCollationSetting>(from);
+	if (collation != Settings::Get<DefaultCollationSetting>(to)) {
+		Settings::Set<DefaultCollationSetting>(to, SetScope::SESSION, Value(std::move(collation)));
+	}
 }
 
 bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {

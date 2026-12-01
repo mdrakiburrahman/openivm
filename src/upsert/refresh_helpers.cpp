@@ -2,6 +2,7 @@
 #include "duckdb/main/database_manager.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/compiled_sql_archive.hpp"
 #include "core/metadata_json.hpp"
 #include "core/published_view.hpp"
 #include "core/openivm_debug.hpp"
@@ -485,10 +486,20 @@ static string BuildAffectedSourceRefreshSQL(const string &data_table, const stri
 	       ";\n";
 }
 
+string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect) {
+	if (stage.empty() || dialect != SqlDialect::SPARK) {
+		return stage;
+	}
+	// Split statements need a persistent relation in the backing table's namespace.
+	auto parts = SqlUtils::ParseQualifiedIdentifier(data_table);
+	parts.back() = NewCompilationId(SqlUtils::LastIdentifierPart(stage));
+	return StringUtil::Join(parts, parts.size(), ".",
+	                        [&](const string &name) { return DialectQuoteIdent(name, dialect); });
+}
+
 string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect) {
-	// Compiled Spark statements may execute in separate sessions.
-	string create = dialect == SqlDialect::SPARK ? "DROP TABLE IF EXISTS " + table + ";\nCREATE TABLE "
-	                                             : "CREATE OR REPLACE TEMP TABLE ";
+	// Create can fail on a collision without deleting the existing relation.
+	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE OR REPLACE TEMP TABLE ";
 	return create + table + " AS\n" + query + ";\n\n";
 }
 
@@ -496,10 +507,12 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
                                   const string &affected_subquery, const string &target_alias,
                                   const string &recompute_alias, const string &affected_alias,
                                   const string &target_match, const string &recompute_match,
-                                  const string &affected_temp_table, const vector<string> &upsert_keys,
-                                  const string &recompute_temp_table, RefreshPublicationScope *publication_scope,
-                                  const vector<string> &upsert_columns, SqlDialect dialect,
+                                  const string &affected_stage, const vector<string> &upsert_keys,
+                                  const string &recompute_stage, RefreshPublicationScope *publication_scope,
+                                  const vector<string> &upsert_columns, SqlDialect dialect, bool replace_affected_table,
                                   const vector<LogicalType> &upsert_column_types) {
+	auto affected_temp_table = QualifySparkRefreshStage(affected_stage, data_table, dialect);
+	auto recompute_temp_table = QualifySparkRefreshStage(recompute_stage, data_table, dialect);
 	string affected_block = "(\n" + affected_subquery + "\n)";
 	string affected_source = affected_temp_table.empty() ? affected_block : affected_temp_table;
 	string delete_where =
@@ -509,7 +522,9 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 
 	string result;
 	if (!affected_temp_table.empty()) {
-		result += BuildRefreshStageSQL(affected_temp_table, affected_subquery, dialect);
+		result = replace_affected_table || dialect == SqlDialect::SPARK
+		             ? BuildRefreshStageSQL(affected_temp_table, affected_subquery, dialect)
+		             : "CREATE TEMP TABLE " + affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
 	}
 	if (!upsert_keys.empty() && !recompute_temp_table.empty()) {
 		// Upsert form, for data tables carrying a UNIQUE index. Materialize the recomputed rows for
@@ -1528,7 +1543,8 @@ bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_na
 	return true;
 }
 
-string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name, const vector<string> &column_names,
+string CompileProjectionRefresh(ClientContext &context, RefreshMetadata &metadata, SqlDialect dialect,
+                                const string &view_name, const vector<string> &column_names,
                                 const vector<LogicalType> &column_types, const vector<string> &delta_table_names,
                                 const string &data_table, const string &view_query_sql, const string &delta_ts_filter,
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
@@ -1544,15 +1560,16 @@ string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_na
 		if (insert_only && nullable_side_quiet) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n",
 			                    view_name.c_str());
-			return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
+			return CompileProjectionsFilters(context, dialect, view_name, column_names, column_types, delta_ts_filter,
+			                                 catalog_prefix,
 			                                 /*insert_only=*/true, appended_rows);
 		}
 		return BuildLeftJoinProjectionRefresh(metadata, view_name, column_names, delta_table_names, data_table,
 		                                      view_query_sql, delta_ts_filter, catalog_prefix,
 		                                      can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan);
 	}
-	return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
-	                                 skip_proj_delete, appended_rows);
+	return CompileProjectionsFilters(context, dialect, view_name, column_names, column_types, delta_ts_filter,
+	                                 catalog_prefix, skip_proj_delete, appended_rows);
 }
 
 ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name) {
