@@ -1103,7 +1103,9 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		}
 		return refresh_sql;
 	};
-	return program() + recovered_metadata_sql;
+	auto refresh_sql = program();
+	refresh_sql += recovered_metadata_sql;
+	return refresh_sql;
 }
 
 } // namespace duckdb
