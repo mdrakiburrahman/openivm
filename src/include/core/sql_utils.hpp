@@ -206,6 +206,8 @@ struct RowIdentity {
 	vector<LogicalType> types;
 	// The byte-wise key of `value`; empty when equality already compares bytes, as in every other dialect.
 	string KeySQL(const string &value, const LogicalType &type) const;
+	// Use the bound key's collation even when a staging table stores a bare VARCHAR.
+	string CollatedKeySQL(const string &value, const LogicalType &type) const;
 	vector<LogicalType> TypesOf(const vector<string> &names) const;
 	// The GROUP BY / PARTITION BY / row-tuple list of `names`, a collated column replaced by its key.
 	string KeyList(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix = "",

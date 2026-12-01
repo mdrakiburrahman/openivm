@@ -155,6 +155,17 @@ string RowIdentity::KeySQL(const string &value, const LogicalType &type) const {
 	                                           : "openivm_internal_value_key(" + value + ")";
 }
 
+string RowIdentity::CollatedKeySQL(const string &value, const LogicalType &type) const {
+	if (dialect == SqlDialect::DUCKDB && SqlUtils::IsCollatedString(type, "")) {
+		const auto &bound = StringType::GetCollation(type);
+		if (!StringUtil::CIEquals(bound, collation) &&
+		    (!IsByteWiseCollation(bound) || !IsByteWiseCollation(collation))) {
+			return "(" + value + ") COLLATE " + SqlUtils::QuoteIdentifier(bound);
+		}
+	}
+	return value;
+}
+
 vector<LogicalType> RowIdentity::TypesOf(const vector<string> &names) const {
 	vector<LogicalType> result;
 	for (auto &name : names) {

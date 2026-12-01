@@ -1436,6 +1436,38 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		keys = options.group_column_names;
 	}
 
+	vector<pair<string, LogicalType>> collated_keys;
+	if (SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, options.row_identity.collation)) {
+		auto types = options.row_identity.TypesOf(keys);
+		for (idx_t i = 0; i < keys.size(); i++) {
+			if (SqlUtils::IsCollatedString(types[i], "")) {
+				collated_keys.emplace_back(keys[i], types[i]);
+			}
+		}
+	}
+	auto group_key = [&](const string &column, const string &prefix) {
+		auto value = prefix + SqlUtils::QuoteIdentifier(column);
+		auto bound = std::find_if(collated_keys.begin(), collated_keys.end(),
+		                          [&](const auto &entry) { return StringUtil::CIEquals(column, entry.first); });
+		return bound == collated_keys.end() ? value : options.row_identity.CollatedKeySQL(value, bound->second);
+	};
+	auto group_match = [&](const string &left, const string &right) {
+		if (collated_keys.empty()) {
+			return SqlUtils::BuildNullSafeKeyPredicate(keys, left, right);
+		}
+		return StringUtil::Join(keys, keys.size(), " AND ", [&](const string &column) {
+			return group_key(column, left) + " IS NOT DISTINCT FROM " + group_key(column, right);
+		});
+	};
+	const auto group_keys =
+	    StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) { return group_key(column, ""); });
+	const auto projected_keys =
+	    collated_keys.empty() ? group_keys : StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) {
+		    auto quoted = SqlUtils::QuoteIdentifier(column);
+		    auto key = group_key(column, "");
+		    return key == quoted ? quoted : key + " AS " + quoted;
+	    });
+
 	unordered_set<std::string> keys_set(keys.begin(), keys.end());
 	vector<string> aggregates;
 	unordered_map<string, string> aggregate_raw_names;
@@ -1771,11 +1803,10 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			                                         options.row_identity) +
 			       sign_fixup;
 		}
-		string keys_tuple = SqlUtils::JoinQuotedColumns(keys);
-		string match_delete = SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_tgt.");
-		string match_insert = SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_recompute.");
+		string match_delete = group_match("openivm_aff.", "openivm_tgt.");
+		string match_insert = group_match("openivm_aff.", "openivm_recompute.");
 		string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
-		string affected = "select distinct " + keys_tuple + " from " + delta_view + delta_where;
+		string affected = "select distinct " + projected_keys + " from " + delta_view + delta_where;
 		// options.unique_index non-null means the DATA table carries the UNIQUE index that
 		// parser.cpp creates for AGGREGATE_GROUP / AGGREGATE_HAVING views. DuckDB's on-disk unique
 		// index keeps deleted keys for constraint checking within a transaction, so the plain
@@ -1798,7 +1829,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 
 	// CTE: consolidate deltas per group
 	string cte_select_string = "select ";
-	cte_select_string += SqlUtils::JoinQuotedColumns(keys) + ", ";
+	cte_select_string += projected_keys + ", ";
 	for (auto &column : aggregates) {
 		if (quoted_derived_output_expressions.count(column)) {
 			continue;
@@ -1823,13 +1854,13 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		cte_from_string += " WHERE " + delta_ts_filter;
 	}
 	cte_from_string += "\n";
-	string cte_group_by_string = "group by " + SqlUtils::JoinQuotedColumns(keys);
+	string cte_group_by_string = "group by " + group_keys;
 
 	string cte_body = cte_select_string + cte_from_string + cte_group_by_string;
 
 	// MERGE updates existing groups and inserts new groups.
 	// Uses IS NOT DISTINCT FROM for NULL-safe key matching.
-	string on_clause = SqlUtils::BuildNullSafeKeyPredicate(keys, "v.", "d.");
+	string on_clause = group_match("v.", "d.");
 
 	auto &derived_cols = decomp.derived_cols;
 	auto &d_sum_cols = decomp.sum_cols;
