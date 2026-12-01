@@ -3,6 +3,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
+#include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_internal.hpp"
 
@@ -2324,6 +2325,8 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	const bool native = dialect == SqlDialect::DUCKDB;
 	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
 	vector<string> net_columns, group_keys, row_keys, match_keys, identity_filters;
+	string identity_columns;
+	idx_t next_identity_index = 0;
 	for (idx_t index = 0; index < column_names.size(); index++) {
 		if (column_names[index] == mul) {
 			continue;
@@ -2362,8 +2365,13 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		}
 		// Carry the identity of each net tuple, and compare it only on rows that already match it
 		// under SQL equality, so the materialized view is not scanned with the identity function.
-		auto identity_column = SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(identity_filters.size()));
+		string alias;
+		do {
+			alias = "openivm_identity_" + to_string(next_identity_index++);
+		} while (ContainsCI(data_columns, alias));
+		auto identity_column = SqlUtils::QuoteIdentifier(alias);
 		net_columns.push_back(unqualified + " AS " + identity_column);
+		identity_columns += ", d." + identity_column;
 		row_keys.push_back(identity_column);
 		identity_filters.push_back("(" + unqualified + ") IS NOT DISTINCT FROM " + identity_column);
 	}
@@ -2381,10 +2389,6 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
 	// negative net tuples to the MV first so duplicate ranking only touches affected
 	// candidates, not the whole materialized view.
-	string identity_columns;
-	for (idx_t i = 0; i < identity_filters.size(); i++) {
-		identity_columns += ", d." + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
-	}
 	string matches = "  SELECT v.rowid, " + delete_candidate_columns + ", d._net" + identity_columns + "\n  FROM " +
 	                 data_table + " v JOIN openivm_delete_net d ON " + StringUtil::Join(match_keys, " AND ");
 	string candidates = identity_filters.empty()

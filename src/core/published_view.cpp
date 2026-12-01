@@ -5,6 +5,7 @@
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
@@ -172,14 +173,32 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 		OPENIVM_DEBUG_PRINT("[PUBLISH] Appending visible projection delta for %s\n", view_name.c_str());
 		return sql + clear_delta;
 	}
-	auto null_safe_match = [&](const vector<string> &match_columns) {
+	D_ASSERT(columns.size() == column_types.size());
+	case_insensitive_map_t<string> output_collations;
+	if (ducklake && dialect == SqlDialect::DUCKDB) {
+		for (idx_t i = 0; i < columns.size(); i++) {
+			if (SqlUtils::IsCollatedString(column_types[i], "")) {
+				output_collations.emplace(columns[i], StringType::GetCollation(column_types[i]));
+			}
+		}
+	}
+	auto null_safe_match = [&](const vector<string> &match_columns, bool scope_keys) {
 		return StringUtil::Join(match_columns, match_columns.size(), " AND ", [&](const string &column) {
 			auto quoted = quote(column);
-			return "v." + quoted + " IS NOT DISTINCT FROM d." + quoted;
+			auto left = "v." + quoted;
+			auto right = "d." + quoted;
+			auto match = output_collations.find(column);
+			if (match != output_collations.end()) {
+				// Scope by the logical partition collation, then replace the exact physical spelling.
+				auto collate = " COLLATE " + quote(scope_keys ? match->second : "binary");
+				left += collate;
+				right += collate;
+			}
+			return left + " IS NOT DISTINCT FROM " + right;
 		});
 	};
-	string equality = null_safe_match(columns);
-	string scope = null_safe_match(scope_columns);
+	string equality = null_safe_match(columns, false);
+	string scope = null_safe_match(scope_columns, true);
 	string scoped_query = query;
 	string old_query = "SELECT * FROM " + visible;
 	if (!scope.empty()) {
@@ -200,7 +219,6 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
 	// Keep sign-only and spelling-only changes when computing the published delta.
-	D_ASSERT(columns.size() == column_types.size());
 	string group_list = column_list;
 	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
 	for (idx_t index = 0; index < columns.size(); index++) {

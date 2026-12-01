@@ -166,7 +166,8 @@ string BuildRefreshLineageJson(const vector<string> &entries);
 bool BuildWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                     const vector<string> &output_names, RefreshMetadata::WindowPartitionLineage &out,
                                     vector<RefreshMetadata::WindowPartitionLineageOp> *direct_out = nullptr);
-vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const vector<string> &column_names);
+vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const vector<string> &column_names,
+                                   string *proof_spec = nullptr);
 // Retain only keys common to all DISTINCT ON operators when a changed-key scope is proven.
 bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string> &partition_columns,
                                   const vector<string> &output_names,

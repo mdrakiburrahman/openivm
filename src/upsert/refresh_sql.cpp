@@ -16,6 +16,7 @@
 #include "sql_dialect.hpp"
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/enums/catalog_type.hpp"
@@ -1243,6 +1244,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
 			                                Identifier(SqlUtils::DeltaName(view_name))));
 			read_delta_columns(entry);
+			if (target_is_ducklake && view_query_type == RefreshType::WINDOW_PARTITION &&
+			    active_facts.target_dialect == SqlDialect::DUCKDB) {
+				// DuckLake strips collations from storage. The public view preserves the bound output types.
+				auto sql_name = metadata.GetViewSQLName(view_name);
+				auto &view = Catalog::GetEntry<ViewCatalogEntry>(
+				    *con.context, QualifiedName(Identifier(view_catalog_name), Identifier(view_schema_name),
+				                                Identifier(sql_name.empty() ? view_name : sql_name)));
+				view.BindView(*con.context);
+				auto columns = view.GetColumnInfo();
+				for (idx_t i = 0; i < columns->names.size(); i++) {
+					if (SqlUtils::IsCollatedString(columns->types[i], "")) {
+						collated_data_types.emplace(columns->names[i].GetIdentifierName(), columns->types[i]);
+					}
+				}
+			}
 		});
 	}
 	auto it = std::find(column_names.begin(), column_names.end(), string(openivm::TIMESTAMP_COL));
@@ -1259,6 +1275,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			auto match = collated_data_types.find(column_names[i]);
 			if (match != collated_data_types.end()) {
 				column_types[i] = match->second;
+			}
+		}
+		if (target_is_ducklake) {
+			// Publication reads the same uncollated backing columns as refresh.
+			for (idx_t i = 0; i < publication_columns.size(); i++) {
+				auto match = collated_data_types.find(publication_columns[i]);
+				if (match != collated_data_types.end()) {
+					publication_types[i] = match->second;
+				}
 			}
 		}
 	}

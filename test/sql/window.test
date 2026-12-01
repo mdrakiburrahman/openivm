@@ -2432,27 +2432,35 @@ CREATE VIEW try_scope_expected AS
 CREATE MATERIALIZED VIEW try_scope_mv AS
     SELECT t.id, TRY_CAST(t.g AS TINYINT) AS g8, t.v, d.w, sum(t.v) OVER (PARTITION BY t.g ORDER BY t.id) AS s
     FROM try_scope_src t JOIN try_scope_dim d ON t.g=d.g;
+CREATE VIEW try_single_expected AS
+    SELECT id, TRY_CAST(g AS TINYINT) AS g8, v, sum(v) OVER (PARTITION BY g) AS s FROM try_scope_src;
+CREATE MATERIALIZED VIEW try_single_mv AS
+    SELECT id, TRY_CAST(g AS TINYINT) AS g8, v, sum(v) OVER (PARTITION BY g) AS s FROM try_scope_src;
 
 statement ok
 INSERT INTO try_scope_src VALUES (5,200,10),(6,21,12);
 UPDATE try_scope_src SET v=30 WHERE id IN (1,5);
 DELETE FROM try_scope_src WHERE id=5;
 
+foreach prefix try_scope try_single
+
 query I
 SELECT bool_or(contains(sql, 'openivm_window_current'))
-FROM openivm_compile_with_facts('try_scope_mv', '{"target_dialect":"duckdb","compile_only":true}')
+FROM openivm_compile_with_facts('{prefix}_mv', '{"target_dialect":"duckdb","compile_only":true}')
 WHERE stmt_kind = 'data';
 ----
 true
 
 statement ok
-PRAGMA refresh('try_scope_mv');
+PRAGMA refresh('{prefix}_mv');
 
 query I
 SELECT count(*) FROM (
-    (FROM try_scope_mv EXCEPT ALL FROM try_scope_expected)
+    (FROM {prefix}_mv EXCEPT ALL FROM {prefix}_expected)
     UNION ALL
-    (FROM try_scope_expected EXCEPT ALL FROM try_scope_mv)
+    (FROM {prefix}_expected EXCEPT ALL FROM {prefix}_mv)
 );
 ----
 0
+
+endloop

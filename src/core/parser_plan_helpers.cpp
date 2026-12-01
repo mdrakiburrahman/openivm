@@ -3527,41 +3527,46 @@ static unordered_set<string> NullExtendedWindowSources(const CreateMVPlanFacts &
 	return sources;
 }
 
-vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const vector<string> &column_names) {
-	if (partition_cols.size() == 1) {
-		// Match the prepared alias first. An unrelated raw alias can have the same spelling.
-		auto parsed = RefreshMetadata::ParseWindowColumn(partition_cols[0]);
-		auto prepared = PrepareOutputNames(nullptr, column_names);
-		auto match = std::find_if(prepared.begin(), prepared.end(),
-		                          [&](const string &name) { return StringUtil::CIEquals(name, parsed.first); });
-		if (match != prepared.end()) {
-			const auto &physical = column_names[match - prepared.begin()];
-			return physical == parsed.first
-			           ? partition_cols
-			           : vector<string> {RefreshMetadata::SerializeWindowColumn(physical, parsed.second)};
-		}
-		if (std::find(column_names.begin(), column_names.end(), parsed.first) != column_names.end()) {
-			return partition_cols;
-		}
+vector<string> DuckLakeWindowScope(const vector<string> &partition_cols, const vector<string> &column_names,
+                                   string *proof_spec) {
+	if (partition_cols.empty()) {
 		return {};
 	}
+	auto prepared = PrepareOutputNames(nullptr, column_names);
 	// Preserve the existing single-key change-feed path when a quoted
 	// identifier adds a second common key. Filtering by the previously
 	// usable key covers every affected partition without filtering by a tuple.
-	string plain_key;
-	idx_t plain_count = 0;
-	for (auto &pc : partition_cols) {
-		auto parsed = RefreshMetadata::ParseWindowColumn(pc);
-		if (parsed.first.find('=') != string::npos || parsed.second.find('=') != string::npos ||
-		    RefreshMetadata::IsTaggedWindowColumn(pc)) {
+	const string *selected = nullptr;
+	string physical_spec;
+	for (const auto &spec : partition_cols) {
+		auto parsed = RefreshMetadata::ParseWindowColumn(spec);
+		bool exact_physical = std::find(column_names.begin(), column_names.end(), parsed.first) != column_names.end();
+		if (partition_cols.size() > 1 &&
+		    (!exact_physical || parsed.first.find('=') != string::npos || parsed.second.find('=') != string::npos ||
+		     RefreshMetadata::IsTaggedWindowColumn(spec))) {
 			continue;
 		}
-		if (std::find(column_names.begin(), column_names.end(), parsed.first) != column_names.end()) {
-			plain_key = pc;
-			plain_count++;
+		// Match the prepared alias first. An unrelated raw alias can have the same spelling.
+		auto match = std::find_if(prepared.begin(), prepared.end(),
+		                          [&](const string &name) { return StringUtil::CIEquals(name, parsed.first); });
+		if (match == prepared.end() && !exact_physical) {
+			continue;
 		}
+		if (selected) {
+			return {};
+		}
+		selected = &spec;
+		const auto &physical = match == prepared.end() ? parsed.first : column_names[match - prepared.begin()];
+		physical_spec =
+		    physical == parsed.first ? spec : RefreshMetadata::SerializeWindowColumn(physical, parsed.second);
 	}
-	return plain_count == 1 ? vector<string> {std::move(plain_key)} : vector<string>();
+	if (!selected) {
+		return {};
+	}
+	if (proof_spec) {
+		*proof_spec = *selected;
+	}
+	return {std::move(physical_spec)};
 }
 
 bool WindowPlanRequiresResultDiff(const CreateMVPlanFacts &facts, vector<string> &partition_columns,

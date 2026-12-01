@@ -2320,6 +2320,41 @@ WHERE operation = 'refresh'
 ----
 true
 
+# A single key covering a composite partition still resolves against the prepared output positions.
+statement ok
+CREATE TABLE dl.quoted_collision_composite_src (id INT, "g,1" VARCHAR, g_1 VARCHAR, "q=1" INT, v INT);
+INSERT INTO dl.quoted_collision_composite_src VALUES (1,'b','unrelated',1,7),(2,'b','unrelated',1,8),
+    (3,'a','unrelated',1,9),(4,'b','unrelated',2,10);
+CREATE VIEW quoted_collision_composite_expected AS
+    SELECT id,"g,1",g_1,"q=1" AS q2,v,sum(v) OVER (PARTITION BY "g,1","q=1") AS s FROM dl.quoted_collision_composite_src;
+CREATE MATERIALIZED VIEW dl.quoted_collision_composite_mv AS
+    SELECT id,"g,1",g_1,"q=1" AS q2,v,sum(v) OVER (PARTITION BY "g,1","q=1") AS s FROM dl.quoted_collision_composite_src;
+
+statement ok
+INSERT INTO dl.quoted_collision_composite_src VALUES (5,'b','unrelated',1,12),(6,'a','unrelated',1,13);
+UPDATE dl.quoted_collision_composite_src SET v=20 WHERE id IN (1,5);
+DELETE FROM dl.quoted_collision_composite_src WHERE id=5;
+
+statement ok
+PRAGMA refresh('dl.quoted_collision_composite_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.quoted_collision_composite_mv EXCEPT ALL FROM quoted_collision_composite_expected)
+    UNION ALL
+    (FROM quoted_collision_composite_expected EXCEPT ALL FROM dl.quoted_collision_composite_mv)
+);
+----
+0
+
+query I
+SELECT bool_or(contains(sql, 'ducklake_table_insertions')) AND NOT bool_or(contains(sql, 'openivm_window_current'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_collision_composite_mv');
+----
+true
+
 # A cast that merges source keys cannot scope a refresh by the raw change-feed value.
 statement ok
 CREATE TABLE dl.rounded_scope_src (id INT, k DECIMAL(6,1), v INT);
@@ -2478,3 +2513,33 @@ SELECT count(*) FROM (
 );
 ----
 0
+
+# The raw feed and both sides of the partition refresh use the window key's binary collation.
+statement ok
+SET SESSION default_collation = 'nocase';
+CREATE TABLE dl.binary_key_src (id INT, k VARCHAR, v INT);
+INSERT INTO dl.binary_key_src VALUES (1,'A',7),(2,'a',7),(3,'B',9);
+CREATE VIEW binary_key_expected AS
+    SELECT k, v, count(*) OVER (PARTITION BY k) AS n
+    FROM (SELECT id, k COLLATE "binary" AS k, v FROM dl.binary_key_src) AS q;
+CREATE MATERIALIZED VIEW dl.binary_key_mv AS
+    SELECT k, v, count(*) OVER (PARTITION BY k) AS n
+    FROM (SELECT id, k COLLATE "binary" AS k, v FROM dl.binary_key_src) AS q;
+
+statement ok
+INSERT INTO dl.binary_key_src VALUES (4,'A',12);
+UPDATE dl.binary_key_src SET v=20 WHERE id IN (1,4);
+DELETE FROM dl.binary_key_src WHERE id=4;
+
+statement ok
+PRAGMA refresh('dl.binary_key_mv');
+
+query I
+WITH actual AS (SELECT hex(k), v, n FROM dl.binary_key_mv),
+     expected AS (SELECT hex(k), v, n FROM binary_key_expected)
+SELECT count(*) FROM ((FROM actual EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM actual));
+----
+0
+
+statement ok
+SET SESSION default_collation = '';

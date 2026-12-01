@@ -171,7 +171,7 @@ New window views always store their partition list in an object form that also r
 json:{"window_columns":["k=k","json:[\"p=key\",\"key\"]"],"requires_result_diff":"false"}
 ```
 
-Readers go through `RefreshMetadata`: `GetGroupColumns` (which returns nothing for a window list), `GetWindowPartitionColumns`, `GetWindowOrderColumns` and `ParseWindowColumn`. They also accept the older forms, in which a bare name `k` means `k=k`. Window lineage in `lineage_json` records the proven output keys in `proven_columns`. An empty list is still a proof: it tells refresh not to re-plan the view to look for one. For a view created before these fields existed, the first refresh plans the stored query once, then stores the recovered list and proof in the same transaction as the refresh. The stored list carries `"recovered":"true"` so that refresh keeps such a view's earlier collation behaviour.
+Readers go through `RefreshMetadata`: `GetGroupColumns` (which returns nothing for a window list), `GetWindowPartitionColumns`, `GetWindowOrderColumns` and `ParseWindowColumn`. They also accept the older forms, in which a bare name `k` means `k=k`. Window lineage in `lineage_json` records the proven output keys in `proven_columns`. An empty list is still a proof: it tells refresh not to re-plan the view to look for one. A refresh can recover missing metadata by planning the stored query. When the data and metadata updates share a transaction, refresh saves the recovered list and proof for later use. A cross-catalog refresh can plan the legacy query again on subsequent runs. The stored list carries `"recovered":"true"` so that refresh keeps such a view's earlier collation behaviour.
 
 Example content:
 

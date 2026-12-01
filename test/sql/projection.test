@@ -1420,3 +1420,25 @@ SELECT count(*) FROM (
 
 statement ok
 SET SESSION default_collation = '';
+
+# The tuple witness and a case-insensitively equal visible alias must remain distinct.
+statement ok
+CREATE TABLE identity_alias_src (id INT, tag VARCHAR, duration INTERVAL);
+INSERT INTO identity_alias_src VALUES (1,'tag',INTERVAL '1 day'),(2,'tag',INTERVAL '24 hours'),(3,'other',INTERVAL '3 days');
+CREATE VIEW identity_alias_expected AS SELECT tag AS "OPENIVM_IDENTITY_0", duration FROM identity_alias_src;
+CREATE MATERIALIZED VIEW identity_alias_mv AS SELECT tag AS "OPENIVM_IDENTITY_0", duration FROM identity_alias_src;
+
+statement ok
+INSERT INTO identity_alias_src VALUES (4,'tag',INTERVAL '2 days'),(5,'temporary',INTERVAL '3 days');
+UPDATE identity_alias_src SET duration=INTERVAL '48 hours' WHERE id IN (4,5);
+DELETE FROM identity_alias_src WHERE id IN (1,5);
+
+statement ok
+PRAGMA refresh('identity_alias_mv');
+
+query I
+WITH actual AS (SELECT "OPENIVM_IDENTITY_0", duration::VARCHAR FROM identity_alias_mv),
+     expected AS (SELECT "OPENIVM_IDENTITY_0", duration::VARCHAR FROM identity_alias_expected)
+SELECT count(*) FROM ((FROM actual EXCEPT ALL FROM expected) UNION ALL (FROM expected EXCEPT ALL FROM actual));
+----
+0
