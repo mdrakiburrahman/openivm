@@ -1288,3 +1288,223 @@ SELECT (SELECT count(*) FROM (SELECT * FROM dl.retention_warning_mv EXCEPT ALL S
 
 statement ok
 DROP VIEW dl.retention_warning_mv;
+
+# Binary collation affects the logical query, but DuckLake stores plain VARCHAR.
+
+statement ok
+CREATE MACRO decode(x) AS 'shadowed';
+
+statement ok
+CREATE MACRO cast_to_type(x, t) AS 'shadowed';
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+CREATE TABLE dl.binary_output_source (id INT, k VARCHAR, n INT);
+
+statement ok
+INSERT INTO dl.binary_output_source VALUES (1,'A',1),(2,'a',2),(3,'Ä',3),(4,NULL,4);
+
+statement ok
+CREATE VIEW binary_output_projection AS
+SELECT id,k COLLATE "binary" AS k,n FROM dl.binary_output_source;
+
+statement ok
+CREATE VIEW binary_output_sum AS
+SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
+
+statement ok
+CREATE VIEW binary_output_distinct AS
+SELECT DISTINCT k COLLATE "binary" AS k FROM dl.binary_output_source;
+
+statement ok
+CREATE VIEW binary_output_nested AS
+SELECT id,k,
+       struct_pack("quoted key" := k COLLATE "binary", folded := k COLLATE nocase, n := n) AS s,
+       [k COLLATE "binary", NULL] AS l,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [n]) END AS m,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [k COLLATE nocase]) END AS mixed_m
+FROM dl.binary_output_source;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_projection AS
+SELECT id,k COLLATE "binary" AS k,n FROM dl.binary_output_source;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_sum AS
+SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_distinct AS
+SELECT DISTINCT k COLLATE "binary" AS k FROM dl.binary_output_source;
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_nested AS
+SELECT id,k,
+       struct_pack("quoted key" := k COLLATE "binary", folded := k COLLATE nocase, n := n) AS s,
+       [k COLLATE "binary", NULL] AS l,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [n]) END AS m,
+       CASE WHEN k IS NOT NULL THEN MAP([k COLLATE "binary"], [k COLLATE nocase]) END AS mixed_m
+FROM dl.binary_output_source;
+
+statement ok
+DELETE FROM dl.binary_output_source WHERE id=2;
+
+statement ok
+INSERT INTO dl.binary_output_source VALUES (2,'a',20),(5,'A',10),(6,'ä',30),(7,'X',99);
+
+statement ok
+UPDATE dl.binary_output_source SET n=n+1 WHERE id IN (2,3);
+
+statement ok
+DELETE FROM dl.binary_output_source WHERE id=7;
+
+foreach shape projection sum distinct nested
+
+statement ok
+PRAGMA refresh('dl.binary_output_{shape}');
+
+query II
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM binary_output_{shape})),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_{shape}));
+----
+0	0
+
+endloop
+
+# The user-facing view applies the stored outputs' collations again, so comparisons on the
+# materialized view keep the query's semantics: binary at the top level and inside nested
+# values, and an explicit NOCASE output stays case-insensitive.
+foreach shape projection sum distinct nested
+
+query I
+SELECT (SELECT count(*) FROM dl.binary_output_{shape} WHERE k = 'a')
+     = (SELECT count(*) FROM binary_output_{shape} WHERE k = 'a');
+----
+true
+
+endloop
+
+query IIII
+SELECT (SELECT count(*) FROM dl.binary_output_nested WHERE s."quoted key" = 'a'),
+       (SELECT count(*) FROM dl.binary_output_nested WHERE s.folded = 'a'),
+       (SELECT count(*) FROM dl.binary_output_nested WHERE l = ['a', NULL]),
+       (SELECT count(*) FROM dl.binary_output_nested WHERE list_contains(map_keys(m), 'a'));
+----
+1	3	1	1
+
+query I
+SELECT (SELECT list(count) FROM (
+            SELECT count(*) FILTER (WHERE s."quoted key" = 'a') FROM dl.binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE s.folded = 'a') FROM dl.binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l = ['a', NULL]) FROM dl.binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l[1] = 'a') FROM dl.binary_output_nested) t(count))
+     = (SELECT list(count) FROM (
+            SELECT count(*) FILTER (WHERE s."quoted key" = 'a') FROM binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE s.folded = 'a') FROM binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l = ['a', NULL]) FROM binary_output_nested
+            UNION ALL SELECT count(*) FILTER (WHERE l[1] = 'a') FROM binary_output_nested) t(count));
+----
+true
+
+statement ok
+SET SESSION default_collation = '';
+CREATE VIEW nocase_output_expected AS
+    SELECT id, k COLLATE nocase AS k, n FROM dl.binary_output_source;
+CREATE MATERIALIZED VIEW dl.nocase_output_mv AS
+    SELECT id, k COLLATE nocase AS k, n FROM dl.binary_output_source;
+SET SESSION default_collation = 'nocase';
+
+statement ok
+CREATE MATERIALIZED VIEW dl.binary_output_child AS SELECT * FROM dl.binary_output_projection WHERE id > 0;
+
+# Snapshot-published views cannot be replaced, so replace a view published as a table.
+statement ok
+SET openivm_snapshot_publication = false;
+CREATE MATERIALIZED VIEW dl.binary_output_replaced AS SELECT id, n FROM dl.binary_output_source;
+CREATE OR REPLACE MATERIALIZED VIEW dl.binary_output_replaced AS
+SELECT k COLLATE "binary" AS k,SUM(n) AS total FROM dl.binary_output_source GROUP BY k COLLATE "binary";
+SET openivm_snapshot_publication = true;
+
+statement ok
+INSERT INTO dl.binary_output_source VALUES (8,'b',8),(9,'B',9);
+UPDATE dl.binary_output_source SET k='A' WHERE id=2;
+UPDATE dl.binary_output_source SET k='a' WHERE id=5;
+DELETE FROM dl.binary_output_source WHERE id=9;
+
+statement ok
+PRAGMA refresh('dl.binary_output_projection');
+PRAGMA refresh('dl.binary_output_child');
+PRAGMA refresh('dl.binary_output_sum');
+PRAGMA refresh('dl.binary_output_replaced');
+PRAGMA refresh('dl.nocase_output_mv');
+
+foreach shape projection sum
+
+query II
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM binary_output_{shape})),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_{shape}
+            EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_{shape}));
+----
+0	0
+
+query I
+SELECT (SELECT count(*) FROM dl.binary_output_{shape} WHERE k = 'a')
+     = (SELECT count(*) FROM binary_output_{shape} WHERE k = 'a');
+----
+true
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_replaced EXCEPT ALL SELECT *,hex(k) FROM binary_output_sum)),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_sum EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_replaced)),
+       (SELECT count(*) FROM dl.binary_output_replaced WHERE k = 'a')
+     = (SELECT count(*) FROM binary_output_sum WHERE k = 'a');
+----
+0	0	true
+
+query II
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.binary_output_child
+            EXCEPT ALL SELECT *,hex(k) FROM binary_output_projection WHERE id > 0)),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM binary_output_projection WHERE id > 0
+            EXCEPT ALL SELECT *,hex(k) FROM dl.binary_output_child));
+----
+0	0
+
+statement ok
+SET SESSION default_collation = '';
+
+query III
+SELECT (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM dl.nocase_output_mv EXCEPT ALL SELECT *,hex(k) FROM nocase_output_expected)),
+       (SELECT count(*) FROM (
+            SELECT *,hex(k) FROM nocase_output_expected EXCEPT ALL SELECT *,hex(k) FROM dl.nocase_output_mv)),
+       (SELECT count(*) FROM dl.nocase_output_mv WHERE k = 'a')
+     = (SELECT count(*) FROM nocase_output_expected WHERE k = 'a');
+----
+0	0	true
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+SET SESSION default_collation = '';
+
+statement ok
+DROP MACRO decode;
+
+statement ok
+DROP MACRO cast_to_type;
