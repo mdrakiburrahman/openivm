@@ -381,17 +381,18 @@ SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
 # A fresh compilation after a failed execution must not reuse its staged relations.
 query II
 WITH first_compile AS MATERIALIZED (
-    SELECT sql FROM openivm_compile_with_facts('mv_nested',
+    SELECT regexp_extract(sql, '^CREATE TABLE ([^ ]+) AS', 1) AS relation
+    FROM openivm_compile_with_facts('mv_nested',
          '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
     WHERE starts_with(sql, 'CREATE TABLE')
 ), second_compile AS MATERIALIZED (
-    SELECT sql FROM openivm_compile_with_facts('mv_nested',
+    SELECT regexp_extract(sql, '^CREATE TABLE ([^ ]+) AS', 1) AS relation
+    FROM openivm_compile_with_facts('mv_nested',
          '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
     WHERE starts_with(sql, 'CREATE TABLE')
 )
-SELECT count(*), count(*) FILTER (WHERE a.sql = b.sql)
+SELECT count(*), count(*) FILTER (WHERE a.relation = b.relation)
 FROM first_compile a, second_compile b
-WHERE contains(a.sql, 'openivm_current_') AND contains(b.sql, 'openivm_current_')
-  AND NOT contains(a.sql, 'EXCEPT ALL') AND NOT contains(b.sql, 'EXCEPT ALL');
+WHERE contains(a.relation, 'openivm_current_') AND contains(b.relation, 'openivm_current_');
 ----
 1	0
