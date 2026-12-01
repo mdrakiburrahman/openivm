@@ -40,6 +40,8 @@ struct WindowPartitionDeltaSpec {
 	string source_column;
 };
 
+enum class NonFiniteRepairGuard { NONE, RETURNING, PROBE };
+
 struct AggregateGroupsOptions {
 	//! The data table's unique group-key index; without it (DuckLake) keys come from group_column_names.
 	optional_ptr<CatalogEntry> unique_index;
@@ -67,7 +69,7 @@ struct AggregateGroupsOptions {
 	bool derived_output_expressions_complete = false;
 	vector<string> preserved_side_cols;
 	bool force_group_recompute = false;
-	bool guard_nonfinite_repair = false;
+	NonFiniteRepairGuard nonfinite_repair_guard = NonFiniteRepairGuard::NONE;
 	SqlDialect dialect = SqlDialect::DUCKDB;
 };
 
@@ -90,7 +92,8 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
                                const vector<LogicalType> &column_types = {},
                                const DerivedAggregateOutputInfo &derived_outputs = {},
                                const DerivedAggregateOutputRenderer &render_derived_output = {},
-                               SqlDialect dialect = SqlDialect::DUCKDB, bool guard_nonfinite_repair = false);
+                               SqlDialect dialect = SqlDialect::DUCKDB,
+                               NonFiniteRepairGuard repair_guard = NonFiniteRepairGuard::NONE);
 string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
                                  const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                                  const string &catalog_prefix = "", bool insert_only = false,

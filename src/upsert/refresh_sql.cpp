@@ -1355,6 +1355,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	    !source_has_full_outer && !group_cols.empty() && !group_recompute_sources.empty()) {
 		aggregate_recompute_delta_specs = build_group_recompute_specs();
 	}
+	auto repair_guard = NonFiniteRepairGuard::NONE;
+	if (guard_nonfinite_repair && !active_facts.compile_only && active_facts.target_dialect == SqlDialect::DUCKDB) {
+		// Only use RETURNING on native backing data. DuckLake writes do not support it.
+		repair_guard =
+		    direct_native_refresh || target_is_native ? NonFiniteRepairGuard::RETURNING : NonFiniteRepairGuard::PROBE;
+	}
 
 	auto aggregate_options = [&](bool aggregate_has_minmax, bool aggregate_insert_only_flag) {
 		AggregateGroupsOptions options;
@@ -1378,7 +1384,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.derived_output_expressions_complete = derived_output_info.complete;
 		options.column_types = column_types;
 		options.dialect = active_facts.target_dialect;
-		options.guard_nonfinite_repair = guard_nonfinite_repair;
+		options.nonfinite_repair_guard = repair_guard;
 		return options;
 	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
@@ -1613,10 +1619,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.group_col.c_str(), aux_meta.sum_col.c_str(), aux_meta.comparison_op.c_str(),
 			                    aux_meta.threshold_sql.c_str());
 		} else {
-			upsert_query =
-			    CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
-			                            internal_catalog_prefix, column_types, derived_output_info,
-			                            render_derived_output, active_facts.target_dialect, guard_nonfinite_repair);
+			upsert_query = CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
+			                                       internal_catalog_prefix, column_types, derived_output_info,
+			                                       render_derived_output, active_facts.target_dialect, repair_guard);
 		}
 		break;
 	}

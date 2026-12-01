@@ -1385,7 +1385,7 @@ static string NonFiniteAggregatePredicate(const vector<string> &columns, const v
 static string CompileNonFiniteAggregateRepair(const string &data_table, const string &view_query_sql,
                                               const string &delta, const string &timestamp_filter,
                                               const vector<string> &columns, const vector<string> &keys,
-                                              const string &bad_state) {
+                                              const string &bad_state, NonFiniteRepairGuard guard) {
 	if (bad_state.empty() || view_query_sql.empty()) {
 		return "";
 	}
@@ -1404,9 +1404,18 @@ static string CompileNonFiniteAggregateRepair(const string &data_table, const st
 	if (!timestamp_filter.empty()) {
 		affected += " AND (" + timestamp_filter + ")";
 	}
-	return "MERGE INTO " + data_table + " openivm_target USING (SELECT openivm_fresh.* FROM (" + view_query_sql +
-	       ") openivm_fresh WHERE EXISTS (SELECT 1 FROM " + data_table + " openivm_bad WHERE (" + bad_state + ") AND " +
-	       key_match("openivm_fresh", "openivm_bad") + " AND EXISTS (" + affected + "))) openivm_repaired ON " +
+	auto affected_bad =
+	    "SELECT 1 FROM " + data_table + " openivm_bad WHERE (" + bad_state + ") AND EXISTS (" + affected + ")";
+	string query;
+	if (guard == NonFiniteRepairGuard::PROBE) {
+		query = "SELECT EXISTS (" + affected_bad + ") AS " + NONFINITE_REPAIR_FLAG + ";\n";
+	}
+	if (guard != NonFiniteRepairGuard::NONE) {
+		query += string(NONFINITE_REPAIR_MARKER) + "\n";
+	}
+	return query + "MERGE INTO " + data_table + " openivm_target USING (SELECT openivm_fresh.* FROM (" +
+	       view_query_sql + ") openivm_fresh WHERE EXISTS (" + affected_bad + " AND " +
+	       key_match("openivm_fresh", "openivm_bad") + ")) openivm_repaired ON " +
 	       key_match("openivm_target", "openivm_repaired") + " WHEN MATCHED THEN UPDATE SET " +
 	       StringUtil::Join(assignments, ", ") + ";\n";
 }
@@ -2158,14 +2167,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	auto bad_state =
 	    NonFiniteAggregatePredicate(column_names, options.column_types, keys, "openivm_bad.", options.dialect);
 	auto repair = CompileNonFiniteAggregateRepair(data_table, options.view_query_sql, delta_view, delta_ts_filter,
-	                                              column_names, keys, bad_state);
-	bool guard_repair = options.guard_nonfinite_repair && !repair.empty() && !options.use_ducklake_rowid_upsert;
+	                                              column_names, keys, bad_state, options.nonfinite_repair_guard);
 	string returning;
-	if (guard_repair) {
+	if (!repair.empty() && options.nonfinite_repair_guard == NonFiniteRepairGuard::RETURNING) {
 		returning = " RETURNING (" +
 		            NonFiniteAggregatePredicate(column_names, options.column_types, keys, "v.", options.dialect) +
 		            ") AS " + NONFINITE_REPAIR_FLAG;
-		repair = string(NONFINITE_REPAIR_MARKER) + "\n" + repair;
 	}
 	string merge_query = "WITH refresh_cte AS (\n" + cte_body + ")\n" + "MERGE INTO " + data_table + " v USING " +
 	                     merge_source + " d\nON " + on_clause + delete_empty_groups +
@@ -2254,7 +2261,7 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
                                const string &catalog_prefix, const vector<LogicalType> &column_types,
                                const DerivedAggregateOutputInfo &derived_outputs,
                                const DerivedAggregateOutputRenderer &render_derived_output, SqlDialect dialect,
-                               bool guard_nonfinite_repair) {
+                               NonFiniteRepairGuard repair_guard) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 	unordered_set<string> derived_columns;
 	if (derived_outputs.complete) {
@@ -2376,13 +2383,12 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 
 	auto bad_state = NonFiniteAggregatePredicate(column_names, column_types, {}, "openivm_bad.", dialect);
 	auto repair = CompileNonFiniteAggregateRepair(data_table, view_query_sql, delta_view, delta_ts_filter, column_names,
-	                                              {}, bad_state);
-	if (!repair.empty() && guard_nonfinite_repair && !result.empty()) {
+	                                              {}, bad_state, repair_guard);
+	if (!repair.empty() && repair_guard == NonFiniteRepairGuard::RETURNING && !result.empty()) {
 		// The scalar's final UPDATE leaves every aggregate result and its raw state available.
 		result.insert(result.rfind(';'), " RETURNING (" +
 		                                     NonFiniteAggregatePredicate(column_names, column_types, {}, "", dialect) +
 		                                     ") AS " + NONFINITE_REPAIR_FLAG);
-		repair = string(NONFINITE_REPAIR_MARKER) + "\n" + repair;
 	}
 	return result + repair;
 }

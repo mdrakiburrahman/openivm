@@ -348,7 +348,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		                       precomputed_delta_activity, adaptive_refresh ? &cost_estimate : nullptr,
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
 		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
-		                       /*guard_nonfinite_repair=*/!cross_system);
+		                       /*guard_nonfinite_repair=*/true);
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data
@@ -359,6 +359,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		// delete retry, the fallback that replaced the rolled-back attempt, and for
 		// DuckLake the snapshot publication between the data and watermark statements.
 		const string *executed_program = &sql;
+		const string *skipped_repair_program = nullptr;
 		string publish_sql;
 		auto set_archived_program = [&]() {
 			if (!archive_enabled) {
@@ -370,8 +371,11 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				parts = {&meta_pre_sql, executed_program, &publish_sql, &meta_post_sql};
 			}
 			for (auto part : parts) {
-				auto statements = SqlUtils::SplitSQLStatements(*part);
-				archived.statements.insert(archived.statements.end(), statements.begin(), statements.end());
+				for (auto &statement : SqlUtils::SplitSQLStatements(*part)) {
+					if (part != skipped_repair_program || !StringUtil::StartsWith(statement, NONFINITE_REPAIR_MARKER)) {
+						archived.statements.push_back(std::move(statement));
+					}
+				}
 			}
 		};
 		set_archived_program();
@@ -491,11 +495,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				if (guarded_repair && !repair_needed &&
 				    StringUtil::StartsWith(statements[stmt_idx], NONFINITE_REPAIR_MARKER)) {
 					if (archive_enabled) {
-						auto skipped =
-						    std::find(archived.statements.begin(), archived.statements.end(), statements[stmt_idx]);
-						if (skipped != archived.statements.end()) {
-							archived.statements.erase(skipped);
-						}
+						skipped_repair_program = &program;
+						set_archived_program();
 					}
 					continue;
 				}
