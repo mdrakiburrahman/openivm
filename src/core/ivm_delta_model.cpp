@@ -207,6 +207,7 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 			// The window input delta names partitions of rows the top-k admitted or evicted.
 			model.window_partition_columns.clear();
 			model.window_lineage.proven_columns = topk_window_partitions;
+			model.window_lineage.input_delta_proven = true;
 			model.window_lineage.ops.clear();
 			for (auto &column : topk_window_partitions) {
 				model.window_partition_columns.push_back(RefreshMetadata::SerializeWindowColumn(column, column));

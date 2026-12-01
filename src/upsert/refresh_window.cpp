@@ -754,7 +754,8 @@ struct ReboundWindowPartition {
 
 static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, const string &view_query_sql,
                                                            const vector<string> &column_names,
-                                                           vector<string> &partitions) {
+                                                           vector<string> &partitions,
+                                                           const RefreshMetadata::WindowPartitionLineage *old_delta) {
 	ReboundWindowPartition rebound;
 	try {
 		con.context->RunFunctionInTransaction([&] {
@@ -773,6 +774,19 @@ static ReboundWindowPartition RebindWindowPartitionLineage(Connection &con, cons
 			InlineCtesIfPresent(*con.context, *planner.binder, planner.plan);
 			auto facts =
 			    BuildCreateMVPlanFacts(planner.plan.get(), SqlUtils::SessionDefaultLocation(*con.context).catalog);
+			if (old_delta) {
+				auto proven = TopKWindowPartitionColumns(*planner.plan, column_names);
+				if (proven == PartitionOutputColumns(partitions) &&
+				    HasObservableTopKOrder(*con.context, *planner.binder, *planner.plan)) {
+					rebound.lineage = *old_delta;
+					rebound.lineage.input_delta_proven = true;
+					rebound.requires_result_diff = false;
+				} else {
+					rebound.lineage.ops.emplace_back().kind = WindowLineageKind::ALL_PARTITIONS;
+				}
+				rebound.recovered = true;
+				return;
+			}
 			BuildWindowPartitionLineageOps(facts, partitions, column_names, rebound.lineage);
 			if (!rebound.lineage.proven_columns || rebound.lineage.proven_columns->empty()) {
 				BuildLinearWindowPartitionLineageOps(facts, partitions, column_names, rebound.lineage);
@@ -990,6 +1004,41 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		RefreshMetadata::WindowPartitionLineage stored_lineage;
 		metadata.GetWindowPartitionLineage(view_name, stored_lineage);
 		auto top_k_scope = WindowTopKScope(stored_lineage);
+		const bool recover_input_delta = top_k_scope == WindowLineageKind::DELTA && !stored_lineage.input_delta_proven;
+		bool require_lineage = has_join || delta_table_names.size() > 1;
+		string ducklake_proof_spec;
+		auto ducklake_scope =
+		    any_ducklake ? DuckLakeWindowScope(partition_cols, column_names, &ducklake_proof_spec) : vector<string>();
+		optional<ReboundWindowPartition> rebound;
+		auto get_rebound = [&]() -> ReboundWindowPartition & {
+			if (!rebound) {
+				auto &scope = recover_input_delta || ducklake_scope.empty() ? partition_cols : ducklake_scope;
+				rebound = RebindWindowPartitionLineage(con, view_query_sql, column_names, scope,
+				                                       recover_input_delta ? &stored_lineage : nullptr);
+				if (any_ducklake && ducklake_scope.empty()) {
+					ducklake_scope = DuckLakeWindowScope(partition_cols, column_names, &ducklake_proof_spec);
+				}
+				if (rebound->recovered && !views_metadata_table.empty()) {
+					// Store what CREATE now records, so later refreshes skip planning the view.
+					auto columns = RefreshMetadata::SerializeWindowColumns(
+					    partition_cols,
+					    recover_input_delta ? rebound->requires_result_diff
+					                        : saved_result_diff.value_or(rebound->requires_result_diff),
+					    true);
+					auto lineage =
+					    BuildRefreshLineageJson({RefreshMetadata::WindowPartitionLineageToJson(rebound->lineage)});
+					recovered_metadata_sql = "UPDATE " + views_metadata_table +
+					                         " SET group_columns = " + Value(columns).ToSQLString() +
+					                         ", lineage_json = " + Value(lineage).ToSQLString() +
+					                         " WHERE view_name = " + Value(view_name).ToSQLString() + ";\n";
+					OPENIVM_DEBUG_PRINT("[UPSERT] Storing recovered window metadata for '%s'\n", view_name.c_str());
+				}
+			}
+			return *rebound;
+		};
+		if (recover_input_delta && !get_rebound().lineage.input_delta_proven) {
+			top_k_scope = WindowLineageKind::ALL_PARTITIONS;
+		}
 		if (top_k_scope == WindowLineageKind::ALL_PARTITIONS && partition_cols.empty()) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION recomputing all partitions for stored top-k\n");
 			return CompileFullRecompute(view_name, view_query_sql, internal_catalog_prefix, emit_cascade_delta);
@@ -1014,37 +1063,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 			                              uses_running_suffix, use_data_modifying_ctes(),
 			                              caller_transaction && dialect == SqlDialect::DUCKDB);
 		}
-		if (saved_result_diff && !*saved_result_diff && HasLegacyWindowTopK(con, view_query_sql)) {
+		if (top_k_scope == WindowLineageKind::DIRECT && saved_result_diff && !*saved_result_diff &&
+		    HasLegacyWindowTopK(con, view_query_sql)) {
 			throw InvalidInputException(
 			    "Window over a stored LIMIT has stale partition lineage; use CREATE OR REPLACE MATERIALIZED VIEW");
 		}
-		bool require_lineage = has_join || delta_table_names.size() > 1;
-		string ducklake_proof_spec;
-		auto ducklake_scope =
-		    any_ducklake ? DuckLakeWindowScope(partition_cols, column_names, &ducklake_proof_spec) : vector<string>();
-		optional<ReboundWindowPartition> rebound;
-		auto get_rebound = [&]() -> ReboundWindowPartition & {
-			if (!rebound) {
-				auto &scope = ducklake_scope.empty() ? partition_cols : ducklake_scope;
-				rebound = RebindWindowPartitionLineage(con, view_query_sql, column_names, scope);
-				if (any_ducklake && ducklake_scope.empty()) {
-					ducklake_scope = DuckLakeWindowScope(partition_cols, column_names, &ducklake_proof_spec);
-				}
-				if (rebound->recovered && !views_metadata_table.empty()) {
-					// Store what CREATE now records, so later refreshes skip planning the view.
-					auto columns = RefreshMetadata::SerializeWindowColumns(
-					    partition_cols, saved_result_diff.value_or(rebound->requires_result_diff), true);
-					auto lineage =
-					    BuildRefreshLineageJson({RefreshMetadata::WindowPartitionLineageToJson(rebound->lineage)});
-					recovered_metadata_sql = "UPDATE " + views_metadata_table +
-					                         " SET group_columns = " + Value(columns).ToSQLString() +
-					                         ", lineage_json = " + Value(lineage).ToSQLString() +
-					                         " WHERE view_name = " + Value(view_name).ToSQLString() + ";\n";
-					OPENIVM_DEBUG_PRINT("[UPSERT] Storing recovered window metadata for '%s'\n", view_name.c_str());
-				}
-			}
-			return *rebound;
-		};
 		auto read_lineage = [&](bool require_proof) {
 			// Current views store their proof, even an empty one. Only legacy views are planned again to recover it.
 			if (!stored_lineage.proven_columns && (require_proof || rebound)) {

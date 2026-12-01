@@ -112,9 +112,13 @@ static unique_ptr<LogicalOperator> BuildOldScanBag(const DeltaOperatorInput &inp
 	auto table = get.GetTable();
 	if (table->ParentCatalog().GetCatalogType() == "ducklake" &&
 	    get.function.GetName().GetIdentifierName() == "ducklake_scan" && get.function.function_info) {
+		auto &info = get.function.function_info->Cast<DuckLakeFunctionInfo>();
+		// An explicit AT clause pins this scan on both sides of the selection.
+		if (!info.include_local_changes) {
+			return scan;
+		}
 		auto old_snapshot =
 		    LoadDuckLakeLastSnapshot(input.context.metadata_con, input.context.view, *table, source_cache[table.get()]);
-		auto &info = get.function.function_info->Cast<DuckLakeFunctionInfo>();
 		OPENIVM_DEBUG_PRINT("[DeltaTopK] DuckLake scan pinned to snapshot %lld\n",
 		                    static_cast<long long>(old_snapshot));
 		info.snapshot.snapshot_id = static_cast<idx_t>(old_snapshot);

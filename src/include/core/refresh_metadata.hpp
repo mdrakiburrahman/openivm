@@ -530,6 +530,8 @@ public:
 		vector<WindowPartitionLineageOp> ops;
 		// Absent in older databases. An empty proof covers no output columns.
 		optional<vector<string>> proven_columns;
+		// Older DELTA records did not prove that the window input could be replayed.
+		bool input_delta_proven = false;
 		vector<string> coalesce_columns;
 		string coalesce_preserved_source;
 

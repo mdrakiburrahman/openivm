@@ -527,7 +527,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// Hidden sort outputs need the same aggregate state as visible outputs.
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		StripPublicationModifiers(context, select_plan, output_names, top_k_suffix, top_k_order_suffix);
-		stored_query_has_top_k = TotalizeTopKOrders(*select_plan);
+		stored_query_has_top_k = TotalizeTopKOrders(context, *select_planner.binder, *select_plan);
 		RewriteNonFiniteSumInputs(context, *select_planner.binder, select_plan);
 		// HAVING must reuse these state bindings without replacing their semantic aliases.
 		InjectDerivedAggregateInputs(select_plan);
@@ -1246,6 +1246,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
 	const auto &physical_output_names = use_original_output_layout ? original_output_names : output_names;
 	const auto &physical_output_types = use_original_output_layout ? original_output_types : output_types;
+	const bool restore_public_window_names = ducklake_backed_window && window_reads_top_k && !lpts_fallback;
 	add_create_profile_step("create_compile_classification", classification_start, model_profile_detail);
 
 	DebugPrintDeltaViewModel(view_model, analysis, aggregate_columns.size());
@@ -1364,6 +1365,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    !target_is_ducklake && dependency_metadata.HasDownstreamViews(view_name, false, transaction_state);
 	}
 	vector<string> replacement_delta_projection;
+	vector<string> retained_publication_columns;
 	string preserved_delta = SqlUtils::QuoteIdentifier("openivm_replace_delta_" + view_name);
 	string creation_timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
 	if (has_downstream_views) {
@@ -1372,12 +1374,11 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		Planner replacement_planner(context);
 		replacement_planner.CreatePlan(std::move(replacement_parser.statements[0]));
 		vector<string> old_names, old_visible, new_visible;
-		vector<LogicalType> old_visible_types, new_visible_types;
+		vector<LogicalType> new_visible_types;
 		auto record_old_column = [&](const ColumnDefinition &column) {
 			old_names.push_back(column.Name().GetIdentifierName());
 			if (!IncrementalTableNames::IsInternalColumn(column.Name().GetIdentifierName())) {
 				old_visible.push_back(column.Name().GetIdentifierName());
-				old_visible_types.push_back(column.Type());
 			}
 		};
 		if (target_is_ducklake) {
@@ -1401,17 +1402,66 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		for (idx_t i = 0; i < replacement_planner.names.size(); i++) {
 			auto &name = replacement_planner.names[i].GetIdentifierName();
+			auto old_name = name;
 			if (!IncrementalTableNames::IsInternalColumn(name)) {
+				if (restore_public_window_names && new_visible.size() < old_visible.size()) {
+					old_name = old_visible[new_visible.size()];
+				}
 				new_visible.push_back(name);
 				new_visible_types.push_back(replacement_planner.types[i]);
 			}
 			auto column = SqlUtils::QuoteIdentifier(name);
-			replacement_delta_projection.push_back(
-			    std::find(old_names.begin(), old_names.end(), name) != old_names.end() ? column : "NULL AS " + column);
+			if (std::find(old_names.begin(), old_names.end(), old_name) == old_names.end()) {
+				replacement_delta_projection.push_back("NULL AS " + column);
+			} else {
+				replacement_delta_projection.push_back(
+				    old_name == name ? column : SqlUtils::QuoteIdentifier(old_name) + " AS " + column);
+			}
 		}
-		if (old_visible != new_visible || old_visible_types != new_visible_types) {
+		vector<string> old_public_names;
+		vector<LogicalType> old_public_types;
+		if (target_is_ducklake) {
+			auto old_public = SqlUtils::QueryOrThrow(con, "SELECT * FROM " + qvn + " LIMIT 0",
+			                                         "Could not read the public schema of '%s': %s", view_name);
+			old_public_names = IdentifiersToStrings(old_public->GetNames());
+			old_public_types = old_public->GetTypes();
+		} else {
+			auto &old_public = Catalog::GetEntry<ViewCatalogEntry>(
+			    context, QualifiedName(Identifier(view_target_catalog), Identifier(view_target_schema),
+			                           Identifier(sql_view_name)));
+			old_public.BindView(context);
+			auto columns = old_public.GetColumnInfo();
+			old_public_names = IdentifiersToStrings(columns->names);
+			old_public_types = columns->types;
+		}
+		const auto &public_names = restore_public_window_names ? original_output_names : new_visible;
+		const auto &public_types = restore_public_window_names ? original_output_types : new_visible_types;
+		if (old_public_names != public_names || old_public_types != public_types) {
 			throw BinderException(
 			    "Cannot change the visible schema of materialized view '%s' while dependent views exist", view_name);
+		}
+		if (new_visible != old_visible || old_public_names != old_visible) {
+			auto record_publication = [&](const ColumnDefinition &column) {
+				retained_publication_columns.push_back(column.Name().GetIdentifierName());
+			};
+			if (target_is_ducklake) {
+				auto old_publication =
+				    con.TableInfo(Identifier(internal_target_catalog), Identifier(internal_target_schema),
+				                  Identifier(PublishedViewName(view_name)));
+				if (!old_publication) {
+					throw CatalogException("Missing publication table for materialized view '%s'", view_name);
+				}
+				for (auto &column : old_publication->columns) {
+					record_publication(column);
+				}
+			} else {
+				auto &old_publication = Catalog::GetEntry<TableCatalogEntry>(
+				    context, QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
+				                           Identifier(PublishedViewName(view_name))));
+				for (auto &column : old_publication.GetColumns().Logical()) {
+					record_publication(column);
+				}
+			}
 		}
 	}
 	if (preserve_consumer_deltas) {
@@ -1948,6 +1998,24 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		visible_columns.push_back(openivm::PUBLISHED_ORDINAL_COL);
 		visible_types.push_back(LogicalType::BIGINT);
+		if (!retained_publication_columns.empty() && retained_publication_columns != visible_columns) {
+			// A consumer still binds the publication's physical schema, even when the new
+			// maintenance query uses normalized names for the same public columns.
+			if (retained_publication_columns.size() != visible_columns.size()) {
+				throw CatalogException("Invalid retained publication schema for materialized view '%s'", view_name);
+			}
+			vector<string> projection;
+			for (idx_t i = 0; i < visible_columns.size(); i++) {
+				projection.push_back(SqlUtils::QuoteIdentifier(visible_columns[i]) + " AS " +
+				                     SqlUtils::QuoteIdentifier(retained_publication_columns[i]));
+			}
+			published_query = "SELECT " + StringUtil::Join(projection, ", ") + " FROM (" + published_query +
+			                  ") openivm_replacement_publication";
+			if (!top_k_view_suffix.empty()) {
+				published_query += ordinal_order;
+			}
+			visible_columns = std::move(retained_publication_columns);
+		}
 		if (parse_data_ref.is_replace && !has_downstream_views && !target_is_ducklake) {
 			ddl.push_back("DROP TABLE IF EXISTS " + published);
 			ddl.push_back("DROP TABLE IF EXISTS " + published_delta);
@@ -1991,9 +2059,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// while refresh keeps reading the stored bytes directly.
 		auto restored_collations = target_is_ducklake ? DuckLakeCollatedOutputsSQL(visible_columns, visible_types) : "";
 		string public_aliases;
-		if (ducklake_backed_window && window_reads_top_k && !lpts_fallback &&
-		    !std::equal(original_output_names.begin(), original_output_names.end(), visible_columns.begin(),
-		                visible_columns.end() - 1)) {
+		if (restore_public_window_names && !std::equal(original_output_names.begin(), original_output_names.end(),
+		                                               visible_columns.begin(), visible_columns.end() - 1)) {
 			// The stored LPTS keys use normalized names, while the public window exposes the original ones.
 			public_aliases = " (" + SqlUtils::JoinQuotedColumns(original_output_names) + ")";
 		}

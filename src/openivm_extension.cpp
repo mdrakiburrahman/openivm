@@ -36,6 +36,10 @@ namespace duckdb {
 static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context, TableFunctionBindInput &input,
                                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
 	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
+	if (input.inputs.size() == 4 && (input.inputs[3].IsNull() || StringValue::Get(input.inputs[3]) !=
+	                                                                 openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS)) {
+		throw BinderException("Unknown ComputeDelta mode: %s", input.inputs[3].ToSQLString());
+	}
 	string view_catalog_name = StringValue::Get(input.inputs[0]);
 	string view_name = StringValue::Get(input.inputs[2]);
 	OPENIVM_DEBUG_PRINT("View to be incrementally maintained: %s \n", view_name.c_str());

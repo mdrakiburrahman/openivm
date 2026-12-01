@@ -1210,3 +1210,170 @@ SELECT
     ));
 ----
 0	0
+
+# A catalog-less UNION arm and a window before the cutoff cannot supply exact input deltas.
+# The false output filter can disappear during optimization without invalidating the input key.
+statement ok
+CREATE TABLE topk_proof_src(g BIGINT);
+INSERT INTO topk_proof_src VALUES (1), (2), (3);
+
+statement ok
+CREATE VIEW topk_proof_range_expected AS
+SELECT g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM ((SELECT g FROM topk_proof_src ORDER BY g LIMIT 2)
+      UNION ALL SELECT range AS g FROM range(10)) q;
+CREATE VIEW topk_proof_false_expected AS
+SELECT g, n
+FROM (SELECT g, COUNT(*) OVER (PARTITION BY g) AS n
+      FROM (SELECT g FROM topk_proof_src ORDER BY g LIMIT 2) q) w
+WHERE false;
+CREATE VIEW topk_proof_order_expected AS
+SELECT g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM (SELECT g FROM (SELECT g, ROW_NUMBER() OVER () AS r FROM topk_proof_src) w ORDER BY r LIMIT 1) q;
+
+foreach shape range false order
+
+statement ok
+CREATE MATERIALIZED VIEW topk_proof_{shape} AS SELECT * FROM topk_proof_{shape}_expected;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'topk_proof_{shape}';
+----
+5
+
+endloop
+
+statement ok
+INSERT INTO topk_proof_src VALUES (4), (5), (NULL);
+UPDATE topk_proof_src SET g = 6 WHERE g = 5;
+DELETE FROM topk_proof_src WHERE g IN (1, 6);
+
+foreach shape range false order
+
+statement ok
+PRAGMA refresh('topk_proof_{shape}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_proof_{shape} EXCEPT ALL FROM topk_proof_{shape}_expected)),
+       (SELECT count(*) FROM (FROM topk_proof_{shape}_expected EXCEPT ALL FROM topk_proof_{shape}));
+----
+0	0
+
+query I
+SELECT bool_or(contains(sql, 'openivm_window_current_')) = ('{shape}' <> 'false')
+FROM openivm_compile_with_facts('topk_proof_{shape}', '{"target_dialect":"duckdb","compile_only":true}');
+----
+true
+
+endloop
+
+statement error
+SELECT * FROM ComputeDelta('memory', 'main', '__openivm_mv_6d656d6f7279_6d61696e_746f706b5f70726f6f665f66616c7365_', 'window_partition_key');
+----
+Unknown ComputeDelta mode: 'window_partition_key'
+
+# The nested order must distinguish zero representations before choosing its winner.
+statement ok
+SET threads = 4;
+CREATE TABLE topk_signed_zero(v DOUBLE);
+INSERT INTO topk_signed_zero VALUES ('-0.0'::DOUBLE), ('0.0'::DOUBLE);
+CREATE VIEW topk_signed_zero_expected AS
+SELECT signbit(v) AS neg FROM (SELECT v FROM topk_signed_zero ORDER BY v LIMIT 1) q WHERE v IS NOT NULL;
+CREATE MATERIALIZED VIEW topk_signed_zero_mv AS SELECT * FROM topk_signed_zero_expected;
+
+query II
+SELECT type, contains(lower(sql_string), 'ascii') FROM openivm_views WHERE view_sql_name = 'topk_signed_zero_mv';
+----
+2	true
+
+statement ok
+DELETE FROM topk_signed_zero WHERE signbit(v) = (SELECT neg FROM topk_signed_zero_mv);
+INSERT INTO topk_signed_zero VALUES (11);
+UPDATE topk_signed_zero SET v = 12 WHERE v = 11;
+DELETE FROM topk_signed_zero WHERE v = 12;
+
+statement ok
+PRAGMA refresh('topk_signed_zero_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_signed_zero_mv EXCEPT ALL FROM topk_signed_zero_expected)),
+       (SELECT count(*) FROM (FROM topk_signed_zero_expected EXCEPT ALL FROM topk_signed_zero_mv));
+----
+0	0
+
+# Older DELTA records must be re-proven before replaying an input. An order-dependent
+# window is rejected, and an exact integer-only selection retains partition deltas.
+statement ok
+UPDATE openivm_views
+SET group_columns = 'g=g',
+    lineage_json = '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"delta","out":"g","source":"","source_col":""}],"proven_columns":["g"]}]}'
+WHERE view_sql_name IN ('topk_proof_order','topk_proof_false');
+INSERT INTO topk_proof_src VALUES (-2), (7);
+UPDATE topk_proof_src SET g = 8 WHERE g = 7;
+DELETE FROM topk_proof_src WHERE g IN (2,8);
+
+foreach shape false order
+
+statement ok
+PRAGMA refresh('topk_proof_{shape}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_proof_{shape} EXCEPT ALL FROM topk_proof_{shape}_expected)),
+       (SELECT count(*) FROM (FROM topk_proof_{shape}_expected EXCEPT ALL FROM topk_proof_{shape}));
+----
+0	0
+
+query I
+SELECT CASE '{shape}' WHEN 'false' THEN contains(lineage_json, '"input_delta_proven":"true"')
+                   ELSE contains(lineage_json, '"all_partitions"') END
+FROM openivm_views WHERE view_sql_name = 'topk_proof_{shape}';
+----
+true
+
+endloop
+
+# A persisted selection may already have chosen the opposite representation without a stable tie-breaker.
+statement ok
+CREATE TABLE topk_legacy_zero_src(v DOUBLE);
+INSERT INTO topk_legacy_zero_src VALUES ('-0.0'::DOUBLE), ('0.0'::DOUBLE);
+CREATE MATERIALIZED VIEW topk_legacy_zero_mv AS
+SELECT signbit(v) AS neg
+FROM (SELECT v FROM topk_legacy_zero_src ORDER BY v, signbit(v) DESC LIMIT 1) q
+WHERE v IS NOT NULL;
+CREATE VIEW topk_legacy_zero_expected AS
+SELECT signbit(v) AS neg
+FROM (SELECT v FROM topk_legacy_zero_src ORDER BY v LIMIT 1) q
+WHERE v IS NOT NULL;
+UPDATE openivm_views
+SET sql_string = 'SELECT signbit(v) AS neg FROM (SELECT v FROM topk_legacy_zero_src ORDER BY v LIMIT 1) q WHERE v IS NOT NULL'
+WHERE view_sql_name = 'topk_legacy_zero_mv';
+
+query II
+SELECT type, (SELECT neg FROM topk_legacy_zero_mv) FROM openivm_views WHERE view_sql_name = 'topk_legacy_zero_mv';
+----
+2	true
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+DELETE FROM topk_legacy_zero_src WHERE signbit(v);
+INSERT INTO topk_legacy_zero_src VALUES (11);
+UPDATE topk_legacy_zero_src SET v = 12 WHERE v = 11;
+DELETE FROM topk_legacy_zero_src WHERE v = 12;
+
+statement ok
+PRAGMA refresh('topk_legacy_zero_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_legacy_zero_mv EXCEPT ALL FROM topk_legacy_zero_expected)),
+       (SELECT count(*) FROM (FROM topk_legacy_zero_expected EXCEPT ALL FROM topk_legacy_zero_mv));
+----
+0	0
+
+query I
+SELECT bool_or(contains(sql, 'topk_legacy_zero_src') AND contains(sql, 'openivm_data_')
+               AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_legacy_zero_src'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_legacy_zero_mv');
+----
+true

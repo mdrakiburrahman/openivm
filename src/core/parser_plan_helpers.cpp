@@ -532,27 +532,66 @@ void StripPublicationModifiers(ClientContext &context, unique_ptr<LogicalOperato
 	OPENIVM_DEBUG_PRINT("[CREATE MV] Extracted publication modifiers: %s\n", suffix.c_str());
 }
 
-bool TotalizeTopKOrder(LogicalOperator &selection) {
-	vector<BoundOrderByNode> *orders = nullptr;
-	LogicalOperator *input = nullptr;
+static LogicalOperator *TopKOrderingInput(LogicalOperator &selection, vector<BoundOrderByNode> *&orders) {
 	if (selection.type == LogicalOperatorType::LOGICAL_TOP_N) {
 		orders = &selection.Cast<LogicalTopN>().orders;
-		input = selection.children[0].get();
+		return selection.children[0].get();
 	} else if (selection.type == LogicalOperatorType::LOGICAL_LIMIT) {
 		auto *node = selection.children[0].get();
 		while (node->type == LogicalOperatorType::LOGICAL_PROJECTION && node->children.size() == 1) {
 			node = node->children[0].get();
 		}
 		if (node->type != LogicalOperatorType::LOGICAL_ORDER_BY) {
-			return false;
+			return nullptr;
 		}
 		orders = &node->Cast<LogicalOrder>().orders;
-		input = node->children[0].get();
-	} else {
+		return node->children[0].get();
+	}
+	return nullptr;
+}
+
+static unique_ptr<Expression> BindTopKOrderIdentity(ClientContext &context, Binder &binder, const LogicalType &type,
+                                                    ColumnBinding binding, const string &collation) {
+	bool collated = SqlUtils::IsCollatedString(type, collation);
+	if (!type.IsFloating() && !SqlUtils::IsTextIdentityType(type) && !collated) {
+		return nullptr;
+	}
+	unique_ptr<Expression> value = make_uniq<BoundColumnRefExpression>(type, binding);
+	if (type.IsFloating() || collated) {
+		Optimizer optimizer(binder, context);
+		if (type.IsFloating()) {
+			return MakeNegativeZeroExpression(context, optimizer, std::move(value));
+		}
+		return optimizer.BindScalarFunction("hex", std::move(value));
+	}
+	return BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR);
+}
+
+bool HasObservableTopKOrder(ClientContext &context, Binder &binder, LogicalOperator &plan) {
+	vector<BoundOrderByNode> *orders = nullptr;
+	if (auto *input = TopKOrderingInput(plan, orders)) {
+		input->ResolveOperatorTypes();
+		auto bindings = input->GetColumnBindings();
+		auto collation = Settings::Get<DefaultCollationSetting>(context);
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			auto identity = BindTopKOrderIdentity(context, binder, input->types[i], bindings[i], collation);
+			if (identity && std::none_of(orders->begin(), orders->end(),
+			                             [&](auto &order) { return order.expression->Equals(*identity); })) {
+				return false;
+			}
+		}
+	}
+	return std::all_of(plan.children.begin(), plan.children.end(),
+	                   [&](auto &child) { return HasObservableTopKOrder(context, binder, *child); });
+}
+
+bool TotalizeTopKOrder(LogicalOperator &selection, ClientContext *context, Binder *binder) {
+	vector<BoundOrderByNode> *orders = nullptr;
+	auto *input = TopKOrderingInput(selection, orders);
+	if (!input) {
 		return false;
 	}
-	// Rank tuples that tie on the user's keys by every remaining input column, so the selected bag no longer
-	// depends on scan order. Tuples that tie on all columns are interchangeable.
+	// Preserve the user's ordering, then distinguish tied input rows by their remaining values.
 	input->ResolveOperatorTypes();
 	auto bindings = input->GetColumnBindings();
 	column_binding_set_t ordered;
@@ -569,25 +608,35 @@ bool TotalizeTopKOrder(LogicalOperator &selection) {
 			changed = true;
 		}
 	}
+	if (context) {
+		const auto collation = Settings::Get<DefaultCollationSetting>(*context);
+		for (idx_t i = 0; i < bindings.size(); i++) {
+			auto identity = BindTopKOrderIdentity(*context, *binder, input->types[i], bindings[i], collation);
+			if (identity) {
+				orders->emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST, std::move(identity));
+				changed = true;
+			}
+		}
+	}
 	return changed;
 }
 
-static void TotalizeTopKOrders(LogicalOperator &node, bool &found) {
+static void TotalizeTopKOrders(ClientContext &context, Binder &binder, LogicalOperator &node, bool &found) {
 	if (node.type == LogicalOperatorType::LOGICAL_TOP_N || node.type == LogicalOperatorType::LOGICAL_LIMIT) {
 		found = true;
-		if (TotalizeTopKOrder(node)) {
+		if (TotalizeTopKOrder(node, &context, &binder)) {
 			OPENIVM_DEBUG_PRINT("[CREATE MV] Added tie-breakers to nested %s\n",
 			                    LogicalOperatorToString(node.type).c_str());
 		}
 	}
 	for (auto &child : node.children) {
-		TotalizeTopKOrders(*child, found);
+		TotalizeTopKOrders(context, binder, *child, found);
 	}
 }
 
-bool TotalizeTopKOrders(LogicalOperator &plan) {
+bool TotalizeTopKOrders(ClientContext &context, Binder &binder, LogicalOperator &plan) {
 	bool found = false;
-	TotalizeTopKOrders(plan, found);
+	TotalizeTopKOrders(context, binder, plan, found);
 	return found;
 }
 
@@ -4824,6 +4873,14 @@ unique_ptr<Expression> ExpressOutputOverWindowInput(LogicalOperator &root, idx_t
 	return expr;
 }
 
+// Rebuilding a pre-delta bag does not reconstruct the source's row order. A window below the
+// cutoff can observe that order before the top-k's tie-breakers are applied.
+static bool ContainsWindowBeforeTopK(const LogicalOperator &node) {
+	return node.type == LogicalOperatorType::LOGICAL_WINDOW ||
+	       std::any_of(node.children.begin(), node.children.end(),
+	                   [](const unique_ptr<LogicalOperator> &child) { return ContainsWindowBeforeTopK(*child); });
+}
+
 // Projections, filters, UNION ALL and inner joins propagate exact row deltas down to a nested top-k, whose
 // maintained difference is an exact row delta whatever its own input computes.
 static bool IsRowDeltaWindowInput(const LogicalOperator &node, bool &found_top_k) {
@@ -4831,7 +4888,7 @@ static bool IsRowDeltaWindowInput(const LogicalOperator &node, bool &found_top_k
 	case LogicalOperatorType::LOGICAL_TOP_N:
 	case LogicalOperatorType::LOGICAL_LIMIT:
 		found_top_k = true;
-		return true;
+		return !ContainsWindowBeforeTopK(*node.children[0]);
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 	case LogicalOperatorType::LOGICAL_FILTER:
 		if (!AllRowLocalDeterministic(node.expressions)) {
@@ -4849,8 +4906,9 @@ static bool IsRowDeltaWindowInput(const LogicalOperator &node, bool &found_top_k
 		}
 		break;
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
-	case LogicalOperatorType::LOGICAL_GET:
 		break;
+	case LogicalOperatorType::LOGICAL_GET:
+		return !!node.Cast<LogicalGet>().GetTable();
 	default:
 		return false;
 	}
