@@ -56,41 +56,48 @@ string ResolveDeltaMetadataKey(RefreshMetadata &metadata, const string &view_nam
 	candidates.push_back(IncrementalTableNames::DataTableName(SqlUtils::LastIdentifierPart(table_name)));
 	candidates.push_back(SqlUtils::DeltaName(table_name));
 	candidates.push_back(SqlUtils::DeltaName(SqlUtils::LastIdentifierPart(table_name)));
-	for (auto &dt : delta_table_names) {
-		auto loc = metadata.GetSourceLocation(view_name, dt);
-		auto parts = ParseLineageSourceName(table_name, BaseTableNameFromDeltaKey(loc.table_name));
-		bool matches = false;
-		for (const auto &candidate : candidates) {
-			matches = matches || StringUtil::CIEquals(loc.table_name, candidate);
-		}
-		if (!matches) {
-			// Auxiliary definitions retain public SQL names; chained sources store
-			// the parent's internal key in their physical delta/visible-table name.
-			auto owner = PublishedSourceViewName(loc.table_name);
-			matches = StringUtil::CIEquals(metadata.GetViewSQLName(owner), parts.back());
-			if (matches) {
-				// The public name is qualified by the MV's schema, while its publication
-				// can live in a separate internal schema.
-				auto public_location = metadata.GetStoredViewLocation(owner, loc.catalog_name, loc.schema_name);
-				loc.catalog_name = public_location.catalog_name;
-				loc.schema_name = public_location.schema_name;
+	// Direct name matches first: the public-name lookup below reads metadata for every other source.
+	for (bool by_public_name : {false, true}) {
+		for (auto &dt : delta_table_names) {
+			auto loc = metadata.GetSourceLocation(view_name, dt);
+			auto parts = ParseLineageSourceName(table_name, BaseTableNameFromDeltaKey(loc.table_name));
+			bool matches = false;
+			for (const auto &candidate : candidates) {
+				matches = matches || StringUtil::CIEquals(loc.table_name, candidate);
 			}
-		}
-		if (!matches) {
-			continue;
-		}
-		if (parts.size() > 1) {
-			if (parts.size() == 3 && (!StringUtil::CIEquals(loc.catalog_name, parts[0]) ||
-			                          !StringUtil::CIEquals(loc.schema_name, parts[1]))) {
+			if (matches == by_public_name) {
 				continue;
 			}
-			if (parts.size() == 2 && !StringUtil::CIEquals(loc.schema_name, parts[0]) &&
-			    !(StringUtil::CIEquals(loc.catalog_name, parts[0]) && loc.schema_name == DEFAULT_SCHEMA)) {
+			if (!matches) {
+				// Auxiliary definitions retain public SQL names; chained sources store
+				// the parent's internal key in their physical delta/visible-table name.
+				auto owner = PublishedSourceViewName(loc.table_name);
+				matches = StringUtil::CIEquals(metadata.GetViewSQLName(owner), parts.back());
+				if (matches) {
+					// The public name is qualified by the MV's schema, while its publication
+					// can live in a separate internal schema.
+					auto public_location = metadata.GetStoredViewLocation(owner, loc.catalog_name, loc.schema_name);
+					loc.catalog_name = public_location.catalog_name;
+					loc.schema_name = public_location.schema_name;
+				}
+			}
+			if (!matches) {
 				continue;
 			}
+			if (parts.size() > 1) {
+				if (parts.size() == 3 && (!StringUtil::CIEquals(loc.catalog_name, parts[0]) ||
+				                          !StringUtil::CIEquals(loc.schema_name, parts[1]))) {
+					continue;
+				}
+				if (parts.size() == 2 && !StringUtil::CIEquals(loc.schema_name, parts[0]) &&
+				    !(StringUtil::CIEquals(loc.catalog_name, parts[0]) && loc.schema_name == DEFAULT_SCHEMA)) {
+					continue;
+				}
+			}
+			OPENIVM_DEBUG_PRINT("[UPSERT] Source '%s' resolves to delta metadata '%s'\n", table_name.c_str(),
+			                    dt.c_str());
+			return dt;
 		}
-		OPENIVM_DEBUG_PRINT("[UPSERT] Source '%s' resolves to delta metadata '%s'\n", table_name.c_str(), dt.c_str());
-		return dt;
 	}
 	return SqlUtils::DeltaName(SqlUtils::LastIdentifierPart(table_name));
 }

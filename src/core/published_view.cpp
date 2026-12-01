@@ -198,15 +198,20 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
-	// SQL equality merges signed zeros. Keep their sign-only retractions and
-	// insertions so downstream expressions observe the newly published value.
+	// Keep sign-only and spelling-only changes so downstream expressions observe the new value.
 	D_ASSERT(columns.size() == column_types.size());
 	string group_list = column_list;
 	idx_t zero_sign_keys = 0;
+	RowIdentity identity {"", dialect};
 	for (idx_t index = 0; index < columns.size(); index++) {
 		if (column_types[index].IsFloating()) {
 			group_list += ", " + SqlUtils::NegativeZeroSQL(quoted_columns[index], dialect);
 			zero_sign_keys++;
+		} else {
+			auto key = identity.KeySQL(quoted_columns[index], column_types[index]);
+			if (!key.empty()) {
+				group_list += ", " + key;
+			}
 		}
 	}
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu zero-sign grouping keys for %s\n", zero_sign_keys, view_name.c_str());

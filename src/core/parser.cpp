@@ -1,3 +1,7 @@
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "core/vector_utils.hpp"
 #include "core/parser.hpp"
@@ -744,10 +748,87 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		return names;
 	};
-	auto semi_anti_extracted = analysis.found_semi_anti_join && !analysis.found_aggregation &&
-	                           ExtractSemiAntiQuery(local_view_query, semi_anti_extract, describe_columns);
+	// A plain view has no delta of its own, so it is inlined as its query; a materialized view has one.
+	auto plain_view_sql = [&](const string &relation, string &view_name) -> string {
+		vector<string> parts;
+		try {
+			parts = SqlUtils::ParseQualifiedIdentifier(qualify_source(relation));
+		} catch (const ParserException &) {
+			return "";
+		}
+		if (parts.size() != 3) {
+			return "";
+		}
+		QueryErrorContext error_context;
+		auto entry = Catalog::GetEntry(
+		    context,
+		    SqlUtils::QualifyLookup(
+		        EntryLookupInfo(CatalogType::VIEW_ENTRY, QualifiedName(Identifier(parts[2])), error_context),
+		        Identifier(parts[0]), Identifier(parts[1])),
+		    OnEntryNotFound::RETURN_NULL);
+		if (!entry || entry->type != CatalogType::VIEW_ENTRY) {
+			return "";
+		}
+		// The view query reads a materialized view through its publication, named by the view key.
+		auto key = RefreshMetadata(con).AllocateViewKey(parts[0], parts[1], parts[2]);
+		if (std::any_of(facts.source_table_info.begin(), facts.source_table_info.end(), [&](const auto &source) {
+			    return StringUtil::CIEquals(PublishedSourceViewName(source.second.table_name), key);
+		    })) {
+			return "";
+		}
+		view_name = SqlUtils::FullName(parts[0], parts[1], parts[2]);
+		auto &view = entry->Cast<ViewCatalogEntry>();
+		// Resolve each relation the view reads as DuckDB binds the view: its catalog and schema first,
+		// then its catalog, then the session's search path (Binder::GetSearchPath for a view).
+		CatalogEntryRetriever retriever(context);
+		retriever.SetSearchPath(
+		    {CatalogSearchEntry(Identifier(view.ParentCatalog().GetName()), view.ParentSchema().name),
+		     CatalogSearchEntry(Identifier(view.ParentCatalog().GetName()), Identifier(INVALID_SCHEMA), true)});
+		auto sql = QualifyRelations(
+		    InlineCommonTableExpressions(view.query->ToString()), [&](const BaseTableRef &inner) -> string {
+			    QueryErrorContext inner_context;
+			    EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(inner.Table()), inner_context);
+			    auto found = retriever.GetEntry(
+			        EntryLookupInfo(lookup, Binder::BindTableName(retriever, inner.GetQualifiedName())),
+			        OnEntryNotFound::RETURN_NULL);
+			    return found ? SqlUtils::FullName(found->ParentCatalog().GetName(), found->ParentSchema().name,
+			                                      found->name)
+			                 : "";
+		    });
+		if (!view.aliases.empty()) {
+			vector<string> aliases;
+			for (auto &alias : view.aliases) {
+				aliases.push_back(SqlUtils::QuoteIdentifier(alias.GetIdentifierName()));
+			}
+			sql = "SELECT * FROM (" + sql + ") AS openivm_view(" + StringUtil::Join(aliases, ", ") + ")";
+		}
+		return sql;
+	};
+	auto semi_anti_extracted =
+	    analysis.found_semi_anti_join && !analysis.found_aggregation &&
+	    ExtractSemiAntiQuery(local_view_query, semi_anti_extract, describe_columns, plain_view_sql);
 	if (semi_anti_extracted) {
-		auto base_cols = describe_columns(semi_anti.left_table);
+		// The explicit SEMI/ANTI JOIN form keeps its relations as written.
+		for (auto *relation : {&semi_anti.left_table, &semi_anti.right_table}) {
+			bool derived = relation == &semi_anti.left_table ? semi_anti_extract.left_is_subquery
+			                                                 : semi_anti_extract.right_is_subquery;
+			string view_name;
+			semi_anti_extracted = semi_anti_extracted && (derived || plain_view_sql(*relation, view_name).empty());
+		}
+	}
+	if (semi_anti_extracted && semi_anti_extract.star_output) {
+		// Name the expanded star's columns as the view does (id, id_1, ... for same-named ones).
+		semi_anti_extracted = semi_anti.output_cols.size() == visible_output_count;
+		for (idx_t i = 0; semi_anti_extracted && i < semi_anti.output_cols.size(); i++) {
+			semi_anti.output_cols[i] = output_names[i];
+		}
+	}
+	if (semi_anti_extracted) {
+		bool derived_left = semi_anti_extract.left_is_subquery;
+		semi_anti.derived_left = derived_left;
+		semi_anti.derived_right = semi_anti_extract.right_is_subquery;
+		semi_anti.distinct_output = semi_anti_extract.distinct_output;
+		auto base_cols = derived_left ? vector<string>() : describe_columns(semi_anti.left_table);
 		if (semi_anti.output_cols.empty()) {
 			for (auto &name : base_cols) {
 				semi_anti.output_cols.push_back(name);
@@ -795,7 +876,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// MV projects only a subset of the left table, keep the base columns as
 		// hidden aux-state key columns as well (e.g. output C_ID/C_LAST, predicate
 		// uses C_W_ID). The user-facing MV still emits only output_cols.
-		for (auto &col_name : semi_anti_extract.left_is_subquery ? vector<string>() : base_cols) {
+		for (auto &col_name : base_cols) {
 			string source_expr = semi_anti.left_alias + "." + SqlUtils::QuoteIdentifier(col_name);
 			auto existing = find_left_col(col_name);
 			if (existing == left_cols.end()) {
@@ -815,17 +896,88 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			semi_anti.null_aware_left_col =
 			    add_unique_left_col(semi_anti.null_aware_left_col, semi_anti_extract.null_aware_left_expr);
 		}
+		for (auto &ref : semi_anti_extract.left_refs) {
+			auto col_name = add_unique_left_col(ref.first, ref.second);
+			if (col_name != ref.first) {
+				left_col_rewrites.emplace_back(ref.first, col_name);
+			}
+		}
 		for (auto &rewrite : left_col_rewrites) {
-			for (auto *expression : {&semi_anti.predicate, &semi_anti.post_filter, &semi_anti.right_filter}) {
+			// The NOT IN expression reads the left tuple too when it is correlated.
+			for (auto *expression : {&semi_anti.predicate, &semi_anti.post_filter, &semi_anti.right_filter,
+			                         &semi_anti.null_aware_right_expr}) {
 				SqlUtils::RewriteColumnReferences(*expression, rewrite.first, rewrite.second,
 				                                  {StringUtil::Lower(semi_anti.left_alias)}, false);
 			}
 		}
+		vector<string> derived_projections;
 		for (auto &entry : left_cols) {
 			semi_anti.left_cols.push_back(entry.first);
-			semi_anti.left_exprs.push_back(entry.second);
+			if (!derived_left) {
+				semi_anti.left_exprs.push_back(entry.second);
+				continue;
+			}
+			// The derived left input projects exactly the left columns; refresh substitutes
+			// deltas into the leaf tables of its FROM tree.
+			auto col_q = SqlUtils::QuoteIdentifier(entry.first);
+			derived_projections.push_back(entry.second + " AS " + col_q);
+			semi_anti.left_exprs.push_back(semi_anti.left_alias + "." + col_q);
 		}
-		if (!left_cols.empty()) {
+		if (derived_left) {
+			semi_anti.left_table =
+			    "(SELECT " + StringUtil::Join(derived_projections, ", ") + " FROM " + semi_anti_extract.left_from +
+			    (semi_anti_extract.left_filter.empty() ? "" : " WHERE " + semi_anti_extract.left_filter) + ")";
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Derived semi/anti left input: %s\n", semi_anti.left_table.c_str());
+		}
+		// A derived input is maintained by delta terms when linear and by diffing otherwise; one over
+		// relations refresh cannot read (a CTE, table function, ...) is not maintained this way.
+		auto left_shape = derived_left ? ClassifySemiAntiInput(semi_anti.left_table) : SemiAntiInputShape::LINEAR;
+		auto right_shape =
+		    semi_anti.derived_right ? ClassifySemiAntiInput(semi_anti.right_table) : SemiAntiInputShape::LINEAR;
+		semi_anti.left_nonlinear = left_shape == SemiAntiInputShape::NONLINEAR;
+		// Key filters compare with the key equality's one collation; mixed collations or kinds are no key.
+		auto scope_collation = [&](const vector<string> &columns, string &collation) {
+			auto leaves = SemiAntiInputSourceNames(semi_anti.left_table);
+			bool strings = false;
+			bool others = false;
+			case_insensitive_set_t collations;
+			for (idx_t i = 0; i < columns.size(); i++) {
+				if (columns[i].empty()) {
+					continue;
+				}
+				auto typed = con.Query("SELECT " + SqlUtils::QuoteIdentifier(columns[i]) + " FROM " +
+				                       qualify_source(leaves[i]) + " LIMIT 0");
+				if (typed->HasError()) {
+					return false;
+				}
+				auto &type = typed->GetTypes()[0];
+				if (type.id() == LogicalTypeId::VARCHAR) {
+					strings = true;
+					auto column_collation = StringType::GetCollation(type);
+					if (!column_collation.empty()) {
+						collations.insert(column_collation);
+					}
+				} else {
+					others = true;
+				}
+			}
+			collation = collations.empty() ? "" : *collations.begin();
+			return !(strings && others) && collations.size() <= 1;
+		};
+		// Prefer the semi/anti key; any left column whose value bounds where rows change will do.
+		for (idx_t i = 0; semi_anti.left_nonlinear && semi_anti.left_scope_col.empty() && i <= left_cols.size(); i++) {
+			auto &col = i == 0 ? semi_anti_extract.left_key_col : left_cols[i - 1].first;
+			auto columns = col.empty() ? vector<string>() : SemiAntiInputScopeColumns(semi_anti.left_table, col);
+			string collation;
+			if (!columns.empty() && scope_collation(columns, collation)) {
+				semi_anti.left_scope_col = col;
+				semi_anti.left_scope_cols = columns;
+				semi_anti.left_scope_collation = collation;
+			}
+		}
+		semi_anti.right_nonlinear = right_shape == SemiAntiInputShape::NONLINEAR;
+		if (!left_cols.empty() && left_shape != SemiAntiInputShape::UNSUPPORTED &&
+		    right_shape != SemiAntiInputShape::UNSUPPORTED) {
 			semi_anti.aux_table = "openivm_semi_anti_state_" + view_name;
 			model_input.semi_anti_aux_candidate = &semi_anti;
 		}
@@ -1361,11 +1513,25 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		const auto &meta = view_model.semi_anti_aux;
 		emit_aux("create_mv_semi_anti_aux", meta.aux_table, "semi_anti_aux_meta_json", RefreshMetadata::ToJson(meta),
 		         [&](const string &aux_target) {
+			         auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, qualify_source);
+			         RowIdentity identity;
+			         if (meta.derived_left) {
+				         identity = BindRefreshRowIdentity(context, SqlDialect::DUCKDB, left_source, meta.left_alias,
+				                                           meta.left_cols, meta.left_exprs);
+			         }
 			         return BuildSemiAntiAuxStateCreateSQL(
-			             aux_target, qualify_source(meta.left_table), meta.left_alias, qualify_source(meta.right_table),
-			             meta.right_alias, meta.predicate, meta.post_filter, meta.right_filter, meta.left_cols,
-			             meta.left_exprs, replace_aux, meta.null_aware, meta.null_aware_right_expr);
+			             aux_target, left_source, meta.left_alias,
+			             SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source), meta.right_alias,
+			             meta.predicate, meta.post_filter, meta.right_filter, meta.left_cols, meta.left_exprs,
+			             replace_aux, meta.null_aware, meta.null_aware_right_expr, identity);
 		         });
+		auto stats = RefreshMetadata::SemiAntiRightStatsTable(meta);
+		if (!stats.empty()) {
+			auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source);
+			ddl.push_back(BuildSemiAntiRightStatsCreateSQL(get_aux_state_target(stats), right_source, meta.right_alias,
+			                                               meta.right_filter, meta.null_aware_right_expr, replace_aux));
+			add_cleanup("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(stats));
+		}
 	}
 
 	// LEFT JOIN pipeline secondary-delta (Larson & Zhou): generate the secondary-delta INSERT once at CREATE
@@ -1560,7 +1726,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		const auto &meta = view_model.semi_anti_aux;
 		string aux_target = get_aux_state_target(meta.aux_table);
 		ddl.push_back(BuildSemiAntiInitialDataSQL(initial_load_target, aux_target, meta.join_type, meta.left_cols,
-		                                          meta.output_cols, meta.null_aware, meta.null_aware_left_col));
+		                                          meta.output_cols, meta.null_aware, meta.null_aware_left_col,
+		                                          meta.distinct_output));
 	} else {
 		auto initial_query = time_travel_pins.StripFrom(context, view_query);
 		if (view_model.HasDistinctAux() &&
@@ -1614,7 +1781,12 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	{
 		// Collect internal column names from the LPTS output
 		vector<string> internal_cols;
-		if (!lpts_fallback) {
+		if (view_model.HasSemiAntiAux()) {
+			// The semi/anti data table holds the outputs, and with DISTINCT their support count.
+			if (view_model.semi_anti_aux.distinct_output) {
+				internal_cols.push_back(openivm::DISTINCT_COUNT_COL);
+			}
+		} else if (!lpts_fallback) {
 			for (auto &name : output_names) {
 				if (IncrementalTableNames::IsInternalColumn(name)) {
 					internal_cols.push_back(name);

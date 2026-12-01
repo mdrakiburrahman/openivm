@@ -33,6 +33,8 @@ public:
 	static string NegativeZeroSQL(const string &value, SqlDialect dialect);
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
+	// Whether SQL comparison can equate different string bytes, including nested strings.
+	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
 	static EntryLookupInfo QualifyLookup(const EntryLookupInfo &lookup, const Identifier &catalog,
 	                                     const Identifier &schema) {
@@ -48,6 +50,9 @@ public:
 	static string EscapeSingleQuotes(const string &input);
 	// Null for a parse error, multiple statements, or a statement other than SELECT.
 	static unique_ptr<SelectStatement> TryParseSelect(const string &sql);
+	// Every expression of a query node that can hold a subquery: the SELECT list, GROUP BY, WHERE, HAVING
+	// and QUALIFY of a SELECT, then the node's modifiers.
+	static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback);
 	static vector<string> SplitSQLStatements(const string &sql);
 	static string SQLStatementPreview(const string &statement);
 	static string DeltaName(const string &name);
@@ -179,6 +184,36 @@ public:
 	static string EscapeValue(const string &val) {
 		return EscapeSingleQuotes(val);
 	}
+};
+
+// Statements that consolidate or match whole rows compare collated strings ('a' and 'A' under NOCASE), also inside
+// STRUCT/LIST/MAP values, by their bytes: byte equality implies equality under any collation. Group, partition, join
+// and DISTINCT keys keep the view's collation.
+struct RowIdentity {
+	using Quote = std::function<string(const string &)>; // null quotes for DuckDB
+	// The collation the program executes under, the target dialect, and the view's stored columns.
+	string collation;
+	SqlDialect dialect = SqlDialect::DUCKDB;
+	vector<string> columns;
+	vector<LogicalType> types;
+	// The byte-wise key of `value`; empty when equality already compares bytes, as in every other dialect.
+	string KeySQL(const string &value, const LogicalType &type) const;
+	vector<LogicalType> TypesOf(const vector<string> &names) const;
+	// The GROUP BY / PARTITION BY / row-tuple list of `names`, a collated column replaced by its key.
+	string KeyList(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix = "",
+	               const Quote &quote = nullptr) const;
+	// The SELECT list grouped by KeyList: a replaced column is any_value(column).
+	string GroupedSelect(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix = "",
+	                     const Quote &quote = nullptr) const;
+	// The null-safe equality of `names` between `left` and `right`, a collated column compared by its key.
+	string Match(const vector<string> &names, const vector<LogicalType> &name_types, const string &left,
+	             const string &right) const;
+
+private:
+	// The non-empty `term(index, quoted name, key)` of each column but the multiplicity, joined by `separator`.
+	string Join(const vector<string> &names, const vector<LogicalType> &name_types, const string &separator,
+	            const std::function<string(idx_t, const string &, const string &)> &term,
+	            const Quote &quote = nullptr) const;
 };
 
 } // namespace duckdb

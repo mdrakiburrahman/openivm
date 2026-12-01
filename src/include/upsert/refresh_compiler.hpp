@@ -4,6 +4,7 @@
 #include "core/derived_aggregate_output.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/openivm_constants.hpp"
+#include "core/sql_utils.hpp"
 #include "sql_dialect.hpp"
 #include "duckdb.hpp"
 #include "duckdb/execution/index/art/art.hpp"
@@ -165,6 +166,9 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const str
                                            const string &distinct_col, const string &distinct_expr,
                                            const string &filter_sql, bool replace);
 
+RowIdentity BindRefreshRowIdentity(ClientContext &context, SqlDialect dialect, const string &relation,
+                                   const string &alias, const vector<string> &columns,
+                                   const vector<string> &expressions = {});
 string CompileSemiAntiRecompute(const string &view_name, const string &aux_table, SemiAntiJoinType join_type,
                                 const string &left_table, const string &left_alias, const string &right_table,
                                 const string &right_alias, const string &predicate, const string &post_filter,
@@ -173,15 +177,69 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
                                 const string &left_delta_source, const string &right_delta_source,
                                 const string &left_last_update, const string &right_last_update,
                                 const string &catalog_prefix = "", bool null_aware = false,
-                                const string &null_aware_left_col = "", const string &null_aware_right_expr = "");
+                                const string &null_aware_left_col = "", const string &null_aware_right_expr = "",
+                                bool distinct_output = false, const string &right_stats_table = "",
+                                bool single_action_merge = false, bool has_right_delta = true,
+                                bool drop_temp_tables = true, const RowIdentity &identity = {});
 string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &left_source, const string &left_alias,
                                       const string &right_source, const string &right_alias, const string &predicate,
                                       const string &post_filter, const string &right_filter,
                                       const vector<string> &left_cols, const vector<string> &left_exprs, bool replace,
-                                      bool null_aware = false, const string &null_aware_right_expr = "");
+                                      bool null_aware = false, const string &null_aware_right_expr = "",
+                                      const RowIdentity &identity = {});
+// A derived semi/anti input (SemiAntiAuxMeta::derived_left / derived_right) is stored as
+// "(SELECT <cols> FROM ... [WHERE ...])" over tracked relations, its leaves.
+enum class SemiAntiInputShape : uint8_t { UNSUPPORTED, NONLINEAR, LINEAR };
+// LINEAR: inner joins, filters, projections and UNION ALL, maintained by delta terms; NONLINEAR:
+// also DISTINCT, LIMIT, outer joins and subqueries over relations, maintained by diffing.
+SemiAntiInputShape ClassifySemiAntiInput(const string &input);
+// One leaf of a derived input, resolved for refresh. An empty last_update means no delta to apply.
+struct SemiAntiInputSource {
+	string table_sql;
+	string delta_sql;
+	string last_update;
+	RowIdentity identity;
+};
+// Leaf relation names of a derived input in a fixed order, as written in the view.
+vector<string> SemiAntiInputSourceNames(const string &input);
+// The columns a derived input projects.
+vector<string> SemiAntiInputColumns(const string &input);
+// The derived input reading each leaf from its resolved current relation.
+string RenderSemiAntiInput(const string &input, const vector<SemiAntiInputSource> &sources);
+// A semi/anti input as a relation: resolve(input) for a plain one, a derived one reading each leaf
+// as resolve(leaf).
+string SemiAntiInputRelation(const string &input, bool derived, const std::function<string(const string &)> &resolve);
+// Restricts a non-linear input to the rows whose key is among values (a SQL list), and NULL keys
+// when with_null: each leaf with a column equated to the key keeps only rows with that column in it.
+struct SemiAntiInputScope {
+	vector<string> leaf_cols;
+	string values;
+	bool with_null = false;
+	// Compares keys as the equality joining them does.
+	string collation;
+};
+// Per leaf, the column equated with the input's column key_col, or empty; all empty when the input's
+// rows can change across keys (see SemiAntiScopeAnalysis).
+vector<string> SemiAntiInputScopeColumns(const string &input, const string &key_col);
+// The signed delta of a derived input (cols, multiplicity, timestamp = last_update), empty when no leaf
+// changed: one telescoping term per changed leaf when linear; otherwise its current rows diffed against
+// old_rows (SELECT <cols>, -<count>) or, without them, against the leaves' states before their deltas.
+string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
+                               const vector<SemiAntiInputSource> &sources, const string &last_update, bool linear,
+                               const string &old_rows = "", const string &catalog_prefix = "",
+                               const SemiAntiInputScope *scope = nullptr, const RowIdentity &identity = {});
+// The right side's row and NULL-key counts of an uncorrelated NOT IN (SemiAntiRightStatsTable).
+string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
+                                        const string &right_alias, const string &right_filter,
+                                        const string &null_aware_right_expr, bool replace);
+// The data rows of the visible aux tuples (a full refresh recomputes them from the rebuilt aux state).
+string BuildSemiAntiDataRowsSQL(const string &aux_table, SemiAntiJoinType join_type, const vector<string> &output_cols,
+                                bool null_aware = false, const string &null_aware_left_col = "",
+                                bool distinct_output = false);
 string BuildSemiAntiInitialDataSQL(const string &data_table, const string &aux_table, SemiAntiJoinType join_type,
                                    const vector<string> &left_cols, const vector<string> &output_cols,
-                                   bool null_aware = false, const string &null_aware_left_col = "");
+                                   bool null_aware = false, const string &null_aware_left_col = "",
+                                   bool distinct_output = false);
 
 string CompileFilteredGroupCount(const string &view_name, const string &aux_table, const string &delta_source,
                                  const string &last_update, const string &group_col, const string &sum_col,
