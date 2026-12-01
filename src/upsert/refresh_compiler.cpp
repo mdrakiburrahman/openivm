@@ -2587,8 +2587,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 				// group_recompute_affected_mode stays source_delta.
 				FilteringJoinVariant joins;
 				if (!RewriteAffectedVariant(context, *variant, *delta, changed_sources, needs_deleted_rows,
-				                            identity.dialect,
-				                            joins, filtered_variants[occurrence]) ||
+				                            identity.dialect, joins, filtered_variants[occurrence]) ||
 				    (needs_deleted_rows && joins.has_join && !joins.row_local_view && !include_deleted_join_rows)) {
 					OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; no affected-row "
 					                    "superset through a SEMI/ANTI/MARK or outer join\n");

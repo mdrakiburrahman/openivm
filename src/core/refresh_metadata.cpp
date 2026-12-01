@@ -808,8 +808,8 @@ Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &tab
 	}
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 	    con,
-	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	        " WHERE " + DeltaSourceKeyPredicate(view_name, table_name),
+	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	        DeltaSourceKeyPredicate(view_name, table_name),
 	    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column, view_name,
 	    table_name);
 	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);

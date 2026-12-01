@@ -1681,8 +1681,8 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 		key_probe_con = make_uniq<Connection>(*context.db);
 		// Probe committed watermarks in the metadata schema the compiler selected.
 		RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
-		probe_collation = make_uniq<ScopedDefaultCollation>(
-		    *key_probe_con->context, Value(Settings::Get<DefaultCollationSetting>(context)));
+		probe_collation = make_uniq<ScopedDefaultCollation>(*key_probe_con->context,
+		                                                    Value(Settings::Get<DefaultCollationSetting>(context)));
 	}
 
 	TransitionKeyCTEIndexes transition_cte_indexes;

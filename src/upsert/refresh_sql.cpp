@@ -1884,10 +1884,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    fast_paths.retracts_on_insert ||
 		    (active_facts.compile_only ? !active_facts.assume_insert_only
 		                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
-		upsert_query = CompileGroupRecompute(*con.context, view_name, view_query_sql, group_cols, delta_specs,
-		                                     internal_catalog_prefix, emit_cascade_delta_for_recompute, affected_mode,
-		                                     metadata.GetGroupRecomputeAffectedQuery(view_name), has_source_deletes,
-		                                     row_identity);
+		upsert_query =
+		    CompileGroupRecompute(*con.context, view_name, view_query_sql, group_cols, delta_specs,
+		                          internal_catalog_prefix, emit_cascade_delta_for_recompute, affected_mode,
+		                          metadata.GetGroupRecomputeAffectedQuery(view_name), has_source_deletes, row_identity);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: GROUP_RECOMPUTE "
 		                    "(%zu group cols, %zu sources, "
 		                    "affected_mode=%s)\n",
@@ -2243,7 +2243,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    "(SELECT MAX(" +
 			    string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' FROM " + resolved + "), " +
 			    string(openivm::UTC_NOW_SQL) + "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE " +
-			    RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, active_facts.target_dialect == SqlDialect::DUCKDB) +
+			    RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt,
+			                                             active_facts.target_dialect == SqlDialect::DUCKDB) +
 			    ";\n";
 		}
 		// A source this view had no pending rows for gains no rows every consumer has passed: rows
@@ -2268,7 +2269,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    "UPDATE " + delta_metadata_table + " AS openivm_m SET last_update = COALESCE(w.next, " +
 		    string(openivm::UTC_NOW_SQL) + "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " FROM (" +
 		    StringUtil::Join(watermark_rows, " UNION ") + ") w WHERE openivm_m.view_name = '" +
-		    SqlUtils::EscapeValue(view_name) + "' AND openivm_m.table_name = w.table_name COLLATE \"binary\";\n" + update_timestamp_query;
+		    SqlUtils::EscapeValue(view_name) + "' AND openivm_m.table_name = w.table_name COLLATE \"binary\";\n" +
+		    update_timestamp_query;
 	}
 	if (!publication_query.empty()) {
 		vector<string> scope_columns = window_publication_keys;

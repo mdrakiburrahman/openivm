@@ -1568,9 +1568,10 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		}
 		if (hook_mode != "replace") {
 			Value creation_collation;
-			auto node_program = BuildTransactionalRefreshViewSQL(
-			    context, metadata_con, location.catalog_name, location.schema_name, node,
-			    target.attached_db_catalog_name, target.attached_db_schema_name, !hook_before, view_names, creation_collation);
+			auto node_program =
+			    BuildTransactionalRefreshViewSQL(context, metadata_con, location.catalog_name, location.schema_name,
+			                                     node, target.attached_db_catalog_name, target.attached_db_schema_name,
+			                                     !hook_before, view_names, creation_collation);
 			string toggle;
 			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString()) {
 				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString());
