@@ -55,6 +55,41 @@ string SqlUtils::FloatingRepresentativeSQL(const string &value, const string &ne
 	       " END";
 }
 
+static string SparkFloatingValue(const string &value, const LogicalType &type, bool decode, idx_t depth) {
+	if (type.IsFloating()) {
+		auto target_type = decode ? (type.id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE") : "STRING";
+		return "CAST(" + value + " AS " + target_type + ")";
+	}
+	if (type.id() == LogicalTypeId::STRUCT) {
+		vector<string> fields;
+		bool changed = false;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			auto name = DialectQuoteIdent(field.first.GetIdentifierName(), SqlDialect::SPARK);
+			auto access = value + "." + name;
+			auto converted = SparkFloatingValue(access, field.second, decode, depth);
+			changed = changed || converted != access;
+			fields.push_back(converted + " AS " + name);
+		}
+		if (changed) {
+			return "CASE WHEN " + value + " IS NULL THEN NULL ELSE struct(" + StringUtil::Join(fields, ", ") + ") END";
+		}
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		const auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_element_" + to_string(depth);
+		auto converted = SparkFloatingValue(element, child_type, decode, depth + 1);
+		if (converted != element) {
+			return "transform(" + value + ", " + element + " -> " + converted + ")";
+		}
+	}
+	return value;
+}
+
+string SqlUtils::SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode) {
+	return SparkFloatingValue(value, type, decode, 0);
+}
+
 string SqlUtils::ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation) {
 	if (type.IsFloating()) {
 		return NegativeZeroSQL(value);
@@ -1014,9 +1049,11 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 
 string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
                                        const vector<string> &unique_keys, const string &temp_table,
-                                       const vector<string> &columns, const vector<LogicalType> &column_types) {
+                                       const vector<string> &columns, const vector<LogicalType> &column_types,
+                                       bool insert_by_name) {
 	if (unique_keys.empty() || temp_table.empty()) {
-		return "DELETE FROM " + data_table + ";\n" + "INSERT INTO " + data_table + " " + view_query_sql + ";\n";
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + (insert_by_name ? " BY NAME " : " ") +
+		       view_query_sql + ";\n";
 	}
 	// Safe form for data tables carrying a UNIQUE index. `DELETE FROM t; INSERT INTO t ...` re-inserts
 	// keys deleted earlier in the same transaction, and DuckDB's on-disk unique index still reports

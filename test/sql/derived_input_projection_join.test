@@ -160,3 +160,119 @@ FROM openivm_compile_with_facts('m_don',
 0	true	true
 
 endloop
+
+# Derived join maintenance uses its own table even when native publication sharing is enabled.
+statement ok
+SET openivm_shared_native_publication = true;
+CREATE TABLE shared_scope_source(a INT, b INT);
+CREATE TABLE shared_scope_partner(a INT, x INT);
+INSERT INTO shared_scope_source VALUES (1,1),(2,3),(2,4),(3,5),(NULL,8);
+INSERT INTO shared_scope_partner VALUES (1,10),(2,20),(3,30),(NULL,40);
+CREATE VIEW q_shared_scope AS
+SELECT d.a, r.x FROM (SELECT DISTINCT a FROM shared_scope_source) d
+JOIN shared_scope_partner r ON d.a IS NOT DISTINCT FROM r.a;
+CREATE MATERIALIZED VIEW m_shared_scope AS SELECT * FROM q_shared_scope;
+CREATE MATERIALIZED VIEW m_shared_scope_legacy AS SELECT * FROM q_shared_scope;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name IN (
+    'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_',
+    'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_');
+----
+2
+
+# Recreate the backing relation used before the eligibility check. The public MV and its consumers
+# continue to read the published table while the refresh separates maintenance storage.
+statement ok
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_;
+DROP TABLE openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_;
+CREATE VIEW openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_ AS SELECT * EXCLUDE (openivm_ordinal) FROM openivm_visible___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_;
+UPDATE openivm_views SET sql_string = '
+    SELECT d.a,r.x FROM (
+        SELECT a, count(*) AS openivm_distinct_count FROM memory.main.shared_scope_source GROUP BY a
+    ) d JOIN memory.main.shared_scope_partner r ON d.a IS NOT DISTINCT FROM r.a'
+WHERE view_sql_name='m_shared_scope_legacy';
+CREATE MATERIALIZED VIEW m_shared_scope_down AS SELECT * FROM m_shared_scope_legacy;
+
+query II
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name IN ('m_shared_scope', 'm_shared_scope_down', 'm_shared_scope_legacy') ORDER BY view_sql_name;
+----
+m_shared_scope	2
+m_shared_scope_down	2
+m_shared_scope_legacy	2
+
+statement ok
+INSERT INTO shared_scope_source VALUES (1,9),(1,10),(3,7),(NULL,14),(7,3);
+UPDATE shared_scope_source SET b=6 WHERE a=1 AND b=9;
+DELETE FROM shared_scope_source WHERE a=7 OR (a=2 AND b=3);
+INSERT INTO shared_scope_partner VALUES (1,99),(4,50),(NULL,80);
+UPDATE shared_scope_partner SET x=25 WHERE a=2;
+DELETE FROM shared_scope_partner WHERE a=4 OR (a=1 AND x=99);
+
+statement ok
+PRAGMA refresh('m_shared_scope');
+PRAGMA refresh('m_shared_scope_legacy');
+
+foreach view m_shared_scope m_shared_scope_legacy m_shared_scope_down
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name IN (
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_',
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_')),
+       (SELECT count(*) FROM duckdb_views() WHERE view_name IN (
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f7065_',
+            'openivm_data___openivm_mv_6d656d6f7279_6d61696e_6d5f7368617265645f73636f70655f6c6567616379_')),
+       (SELECT count(*) FROM openivm_views WHERE view_sql_name IN ('m_shared_scope', 'm_shared_scope_legacy') AND type=2);
+----
+2	0	2
+
+# The counted input retains the older stored-plan shape, so delta rows alone do not prove its affected keys.
+query TIII
+SELECT p.view_sql_name, bool_or(starts_with(lower(s.sql), 'drop view')), bool_or(contains(s.sql,'openivm_affected_')),
+       bool_or(contains(s.sql,'openivm_current_'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation='refresh' AND p.view_sql_name IN ('m_shared_scope', 'm_shared_scope_legacy')
+GROUP BY p.view_sql_name ORDER BY p.view_sql_name;
+----
+m_shared_scope	true	true	false
+m_shared_scope_legacy	true	true	true
+
+statement ok
+INSERT INTO shared_scope_source VALUES (2,3),(4,4),(NULL,9);
+UPDATE shared_scope_source SET b=5 WHERE a=4;
+DELETE FROM shared_scope_source WHERE a=4 OR a=3;
+UPDATE shared_scope_partner SET x=45 WHERE a IS NULL;
+
+statement ok
+PRAGMA refresh('m_shared_scope');
+PRAGMA refresh('m_shared_scope_legacy');
+
+foreach view m_shared_scope m_shared_scope_legacy m_shared_scope_down
+
+query II
+SELECT (SELECT count(*) FROM (FROM {view} EXCEPT ALL FROM q_shared_scope)),
+       (SELECT count(*) FROM (FROM q_shared_scope EXCEPT ALL FROM {view}));
+----
+0	0
+
+endloop
+
+query TI
+SELECT p.view_sql_name, bool_or(starts_with(lower(s.sql), 'drop view'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation='refresh' AND p.view_sql_name IN ('m_shared_scope', 'm_shared_scope_legacy')
+  AND p.version=(SELECT max(version) FROM openivm_compiled_programs WHERE operation='refresh' AND view_sql_name=p.view_sql_name)
+GROUP BY p.view_sql_name ORDER BY p.view_sql_name;
+----
+m_shared_scope	false
+m_shared_scope_legacy	false

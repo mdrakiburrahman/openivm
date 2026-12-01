@@ -165,6 +165,7 @@ string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,
                                 const vector<string> &column_names, const string &delta_ts_filter);
+string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect);
 string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect);
 // When `upsert_keys`, `recompute_temp_table` and the data table's `upsert_columns` are supplied, emits
 // a keyed MERGE upsert that never deletes and re-inserts the same key inside one transaction. Required
@@ -212,15 +213,17 @@ string BaseTableNameFromDeltaKey(const string &delta_key);
 string BuildStandardDeltaRowsSQL(const string &delta_table_sql, const string &last_update,
                                  const string &extra_predicate = "");
 string BuildGroupRecomputeDeltaRowsSQL(const GroupRecomputeDeltaSpec &spec, bool deleted_only = false);
+string SnapshotDeltaWatermarkSQL(const string &delta_table_sql);
 
 // `upsert_columns` and `upsert_types` describe the data table when it carries a unique key index.
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
-                           const vector<LogicalType> &upsert_types, bool cross_system,
+                           const vector<LogicalType> &upsert_types, bool cross_system, bool caller_transaction,
                            const string &attached_catalog = "", const string &attached_schema = "",
                            const string &catalog_prefix = "", const string &metadata_prefix = "",
                            string *out_post_meta = nullptr, vector<string> *deferred_cleanup = nullptr,
-                           const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "");
+                           const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "",
+                           const string &shared_data_table = "");
 
 // True when no active delta touches a LEFT/FULL OUTER JOIN null-extended source.
 bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_name,

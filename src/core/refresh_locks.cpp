@@ -255,7 +255,12 @@ void MutationGate::RecordSourceCommit(const string &source, idx_t catalog_oid, t
 
 bool MutationGate::HasSourceCommitAfter(const string &source, idx_t catalog_oid, VisibilityBound snapshot) {
 	std::lock_guard<mutex> guard(lock);
-	return sources.at(catalog_oid).at(source)->last_write_commit >= snapshot;
+	auto catalog = sources.find(catalog_oid);
+	if (catalog == sources.end()) {
+		return false;
+	}
+	auto admission = catalog->second.find(source);
+	return admission != catalog->second.end() && admission->second->last_write_commit >= snapshot;
 }
 
 void MutationGate::UnlockSource(const void *owner, const string &source, idx_t catalog_oid, bool publication,
@@ -573,6 +578,31 @@ void TransactionalMVLockState::VerifySourceSnapshot(const string &catalog, const
 		throw TransactionException("OpenIVM cannot establish source capture from an older source snapshot for "
 		                           "'%s'; retry the transaction",
 		                           SqlUtils::FullName(catalog, schema, table));
+	}
+}
+
+void TransactionalMVLockState::VerifyRefreshSourceSnapshot(const string &catalog, const string &schema,
+                                                           const string &table, bool hook_may_write) {
+	auto sql_name = SqlUtils::FullName(catalog, schema, table);
+	auto source = StringUtil::Lower(sql_name);
+	{
+		lock_guard<mutex> guard(state_lock);
+		if (!hook_may_write && !source_write_admissions.count(source)) {
+			return;
+		}
+	}
+	auto &source_catalog = Catalog::GetCatalog(owner, Identifier(catalog));
+	if (!source_catalog.IsDuckCatalog()) {
+		return;
+	}
+	auto snapshot = DuckTransaction::Get(owner, source_catalog).GetSnapshotView().visibility_bound;
+	// The mutation gate prevents any new tracked commit. A source already written
+	// by this transaction can have local deltas after an invisible committed delta.
+	if (gate->HasSourceCommitAfter(source, source_catalog.GetOid(), snapshot)) {
+		OPENIVM_DEBUG_PRINT("[REFRESH] Source %s has a commit outside the caller snapshot\n", sql_name.c_str());
+		throw TransactionException("OpenIVM transactional refresh cannot advance the delta cursor for '%s' "
+		                           "across a commit outside the caller snapshot; retry the transaction",
+		                           sql_name);
 	}
 }
 

@@ -5,6 +5,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/parser_plan_helpers.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/published_view.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/sql_utils.hpp"
 #include "rules/column_hider.hpp"
@@ -344,12 +345,18 @@ static bool RewriteStoredViewQuery(ClientContext &context, Connection &con, Refr
 			return true;
 		}
 		auto internal_location = metadata.GetInternalLocation(view_name);
+		bool shared_storage = SharesNativePublicationStorage(context, internal_location.catalog_name,
+		                                                     internal_location.schema_name, view_name);
 		auto &data = Catalog::GetEntry<TableCatalogEntry>(
 		    context,
 		    QualifiedName(Identifier(internal_location.catalog_name), Identifier(internal_location.schema_name),
-		                  Identifier(IncrementalTableNames::DataTableName(view_name))));
+		                  Identifier(shared_storage ? PublishedViewName(view_name)
+		                                            : IncrementalTableNames::DataTableName(view_name))));
 		vector<string> output_columns;
 		for (auto &column : data.GetColumns().Physical()) {
+			if (shared_storage && column.Name().GetIdentifierName() == openivm::PUBLISHED_ORDINAL_COL) {
+				continue;
+			}
 			output_columns.push_back(column.Name().GetIdentifierName());
 		}
 		PreserveTopLevelOutputAliases(stmt, output_columns);

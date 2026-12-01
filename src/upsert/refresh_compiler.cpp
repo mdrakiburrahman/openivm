@@ -1255,11 +1255,17 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 			auto type = column.GetType();
 			auto witness = SqlUtils::ValueIdentitySQL(name, type);
 			if (dialect != SqlDialect::DUCKDB && StringUtil::StartsWith(witness, "openivm_internal_value_key(")) {
-				if (dialect != SqlDialect::SPARK || type.id() != LogicalTypeId::INTERVAL) {
-					throw NotImplementedException(
-					    "Lossless group-recompute identity for this type requires native DuckDB execution");
+				if (dialect == SqlDialect::SPARK) {
+					auto spark_name = DialectQuoteIdent(column.GetName().GetIdentifierName(), dialect);
+					witness = type.id() == LogicalTypeId::INTERVAL ? "CAST(" + spark_name + " AS STRING)"
+					                                               : SqlUtils::SparkFloatingValueSQL(spark_name, type);
+					if (witness != spark_name) {
+						witnesses += ", " + witness;
+						continue;
+					}
 				}
-				witness = "CAST(" + name + " AS STRING)";
+				throw NotImplementedException(
+				    "Lossless group-recompute identity for this type requires native DuckDB execution");
 			}
 			if (!witness.empty()) {
 				witnesses += ", " + witness;
@@ -1276,6 +1282,7 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
                                                 const GroupRecomputeOutputOptions &output = {},
                                                 SqlDialect dialect = SqlDialect::DUCKDB) {
 	string current_temp = SqlUtils::QuoteIdentifier("openivm_current_" + view_name);
+	current_temp = QualifySparkRefreshStage(current_temp, data_table, dialect);
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
 	string current = "SELECT *" + witnesses + " FROM " + current_temp;
 	string stored = "SELECT *" + witnesses + " FROM " + data_table;
@@ -2383,7 +2390,7 @@ string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, con
 string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
                               const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
-                              string *appended_rows) {
+                              string *appended_rows, bool name_insert_columns, const string &net_table) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2394,6 +2401,7 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		                            data_table, delta_view);
 	}
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
+	auto insert_target = name_insert_columns ? data_table + " (" + select_columns + ")" : data_table;
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
 
 	if (insert_only) {
@@ -2406,7 +2414,7 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		if (appended_rows) {
 			*appended_rows = rows;
 		}
-		return "INSERT INTO " + data_table + " " + rows + ";\n";
+		return "INSERT INTO " + insert_target + " " + rows + ";\n";
 	}
 
 	// Consolidate and delete copies by the same representation-aware identity. SQL equality
@@ -2476,6 +2484,12 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	string cte_body = "SELECT " + StringUtil::Join(net_columns, ", ") + ",\n    SUM(" + mul + ") AS _net\n  FROM " +
 	                  delta_view + ts_where + "\n  GROUP BY " + StringUtil::Join(group_keys, ", ") + "\n  HAVING SUM(" +
 	                  mul + ") != 0";
+	string prepare_net;
+	if (!net_table.empty()) {
+		// Shared publication consumes the same net tuples that drive this upsert.
+		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body + ";\n";
+		cte_body = "SELECT * FROM " + net_table;
+	}
 
 	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
 	// negative net tuples to the MV first so duplicate ranking only touches affected
@@ -2510,11 +2524,11 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	string insert_query = "WITH openivm_net AS (\n  " + cte_body +
 	                      "\n)\n"
 	                      "INSERT INTO " +
-	                      data_table + " SELECT " + select_columns +
+	                      insert_target + " SELECT " + select_columns +
 	                      "\nFROM openivm_net, generate_series(1, openivm_net._net::BIGINT)\nWHERE "
 	                      "openivm_net._net > 0;\n";
 
-	return delete_query + insert_query;
+	return prepare_net + delete_query + insert_query;
 }
 
 string CompileFullRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix,
@@ -2570,9 +2584,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		string rendered;
 		const auto &query = output.render_query ? (rendered = output.render_query(view_query_sql, output.data_columns))
 		                                        : view_query_sql;
+		const auto &identity_source = output.identity_source.empty() ? data_table : output.identity_source;
 		return BuildCurrentDiffGroupRecomputeSQL(
 		    view_name, data_table, query, group_columns, catalog_prefix, emit_cascade_delta,
-		    RepresentationWitnesses(context, data_table, dialect), output, dialect);
+		    RepresentationWitnesses(context, identity_source, dialect), output, dialect);
 	};
 
 	string affected_temp_table = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);

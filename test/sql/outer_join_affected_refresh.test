@@ -60,7 +60,7 @@ foreach view lh fh
 foreach cascade false true
 
 query II
-SELECT count(*) FILTER (WHERE starts_with(sql, 'CREATE TABLE openivm_affected_')
+SELECT count(*) FILTER (WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`main`\.`openivm_affected_')
                         AND contains(sql, 'openivm_delta_a') AND contains(sql, 'openivm_delta_d')),
        count(*) FILTER (WHERE regexp_matches(lower(sql),
           'create( or replace)? temp(orary)? table|::integer|count_star\(|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
@@ -74,7 +74,7 @@ endloop
 endloop
 
 query II
-SELECT count(*) FILTER (WHERE starts_with(sql, 'CREATE TABLE openivm_current_')),
+SELECT count(*) FILTER (WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`main`\.`openivm_current_')),
        count(*) FILTER (WHERE regexp_matches(lower(sql), 'create( or replace)? temp(orary)? table|::integer|try\('))
 FROM openivm_compile_with_facts('mv_expr', '{"target_dialect":"spark","compile_only":true}');
 ----
@@ -253,3 +253,145 @@ SELECT (SELECT count(*) FROM (SELECT signbit(k), s, n FROM mv_signed
 0	0
 
 endloop
+
+# Spark EXCEPT ALL normalizes signed zeros, including those nested in arrays
+# and structs. Compare their encoded values and restore the types on publish.
+statement ok
+CREATE TABLE nested_l(id INTEGER);
+CREATE TABLE nested_r(id INTEGER, v DOUBLE);
+INSERT INTO nested_l VALUES (1),(2),(3);
+INSERT INTO nested_r VALUES (1,'-0.0'::DOUBLE),(2,2);
+CREATE VIEW expected_nested AS
+SELECT nested_l.id, struct_pack(v := nested_r.v, vals := [nested_r.v]) AS payload
+FROM nested_l LEFT JOIN nested_r ON nested_l.id % 7 = nested_r.id;
+CREATE MATERIALIZED VIEW mv_nested AS
+SELECT nested_l.id, struct_pack(v := nested_r.v, vals := [nested_r.v]) AS payload
+FROM nested_l LEFT JOIN nested_r ON nested_l.id % 7 = nested_r.id;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_nested';
+----
+2
+
+query III
+WITH program AS MATERIALIZED (
+    SELECT stmt_order, sql
+    FROM openivm_compile_with_facts('mv_nested',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+), stage AS (
+    SELECT stmt_order, regexp_extract(sql, '^CREATE TABLE (.*) AS', 1) AS relation
+    FROM program
+    WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`main`\.`openivm_current_')
+)
+SELECT (SELECT count(*) FROM stage),
+       (SELECT count(*) FROM program, stage
+        WHERE program.stmt_order < stage.stmt_order AND starts_with(sql, 'DROP TABLE IF EXISTS ' || relation)),
+       count(*) FILTER (WHERE starts_with(lower(sql), 'insert into')
+                         AND contains(sql, 'openivm_delta___openivm_mv_')
+                         AND contains(sql, 'transform(') AND contains(sql, 'struct(')
+                         AND contains(sql, ' AS STRING)')
+                         AND contains(sql, ' AS DOUBLE)') AND contains(sql, 'EXCEPT ALL'))
+FROM program;
+----
+1	0	1
+
+statement ok
+DELETE FROM nested_r WHERE id = 1;
+INSERT INTO nested_r VALUES (1,'0.0'::DOUBLE),(2,4),(3,5);
+UPDATE nested_r SET v = v + 1 WHERE id IN (2,3);
+DELETE FROM nested_r WHERE id = 3;
+
+statement ok
+PRAGMA refresh('mv_nested');
+
+query II
+WITH actual AS (
+    SELECT *, signbit(payload.v) AS sign_v, signbit(payload.vals[1]) AS sign_element FROM mv_nested
+), expected AS (
+    SELECT *, signbit(payload.v) AS sign_v, signbit(payload.vals[1]) AS sign_element FROM expected_nested
+)
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+# A safe CASE join key stays on source-delta discovery. The NULL-padded
+# STRUCT branch only needs Spark's inferred CASE type, and split sessions
+# must address all persistent stages in the view's internal schema.
+statement ok
+CREATE SCHEMA ivm_scratch;
+SET openivm_internal_schema = 'ivm_scratch';
+CREATE TABLE case_l(id INTEGER);
+CREATE TABLE case_r(id INTEGER, payload STRUCT(v DOUBLE));
+INSERT INTO case_l VALUES (1),(2),(NULL);
+INSERT INTO case_r VALUES (1,{'v':'-0.0'::DOUBLE});
+CREATE VIEW expected_case AS
+SELECT case_l.id, case_r.payload FROM case_l LEFT JOIN case_r
+ON (CASE WHEN case_l.id < 0 THEN 0 ELSE case_l.id END) = case_r.id;
+CREATE MATERIALIZED VIEW mv_case AS
+SELECT case_l.id, case_r.payload FROM case_l LEFT JOIN case_r
+ON (CASE WHEN case_l.id < 0 THEN 0 ELSE case_l.id END) = case_r.id;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_case';
+----
+2
+
+query IIIII
+WITH program AS MATERIALIZED (
+    SELECT stmt_order, sql
+    FROM openivm_compile_with_facts('mv_case',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+), stages AS (
+    SELECT stmt_order, regexp_extract(sql, '^CREATE TABLE ([^ ]+) AS', 1) AS relation
+    FROM program
+    WHERE regexp_matches(sql, '^CREATE TABLE `[^`]+`\.`ivm_scratch`\.`openivm_(old|affected)_')
+)
+SELECT (SELECT count(*) FROM stages),
+       (SELECT count(*) FROM program, stages
+        WHERE program.stmt_order < stages.stmt_order AND starts_with(sql, 'DROP TABLE IF EXISTS ' || relation)),
+       (SELECT count(*) FROM program, stages
+        WHERE program.stmt_order > stages.stmt_order AND starts_with(sql, 'DROP TABLE IF EXISTS ' || relation)),
+       count(*) FILTER (WHERE contains(sql, 'openivm_current_')),
+       count(*) FILTER (WHERE starts_with(lower(sql), 'insert into')
+                         AND contains(sql, 'openivm_delta___openivm_mv_')
+                         AND contains(sql, 'struct(') AND contains(sql, ' AS STRING)')
+                         AND contains(sql, ' AS DOUBLE)') AND contains(sql, 'EXCEPT ALL'))
+FROM program;
+----
+2	0	2	0	1
+
+statement ok
+DELETE FROM case_r WHERE id = 1;
+INSERT INTO case_r VALUES (1,{'v':'0.0'::DOUBLE}),(2,{'v':5}),(3,{'v':7});
+UPDATE case_r SET payload = {'v':6.0} WHERE id IN (2,3);
+DELETE FROM case_r WHERE id = 3;
+
+statement ok
+PRAGMA refresh('mv_case');
+
+query II
+WITH actual AS (SELECT *, signbit(payload.v) AS sign_v FROM mv_case),
+     expected AS (SELECT *, signbit(payload.v) AS sign_v FROM expected_case)
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+# A fresh compilation after a failed execution must not reuse its staged relations.
+query II
+WITH first_compile AS MATERIALIZED (
+    SELECT sql FROM openivm_compile_with_facts('mv_nested',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+    WHERE starts_with(sql, 'CREATE TABLE')
+), second_compile AS MATERIALIZED (
+    SELECT sql FROM openivm_compile_with_facts('mv_nested',
+         '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":true}')
+    WHERE starts_with(sql, 'CREATE TABLE')
+)
+SELECT count(*), count(*) FILTER (WHERE a.sql = b.sql)
+FROM first_compile a, second_compile b
+WHERE contains(a.sql, 'openivm_current_') AND contains(b.sql, 'openivm_current_')
+  AND NOT contains(a.sql, 'EXCEPT ALL') AND NOT contains(b.sql, 'EXCEPT ALL');
+----
+1	0

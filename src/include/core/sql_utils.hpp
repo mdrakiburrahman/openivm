@@ -35,6 +35,8 @@ public:
 	                                        const string &total_count);
 	// Whether SQL comparison can equate different string bytes, including nested strings.
 	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
+	// Encode floating values for Spark set operations, or restore their original types.
+	static string SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode = false);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
 	// Like ValueIdentitySQL, for values that are only compared or grouped, never stored.
 	static string ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
@@ -154,7 +156,7 @@ public:
 	static string BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
 	                                    const vector<string> &unique_keys = {}, const string &temp_table = "",
 	                                    const vector<string> &columns = {},
-	                                    const vector<LogicalType> &column_types = {});
+	                                    const vector<LogicalType> &column_types = {}, bool insert_by_name = false);
 	// Upserts `source` rows into a data table keyed by a UNIQUE index. Callers delete NULL-containing
 	// keys first. Matched rows are updated in the target's storage order (see the definition).
 	static string BuildKeyedUpsertSQL(const string &data_table, const string &source, const vector<string> &keys,
