@@ -6,7 +6,9 @@
 #include "rules/column_hider.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -133,7 +135,7 @@ bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const 
 	return probe->Collection().GetValue(0, 0).GetValue<bool>();
 }
 
-string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
+string BuildPublishViewSQL(ClientContext &context, const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
@@ -180,14 +182,32 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		OPENIVM_DEBUG_PRINT("[PUBLISH] Appending visible projection delta for %s\n", view_name.c_str());
 		return sql + clear_delta;
 	}
-	auto null_safe_match = [&](const vector<string> &match_columns) {
+	D_ASSERT(columns.size() == column_types.size());
+	case_insensitive_map_t<string> output_collations;
+	if (ducklake && dialect == SqlDialect::DUCKDB) {
+		for (idx_t i = 0; i < columns.size(); i++) {
+			if (SqlUtils::IsCollatedString(column_types[i], "")) {
+				output_collations.emplace(columns[i], StringType::GetCollation(column_types[i]));
+			}
+		}
+	}
+	auto null_safe_match = [&](const vector<string> &match_columns, bool scope_keys) {
 		return StringUtil::Join(match_columns, match_columns.size(), " AND ", [&](const string &column) {
 			auto quoted = quote(column);
-			return "v." + quoted + " IS NOT DISTINCT FROM d." + quoted;
+			auto left = "v." + quoted;
+			auto right = "d." + quoted;
+			auto match = output_collations.find(column);
+			if (match != output_collations.end()) {
+				// Scope by the logical partition collation, then replace the exact physical spelling.
+				auto collate = " COLLATE " + quote(scope_keys ? match->second : "binary");
+				left += collate;
+				right += collate;
+			}
+			return left + " IS NOT DISTINCT FROM " + right;
 		});
 	};
-	string equality = null_safe_match(columns);
-	string scope = null_safe_match(scope_columns);
+	string equality = null_safe_match(columns, false);
+	string scope = null_safe_match(scope_columns, true);
 	string scoped_query = query;
 	const auto &old_relation = previous_rows.empty() ? visible : previous_rows;
 	string old_query = "SELECT * FROM " + old_relation;
@@ -208,23 +228,16 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
-	// Keep sign-only and spelling-only changes so downstream expressions observe the new value.
-	D_ASSERT(columns.size() == column_types.size());
+	// Keep sign-only and spelling-only changes when computing the published delta.
 	string group_list = column_list;
-	idx_t zero_sign_keys = 0;
-	RowIdentity identity {"", dialect};
+	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
 	for (idx_t index = 0; index < columns.size(); index++) {
-		if (column_types[index].IsFloating()) {
-			group_list += ", " + SqlUtils::NegativeZeroSQL(quoted_columns[index], dialect);
-			zero_sign_keys++;
-		} else {
-			auto key = identity.KeySQL(quoted_columns[index], column_types[index]);
-			if (!key.empty()) {
-				group_list += ", " + key;
-			}
+		auto identity =
+		    SqlUtils::ComparisonIdentitySQL(quoted_columns[index], column_types[index], dialect, default_collation);
+		if (!identity.empty()) {
+			group_list += ", " + identity;
 		}
 	}
-	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu zero-sign grouping keys for %s\n", zero_sign_keys, view_name.c_str());
 	sql += create + changes + " AS SELECT " + column_list + ", SUM(" + weight + ") AS " + weight +
 	       " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
 	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +
@@ -268,16 +281,32 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 
 string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &maintenance_delta,
                                      const string &pending, const vector<string> &publication_columns,
-                                     const string &metadata_table, const vector<string> &delta_metadata_tables) {
+                                     const string &metadata_table, const vector<string> &delta_metadata_tables,
+                                     const string &net_table, bool consumers_absent) {
 	auto name = SqlUtils::DeltaName(PublishedViewName(view_name));
 	auto target = prefix + SqlUtils::QuoteIdentifier(name);
+	if (consumers_absent) {
+		return "DELETE FROM " + target + ";\n";
+	}
 	auto columns = SqlUtils::JoinQuotedColumns(publication_columns);
 	auto consumers = RefreshMetadata::BuildDeltaConsumersSQL(target, name, metadata_table, delta_metadata_tables);
+	string source;
+	if (net_table.empty()) {
+		source = "SELECT * FROM " + maintenance_delta + " WHERE openivm_multiplicity > 0" +
+		         (pending.empty() ? "" : " AND (" + pending + ")");
+	} else {
+		auto repeats = SqlUtils::BuildRowRepetitionSQL("abs(n._net)", "repetitions", SqlDialect::DUCKDB);
+		source = "SELECT n.*, CAST(sign(n._net) AS INTEGER) AS openivm_multiplicity FROM " + net_table + " n" + repeats;
+	}
 	auto sql = "INSERT INTO " + target + " (" + columns + ", openivm_multiplicity, openivm_timestamp) SELECT " +
 	           columns + ", openivm_multiplicity, " + openivm::UTC_NOW_SQL + " FROM (SELECT *, CAST(0 AS BIGINT) AS " +
-	           openivm::PUBLISHED_ORDINAL_COL + " FROM " + maintenance_delta +
-	           (pending.empty() ? "" : " WHERE " + pending) + ") openivm_pending WHERE EXISTS (" + consumers + ");\n";
-	return sql + RefreshMetadata::BuildDeltaCleanupSQL(target, name, metadata_table, nullptr, delta_metadata_tables);
+	           openivm::PUBLISHED_ORDINAL_COL + " FROM (" + source + ") signed_rows) openivm_pending WHERE EXISTS (" +
+	           consumers + ");\n";
+	if (!net_table.empty()) {
+		sql += "DROP TABLE " + net_table + ";\n";
+	}
+	return sql + RefreshMetadata::BuildDeltaCleanupSQL(target, name, metadata_table, nullptr, delta_metadata_tables, "",
+	                                                   "", "", true);
 }
 
 } // namespace duckdb

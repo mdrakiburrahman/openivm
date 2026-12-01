@@ -3,10 +3,12 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/sql_utils.hpp"
+#include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_internal.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
@@ -2277,18 +2279,20 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	return result;
 }
 
-string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
-                                 const vector<LogicalType> &column_types, const string &delta_ts_filter,
-                                 const string &catalog_prefix, bool insert_only, string *appended_rows) {
+string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, const string &view_name,
+                                 const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                 const string &delta_ts_filter, const string &catalog_prefix, bool insert_only,
+                                 string *appended_rows) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 	string delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
-	return CompileProjectionDelta(data_table, delta_view, column_names, column_types, delta_ts_filter, insert_only,
-	                              appended_rows);
+	return CompileProjectionDelta(context, dialect, data_table, delta_view, column_names, column_types, delta_ts_filter,
+	                              insert_only, appended_rows);
 }
 
-string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
+string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
+                              const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
-                              string *appended_rows, bool name_insert_columns) {
+                              string *appended_rows, bool name_insert_columns, const string &net_table) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2301,7 +2305,6 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
 	auto insert_target = name_insert_columns ? data_table + " (" + select_columns + ")" : data_table;
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
-	string match_conditions = SqlUtils::BuildNullSafeMatch(data_columns, "v", "d");
 
 	if (insert_only) {
 		// Insert-only fast path: append projected delta rows directly. Do not run the signed net
@@ -2316,45 +2319,100 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		return "INSERT INTO " + insert_target + " " + rows + ";\n";
 	}
 
-	// Separate SQL-equal zero representations in both consolidation and copy
-	// deletion. Otherwise a sign-only replacement disappears, or deletes a copy
-	// with the opposite sign from a mixed bag.
+	// Consolidate and delete copies by the same representation-aware identity. SQL equality
+	// merges values that projections can still tell apart: collated strings, signed zeros,
+	// interval components and such values nested in composite types.
 	D_ASSERT(column_names.size() == column_types.size());
-	string group_columns = select_columns;
+	const bool native = dialect == SqlDialect::DUCKDB;
+	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
+	vector<string> net_columns, group_keys, row_keys, match_keys, identity_filters;
+	string identity_columns;
+	idx_t next_identity_index = 0;
 	for (idx_t index = 0; index < column_names.size(); index++) {
-		if (column_types[index].IsFloating()) {
-			auto column = SqlUtils::QuoteIdentifier(column_names[index]);
-			group_columns += ", " + SqlUtils::NegativeZeroSQL(column);
-			match_conditions += " AND (" + SqlUtils::NegativeZeroSQL("v." + column) + ") = (" +
-			                    SqlUtils::NegativeZeroSQL("d." + column) + ")";
+		if (column_names[index] == mul) {
+			continue;
 		}
+		auto column = SqlUtils::QuoteIdentifier(column_names[index]);
+		const auto &type = column_types[index];
+		if (native && SqlUtils::IsCollatedString(type, default_collation)) {
+			// Group, match and rank collated strings by their bytes alone. This keeps distinct spellings apart
+			// and avoids applying the collation to every row of the view while joining it.
+			auto binary = [](const string &value) {
+				return "(" + value + ") COLLATE \"binary\"";
+			};
+			net_columns.push_back(binary(column) + " AS " + column);
+			group_keys.push_back(binary(column));
+			row_keys.push_back(binary(column));
+			match_keys.push_back(binary("v." + column) + " IS NOT DISTINCT FROM " + binary("d." + column));
+			continue;
+		}
+		net_columns.push_back(column);
+		group_keys.push_back(column);
+		row_keys.push_back(column);
+		match_keys.push_back("v." + column + " IS NOT DISTINCT FROM d." + column);
+		auto identity = [&](const string &value) {
+			return SqlUtils::ComparisonIdentitySQL(value, type, dialect, default_collation);
+		};
+		auto unqualified = identity(column);
+		if (unqualified.empty()) {
+			continue;
+		}
+		group_keys.push_back(unqualified);
+		if (!native) {
+			match_keys.push_back("(" + identity("v." + column) + ") IS NOT DISTINCT FROM (" + identity("d." + column) +
+			                     ")");
+			row_keys.push_back(unqualified);
+			continue;
+		}
+		// Carry the identity of each net tuple, and compare it only on rows that already match it
+		// under SQL equality, so the materialized view is not scanned with the identity function.
+		string alias;
+		do {
+			alias = "openivm_identity_" + to_string(next_identity_index++);
+		} while (ContainsCI(data_columns, alias));
+		auto identity_column = SqlUtils::QuoteIdentifier(alias);
+		net_columns.push_back(unqualified + " AS " + identity_column);
+		identity_columns += ", d." + identity_column;
+		row_keys.push_back(identity_column);
+		identity_filters.push_back("(" + unqualified + ") IS NOT DISTINCT FROM " + identity_column);
 	}
-	OPENIVM_DEBUG_PRINT("[CompileProjectionDelta] Preserving zero signs in tuple consolidation for %s\n",
-	                    data_table.c_str());
+	OPENIVM_DEBUG_PRINT("[CompileProjectionDelta] Compiled representation-aware tuple consolidation for %s (%zu "
+	                    "identity filters)\n",
+	                    data_table.c_str(), identity_filters.size());
 
 	// Consolidate deltas into net changes per distinct tuple (1 pass over delta_view).
 	// _net > 0 = net insertions, _net < 0 = net deletions. With integer weights this is
 	// just SUM(weight) — no CASE round-trip needed.
-	string cte_body = "SELECT " + select_columns + ",\n    SUM(" + mul + ") AS _net\n  FROM " + delta_view + ts_where +
-	                  "\n  GROUP BY " + group_columns + "\n  HAVING SUM(" + mul + ") != 0";
+	string cte_body = "SELECT " + StringUtil::Join(net_columns, ", ") + ",\n    SUM(" + mul + ") AS _net\n  FROM " +
+	                  delta_view + ts_where + "\n  GROUP BY " + StringUtil::Join(group_keys, ", ") + "\n  HAVING SUM(" +
+	                  mul + ") != 0";
+	string prepare_net;
+	if (!net_table.empty()) {
+		// Shared publication consumes the same net tuples that drive this upsert.
+		prepare_net = "CREATE TEMP TABLE " + net_table + " AS " + cte_body + ";\n";
+		cte_body = "SELECT * FROM " + net_table;
+	}
 
 	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
 	// negative net tuples to the MV first so duplicate ranking only touches affected
 	// candidates, not the whole materialized view.
+	string matches = "  SELECT v.rowid, " + delete_candidate_columns + ", d._net" + identity_columns + "\n  FROM " +
+	                 data_table + " v JOIN openivm_delete_net d ON " + StringUtil::Join(match_keys, " AND ");
+	string candidates = identity_filters.empty()
+	                        ? "openivm_delete_candidates AS (\n" + matches + "\n)"
+	                        : "openivm_delete_matches AS MATERIALIZED (\n" + matches +
+	                              "\n), openivm_delete_candidates AS (\n  SELECT * FROM openivm_delete_matches WHERE " +
+	                              StringUtil::Join(identity_filters, " AND ") + "\n)";
 	string delete_query = "WITH openivm_net AS (\n  " + cte_body +
 	                      "\n)\n"
 	                      ", openivm_delete_net AS (\n"
 	                      "  SELECT * FROM openivm_net WHERE _net < 0\n"
-	                      "), openivm_delete_candidates AS (\n"
-	                      "  SELECT v.rowid, " +
-	                      delete_candidate_columns +
-	                      ", d._net\n"
-	                      "  FROM " +
-	                      data_table + " v JOIN openivm_delete_net d ON " + match_conditions +
-	                      "\n), openivm_ranked_deletes AS (\n"
+	                      "), " +
+	                      candidates +
+	                      ", openivm_ranked_deletes AS (\n"
 	                      "  SELECT rowid, _net,\n"
 	                      "    ROW_NUMBER() OVER (PARTITION BY " +
-	                      group_columns +
+	                      StringUtil::Join(row_keys, ", ") +
 	                      " ORDER BY rowid) AS _rn\n"
 	                      "  FROM openivm_delete_candidates\n"
 	                      ")\n"
@@ -2372,7 +2430,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	                      "\nFROM openivm_net, generate_series(1, openivm_net._net::BIGINT)\nWHERE "
 	                      "openivm_net._net > 0;\n";
 
-	return delete_query + insert_query;
+	return prepare_net + delete_query + insert_query;
 }
 
 string CompileFullRecompute(const string &view_name, const string &view_query_sql, const string &catalog_prefix,

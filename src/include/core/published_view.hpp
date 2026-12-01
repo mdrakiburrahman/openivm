@@ -17,7 +17,7 @@ bool SharesNativePublicationStorage(ClientContext &context, const string &catalo
                                     const string &view_name);
 string BuildSnapshotPublicationSQL(Connection &con, const string &catalog, const string &published,
                                    const string &data_table, const string &query);
-string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
+string BuildPublishViewSQL(ClientContext &context, const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns = {},
                            const string &timestamp_sql = "", SqlDialect dialect = SqlDialect::DUCKDB,
@@ -29,6 +29,7 @@ bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const 
                                 const string &metadata_table, const vector<string> &delta_metadata_tables);
 string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &maintenance_delta,
                                      const string &pending, const vector<string> &publication_columns,
-                                     const string &metadata_table, const vector<string> &delta_metadata_tables);
+                                     const string &metadata_table, const vector<string> &delta_metadata_tables,
+                                     const string &net_table, bool consumers_absent);
 
 } // namespace duckdb

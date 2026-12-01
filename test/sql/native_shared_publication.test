@@ -220,3 +220,47 @@ SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm_visi
        (SELECT count(*) FROM duckdb_views() WHERE view_name LIKE 'openivm_data_%');
 ----
 0	0
+
+# The source changes, but every projected tuple stays the same.
+statement ok
+SET openivm_shared_native_publication=true;
+
+statement ok
+CREATE TABLE modulo_source AS SELECT i AS v FROM range(1000) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW modulo_parent AS SELECT v % 1000 AS k FROM modulo_source;
+
+statement ok
+CREATE MATERIALIZED VIEW modulo_child AS SELECT k, COUNT(*) AS n FROM modulo_parent GROUP BY k;
+
+statement ok
+UPDATE modulo_source SET v=v+1000;
+
+statement ok
+PRAGMA refresh('modulo_parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM modulo_parent EXCEPT ALL SELECT v % 1000 FROM modulo_source)),
+       (SELECT count(*) FROM (SELECT v % 1000 FROM modulo_source EXCEPT ALL FROM modulo_parent));
+----
+0	0
+
+statement ok
+SET VARIABLE publication_count_sql = (SELECT 'SELECT count(*) FROM openivm_delta_openivm_visible_' || view_name
+                                       FROM openivm_views WHERE view_sql_name='modulo_parent');
+
+query I
+FROM query(getvariable('publication_count_sql'));
+----
+0
+
+statement ok
+PRAGMA refresh('modulo_child');
+
+query II
+WITH expected AS (SELECT v % 1000 AS k, COUNT(*) AS n FROM modulo_source GROUP BY k)
+SELECT (SELECT count(*) FROM (FROM modulo_child EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM modulo_child));
+----
+0	0
