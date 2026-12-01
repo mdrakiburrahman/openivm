@@ -56,13 +56,19 @@ static vector<unique_ptr<Expression>> OutputColumnRefs(LogicalOperator &op) {
 
 /// Replace LOGICAL_DISTINCT with LOGICAL_AGGREGATE + COUNT(*).
 /// Returns whether a DISTINCT state aggregate replaced `node` itself.
-static bool RewriteDistinct(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &node) {
+static bool RewriteDistinct(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &node,
+                            bool joined_input = false) {
 	// A projection can drop DISTINCT keys or map them to duplicate output rows, so a child's count is
 	// internal state. DISTINCT ON picks winners by ORDER BY, not by full-row multiplicity.
-	if (node->type != LogicalOperatorType::LOGICAL_DISTINCT ||
+	if (joined_input || node->type != LogicalOperatorType::LOGICAL_DISTINCT ||
 	    node->Cast<LogicalDistinct>().distinct_type == DistinctType::DISTINCT_ON) {
+		// An inner join consumes the set itself. Retaining DISTINCT makes its key-only scope visible
+		// to affected-row discovery, with no usage count carried through the join.
+		const bool child_joined_input = joined_input || node->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+		                                (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		                                 node->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER);
 		for (auto &child : node->children) {
-			RewriteDistinct(context, binder, child);
+			RewriteDistinct(context, binder, child, child_joined_input);
 		}
 		return false;
 	}

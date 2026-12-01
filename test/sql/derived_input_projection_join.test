@@ -1,0 +1,156 @@
+# name: test/sql/derived_input_projection_join.test
+# description: Projection joins over deduplicated and null-extended inputs
+# group: [sql]
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon = true;
+
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE t(a INT, b INT);
+CREATE TABLE r(a INT, x INT);
+INSERT INTO t VALUES (1, 1), (2, 3), (2, 4), (3, 5), (NULL, 10);
+INSERT INTO r VALUES (1, 10), (2, 20), (3, 30), (NULL, 10);
+
+statement ok
+CREATE MATERIALIZED VIEW m_dist AS SELECT d.a, r.x
+FROM (SELECT DISTINCT a FROM t) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_don AS SELECT d.a, d.b, r.x
+FROM (SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_nested AS SELECT d.a, d.x, z.b
+FROM (SELECT p.a, r.x FROM t p LEFT JOIN r ON p.a = r.a) d JOIN t z ON d.a IS NOT DISTINCT FROM z.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_mat AS
+WITH u AS MATERIALIZED (SELECT a AS ka FROM t UNION SELECT a FROM r)
+SELECT p.ka AS la, q.ka AS ra FROM u p JOIN u q ON p.ka IS NOT DISTINCT FROM q.ka;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_inline AS
+WITH u AS NOT MATERIALIZED (SELECT a AS ka FROM t UNION SELECT a FROM r)
+SELECT p.ka AS la, q.ka AS ra FROM u p JOIN u q ON p.ka IS NOT DISTINCT FROM q.ka;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_join AS
+SELECT u.a, r.x FROM (SELECT a FROM t UNION SELECT a FROM r) u JOIN r ON u.a IS NOT DISTINCT FROM r.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_dist_repeat AS
+SELECT p.a AS la, p.b AS lb, q.a AS ra, q.b AS rb FROM (SELECT DISTINCT a, b FROM t) p
+JOIN (SELECT DISTINCT a, b FROM t) q ON p.a IS NOT DISTINCT FROM q.a;
+
+statement ok
+CREATE MATERIALIZED VIEW m_union_repeat AS
+SELECT p.a AS la, q.a AS ra FROM (SELECT a FROM t UNION SELECT a FROM r) p
+JOIN (SELECT a FROM t UNION SELECT a FROM r) q ON p.a IS NOT DISTINCT FROM q.a;
+
+statement ok
+CREATE VIEW q_dist AS SELECT d.a, r.x
+FROM (SELECT DISTINCT a FROM t) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+CREATE VIEW q_don AS SELECT d.a, d.b, r.x
+FROM (SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b) d JOIN r ON d.a IS NOT DISTINCT FROM r.a;
+CREATE VIEW q_nested AS SELECT d.a, d.x, z.b
+FROM (SELECT p.a, r.x FROM t p LEFT JOIN r ON p.a = r.a) d JOIN t z ON d.a IS NOT DISTINCT FROM z.a;
+CREATE VIEW q_dist_repeat AS
+SELECT p.a AS la, p.b AS lb, q.a AS ra, q.b AS rb FROM (SELECT DISTINCT a, b FROM t) p
+JOIN (SELECT DISTINCT a, b FROM t) q ON p.a IS NOT DISTINCT FROM q.a;
+CREATE VIEW q_union AS SELECT a AS la, a AS ra FROM t UNION SELECT a, a FROM r;
+CREATE VIEW q_union_mat AS FROM q_union;
+CREATE VIEW q_union_inline AS FROM q_union;
+CREATE VIEW q_union_repeat AS FROM q_union;
+CREATE VIEW q_union_join AS
+SELECT u.a, r.x FROM (SELECT a FROM t UNION SELECT a FROM r) u JOIN r ON u.a IS NOT DISTINCT FROM r.a;
+
+query II
+SELECT view_sql_name, type FROM openivm_views ORDER BY view_sql_name;
+----
+m_dist	2
+m_dist_repeat	2
+m_don	2
+m_nested	2
+m_union_inline	6
+m_union_join	6
+m_union_mat	2
+m_union_repeat	6
+
+# Winner replacement, first and last matches, conflicting operations on both tables, and an empty/refilled source.
+loop batch 0 3
+
+statement ok
+DELETE FROM t;
+INSERT INTO t SELECT * FROM (VALUES (1, 2), (1, 5), (2, 3), (NULL, 10), (4, 4)) AS v(a, b) WHERE {batch} <> 1;
+INSERT INTO t VALUES (1, 90), (1, 91), (NULL, 9);
+UPDATE t SET b = 6 WHERE a = 1 AND b = 90;
+DELETE FROM t WHERE a = 1 AND b = 91;
+DELETE FROM r;
+INSERT INTO r SELECT * FROM (VALUES (2, 20), (NULL, 10), (4, 50)) AS v(a, x) WHERE {batch} <> 1;
+INSERT INTO r VALUES (1, 10), (8, 8), (1, 99);
+UPDATE r SET a = 3 WHERE a = 1 AND x = 10;
+DELETE FROM r WHERE a = 1 AND x = 99;
+DELETE FROM t WHERE {batch} = 1;
+DELETE FROM r WHERE {batch} = 1;
+
+foreach view dist dist_repeat don nested union_inline union_join union_mat union_repeat
+
+statement ok
+PRAGMA refresh('m_{view}');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_{view} EXCEPT ALL FROM q_{view})),
+       (SELECT COUNT(*) FROM (FROM q_{view} EXCEPT ALL FROM m_{view}));
+----
+0	0
+
+endloop
+
+endloop
+
+# A shared DISTINCT input feeds both sides. One changed tuple can meet an unchanged tuple
+# of the same key, so replacing that CTE with changed rows alone cannot find all output keys.
+statement ok
+INSERT INTO t VALUES (1, 200);
+
+statement ok
+PRAGMA refresh('m_dist_repeat');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_dist_repeat EXCEPT ALL FROM q_dist_repeat)),
+       (SELECT COUNT(*) FROM (FROM q_dist_repeat EXCEPT ALL FROM m_dist_repeat));
+----
+0	0
+
+# A replacement winner can be absent from the delta. A repeated DISTINCT/UNION can
+# also read the same probe twice after CTE sharing. Independent arms keep a scoped program.
+query TII
+SELECT p.view_sql_name, bool_or(contains(s.sql, 'openivm_current_')),
+       bool_or(contains(s.sql, 'openivm_affected_') AND contains(s.sql, 'openivm_delta_t'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh'
+  AND p.version = (SELECT max(version) FROM openivm_compiled_programs
+                   WHERE view_name = p.view_name AND operation = 'refresh')
+GROUP BY p.view_sql_name ORDER BY p.view_sql_name;
+----
+m_dist	false	true
+m_dist_repeat	true	false
+m_don	true	false
+m_nested	false	true
+m_union_inline	true	false
+m_union_join	false	true
+m_union_mat	true	false
+m_union_repeat	true	false
+
+query I
+SELECT COUNT(*)
+FROM openivm_compile_with_facts('m_don', '{"compile_only":true,"target_dialect":"spark"}')
+WHERE contains(lower(sql), 'try(') OR contains(lower(sql), 'openivm_internal_value_key')
+   OR contains(lower(sql), 'list_transform') OR contains(lower(sql), 'unnest(range');
+----
+0

@@ -537,6 +537,14 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		                        "output_cols=" + to_string(output_names.size()));
 
 		auto lpts_start = create_profile_now();
+		// Repeated deduplicating inputs can survive CTE compaction under remapped bindings.
+		// Check the generated references before selecting it as the stored projection.
+		const bool check_join_selection_names =
+		    (post_rewrite_facts.aggregates.size() > 1 ||
+		     (post_rewrite_facts.analysis.found_distinct &&
+		      post_rewrite_facts.source_occurrences.size() > post_rewrite_facts.source_table_info.size())) &&
+		    output_names.size() == visible_output_count && time_travel_pins.Empty() &&
+		    HasDerivedProjectionJoinInput(local_view_query, false);
 		auto serialize_plan = [&](unique_ptr<LogicalOperator> &candidate) {
 			// CREATE MATERIALIZED VIEW always stores the view body in DuckDB's own dialect.
 			// Refresh-time target dialects are selected per CompileFacts.
@@ -545,6 +553,14 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
 			auto cte_list = AstToCteList(*ast, dialect);
 			auto sql = SqlUtils::StripTrailingSemicolon(cte_list->ToQuery(true, output_names));
+			if (check_join_selection_names) {
+				auto statement = SqlUtils::TryParseSelect(sql);
+				if (!statement) {
+					throw InternalException("Serialized join over a derived input is invalid");
+				}
+				Planner validation(context);
+				validation.CreatePlan(std::move(statement));
+			}
 			initial_load_ast = std::move(ast);
 			return sql;
 		};

@@ -1529,6 +1529,25 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		break;
 	}
 	case RefreshType::SIMPLE_PROJECTION: {
+		if (metadata.HasJoin(view_name) && HasDerivedProjectionJoinInput(view_query_sql, source_has_left_join)) {
+			auto keys = SqlUtils::WithoutMultiplicity(column_names);
+			auto delta_specs = build_group_recompute_specs();
+			ApplyGroupRecomputeSourceOccurrences(delta_specs, metadata.GetGroupRecomputeSourceOccurrences(view_name));
+			const bool has_source_deletes =
+			    fast_paths.retracts_on_insert ||
+			    (active_facts.compile_only ? !active_facts.assume_insert_only
+			                               : !refresh_delta_activity || refresh_delta_activity->any_has_deletes);
+			emit_cascade_delta_for_recompute = active_facts.force_view_delta_cascade;
+			upsert_query = CompileGroupRecompute(*con.context, view_name, view_query_sql, keys, delta_specs,
+			                                     internal_catalog_prefix, emit_cascade_delta_for_recompute,
+			                                     GroupRecomputeAffectedMode::SOURCE_DELTA, "", has_source_deletes,
+			                                     active_facts.target_dialect);
+			refresh_plan.skip_projection_key_delta = true;
+			use_transient_mv_delta = false;
+			OPENIVM_DEBUG_PRINT("[UPSERT] Scoping projection refresh through a derived join input for %s\n",
+			                    view_name.c_str());
+			break;
+		}
 		if (!has_full_outer && !has_left_join &&
 		    TryBuildDuckLakeProjectionKeyRefresh(
 		        metadata, con, view_name, delta_table_names, data_table, view_query_sql, view_catalog_name,
@@ -1953,9 +1972,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		has_downstream = true;
 	}
 	bool recompute_handles_own_cascade_delta =
-	    aggregate_outcome.handled_cascade_delta ||
-	    (emit_cascade_delta_for_recompute && (dispatch_refresh_type == RefreshType::WINDOW_PARTITION ||
-	                                          dispatch_refresh_type == RefreshType::GROUP_RECOMPUTE));
+	    aggregate_outcome.handled_cascade_delta || emit_cascade_delta_for_recompute;
 	bool split_safe_full_refresh_cascade =
 	    dispatch_refresh_type == RefreshType::FULL_REFRESH && active_facts.target_dialect == SqlDialect::SPARK;
 	auto build_snapshot_companion = [&]() {
