@@ -90,7 +90,8 @@ string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, con
 string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
                               const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
-                              bool insert_only = false, string *appended_rows = nullptr);
+                              bool insert_only = false, string *appended_rows = nullptr,
+                              bool name_insert_columns = false, const string &net_table = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
