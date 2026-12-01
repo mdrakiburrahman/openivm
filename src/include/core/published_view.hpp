@@ -27,9 +27,9 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 // Whether any view consumes the visible delta, read with the predicate the publication SQL embeds.
 bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const string &prefix,
                                 const string &metadata_table, const vector<string> &delta_metadata_tables);
-string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &maintenance_delta,
-                                     const string &pending, const vector<string> &publication_columns,
-                                     const string &metadata_table, const vector<string> &delta_metadata_tables,
-                                     const string &net_table, bool consumers_absent);
+string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &appended_rows,
+                                     const vector<string> &publication_columns, const string &metadata_table,
+                                     const vector<string> &delta_metadata_tables, const string &net_table,
+                                     bool consumers_absent);
 
 } // namespace duckdb

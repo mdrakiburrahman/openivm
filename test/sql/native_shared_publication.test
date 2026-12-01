@@ -190,7 +190,21 @@ SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
 ----
 0	0
 
-# A replacement can use the separate publication path while the child keeps its source.
+# Leave a committed parent change pending when replacement switches to separate publication.
+statement ok
+INSERT INTO events VALUES (11,5,120), (12,6,130), (13,7,140);
+UPDATE events SET reading=131 WHERE id IN (11,12);
+DELETE FROM events WHERE id=11;
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
 statement ok
 CREATE OR REPLACE VIEW expected_parent AS SELECT k, reading AS v FROM events ORDER BY id DESC LIMIT 2;
 
@@ -262,5 +276,65 @@ query II
 WITH expected AS (SELECT v % 1000 AS k, COUNT(*) AS n FROM modulo_source GROUP BY k)
 SELECT (SELECT count(*) FROM (FROM modulo_child EXCEPT ALL FROM expected)),
        (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM modulo_child));
+----
+0	0
+
+# Full refresh clears the publication rows the last child never consumed.
+statement ok
+INSERT INTO modulo_source VALUES (10000);
+PRAGMA refresh('modulo_parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM modulo_parent EXCEPT ALL SELECT v % 1000 FROM modulo_source)),
+       (SELECT count(*) FROM (SELECT v % 1000 FROM modulo_source EXCEPT ALL FROM modulo_parent));
+----
+0	0
+
+query I
+FROM query(getvariable('publication_count_sql'));
+----
+1
+
+statement ok
+DROP MATERIALIZED VIEW modulo_child;
+UPDATE modulo_source SET v=v+1 WHERE v=10000;
+SET openivm_refresh_mode='full';
+PRAGMA refresh('modulo_parent');
+SET openivm_refresh_mode='incremental';
+
+query II
+SELECT (SELECT count(*) FROM (FROM modulo_parent EXCEPT ALL SELECT v % 1000 FROM modulo_source)),
+       (SELECT count(*) FROM (SELECT v % 1000 FROM modulo_source EXCEPT ALL FROM modulo_parent));
+----
+0	0
+
+query I
+FROM query(getvariable('publication_count_sql'));
+----
+0
+
+# An insert-only running window consumes each duplicate copy from its shared parent.
+statement ok
+SET openivm_running_window_incremental=true;
+CREATE TABLE running_source (k INT, t INT);
+INSERT INTO running_source VALUES (1,1);
+CREATE VIEW running_expected AS SELECT k,t,COUNT(*) OVER (PARTITION BY k ORDER BY t) AS n FROM running_source;
+CREATE MATERIALIZED VIEW running_parent AS SELECT k,t FROM running_source;
+CREATE MATERIALIZED VIEW running_child AS SELECT k,t,COUNT(*) OVER (PARTITION BY k ORDER BY t) AS n FROM running_parent;
+INSERT INTO running_source VALUES (1,2),(1,2);
+PRAGMA refresh('running_parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM running_parent EXCEPT ALL FROM running_source)),
+       (SELECT count(*) FROM (FROM running_source EXCEPT ALL FROM running_parent));
+----
+0	0
+
+statement ok
+PRAGMA refresh('running_child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM running_child EXCEPT ALL FROM running_expected)),
+       (SELECT count(*) FROM (FROM running_expected EXCEPT ALL FROM running_child));
 ----
 0	0

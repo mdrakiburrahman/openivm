@@ -279,10 +279,10 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 	return sql + clear_delta;
 }
 
-string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &maintenance_delta,
-                                     const string &pending, const vector<string> &publication_columns,
-                                     const string &metadata_table, const vector<string> &delta_metadata_tables,
-                                     const string &net_table, bool consumers_absent) {
+string BuildSharedProjectionDeltaSQL(const string &view_name, const string &prefix, const string &appended_rows,
+                                     const vector<string> &publication_columns, const string &metadata_table,
+                                     const vector<string> &delta_metadata_tables, const string &net_table,
+                                     bool consumers_absent) {
 	auto name = SqlUtils::DeltaName(PublishedViewName(view_name));
 	auto target = prefix + SqlUtils::QuoteIdentifier(name);
 	if (consumers_absent) {
@@ -292,8 +292,9 @@ string BuildSharedProjectionDeltaSQL(const string &view_name, const string &pref
 	auto consumers = RefreshMetadata::BuildDeltaConsumersSQL(target, name, metadata_table, delta_metadata_tables);
 	string source;
 	if (net_table.empty()) {
-		source = "SELECT * FROM " + maintenance_delta + " WHERE openivm_multiplicity > 0" +
-		         (pending.empty() ? "" : " AND (" + pending + ")");
+		D_ASSERT(!appended_rows.empty());
+		// Downstream row-based consumers need one signed record per appended copy.
+		source = "SELECT *, CAST(1 AS INTEGER) AS openivm_multiplicity FROM (" + appended_rows + ") openivm_appended";
 	} else {
 		auto repeats = SqlUtils::BuildRowRepetitionSQL("abs(n._net)", "repetitions", SqlDialect::DUCKDB);
 		source = "SELECT n.*, CAST(sign(n._net) AS INTEGER) AS openivm_multiplicity FROM " + net_table + " n" + repeats;

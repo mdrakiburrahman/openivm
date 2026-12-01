@@ -849,8 +849,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	}
 	auto publish_shared_full_refresh = [&](string refresh_sql) {
-		if (!shared_storage || publication_consumers_absent) {
+		if (!shared_storage) {
 			return refresh_sql;
+		}
+		if (publication_consumers_absent) {
+			auto delta = SqlUtils::DeltaName(PublishedViewName(view_name));
+			return refresh_sql + "DELETE FROM " + publication_prefix + SqlUtils::QuoteIdentifier(delta) + ";\n";
 		}
 		// Full refresh has no signed projection delta to forward. Compare
 		// the visible bag before and after the shared table is updated.
@@ -1642,7 +1646,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 			upsert_query = CompileProjectionDelta(context, active_facts.target_dialect, data_table, delta_view_name,
 			                                      column_names, column_types, delta_ts_filter, skip_proj_delete,
-			                                      nullptr, true, shared_projection_net);
+			                                      publication_consumers_absent ? nullptr : &appended_projection_rows,
+			                                      true, shared_projection_net);
 			break;
 		}
 		if (!has_full_outer && !has_left_join &&
@@ -2385,8 +2390,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	if (shared_storage) {
 		if (!use_full_recompute) {
 			publication_sql = BuildSharedProjectionDeltaSQL(
-			    view_name, publication_prefix, delta_view_name, delta_ts_filter, publication_columns,
-			    delta_metadata_table, delta_metadata_tables, shared_projection_net, publication_consumers_absent);
+			    view_name, publication_prefix, appended_projection_rows, publication_columns, delta_metadata_table,
+			    delta_metadata_tables, shared_projection_net, publication_consumers_absent);
 		}
 	} else if (!publication_query.empty()) {
 		vector<string> scope_columns = window_publication_keys;
