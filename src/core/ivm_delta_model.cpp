@@ -237,6 +237,9 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 		}
 		return;
 	}
+	if (model.type == RefreshType::AGGREGATE_HAVING && analysis.found_left_join) {
+		model.has_left_join_nullable = BuildLeftJoinNullableSources(facts, model.left_join_nullable_sources);
+	}
 	if (model.type != RefreshType::SIMPLE_PROJECTION || analysis.found_full_outer) {
 		return;
 	}
