@@ -2514,6 +2514,73 @@ SELECT count(*) FROM (
 ----
 0
 
+# Keep the order of raw DuckLake window results even when the sort value is hidden.
+statement ok
+SET SESSION default_order = 'DESC';
+CREATE TABLE dl.hidden_order_src (id INT, k VARCHAR, v INT, label VARCHAR);
+INSERT INTO dl.hidden_order_src VALUES (1,'a',5,'C'),(2,'a',8,'B'),(3,'b',10,'Z'),(4,'c',2,'a'),(5,'d',9,'D');
+CREATE VIEW dl.hidden_order_expected AS
+    SELECT id, k, sum(v) OVER (PARTITION BY k ORDER BY id ASC) AS total
+    FROM dl.hidden_order_src ORDER BY lower(label) DESC, id ASC;
+CREATE MATERIALIZED VIEW dl.hidden_order_mv AS
+    SELECT id, k, sum(v) OVER (PARTITION BY k ORDER BY id ASC) AS total
+    FROM dl.hidden_order_src ORDER BY lower(label) DESC, id ASC;
+CREATE VIEW dl.hidden_order_bound_expected AS
+    SELECT id, k, sum(v) OVER (PARTITION BY k ORDER BY id ASC) AS total
+    FROM dl.hidden_order_src ORDER BY lower(label) DESC, id ASC LIMIT 2 OFFSET 1;
+CREATE MATERIALIZED VIEW dl.hidden_order_bound_mv AS
+    SELECT id, k, sum(v) OVER (PARTITION BY k ORDER BY id ASC) AS total
+    FROM dl.hidden_order_src ORDER BY lower(label) DESC, id ASC LIMIT 2 OFFSET 1;
+
+statement ok
+CREATE VIEW quoted_order_expected AS
+    SELECT id, k AS "k,c", sum(v) OVER (PARTITION BY k ORDER BY id ASC) AS total
+    FROM dl.hidden_order_src ORDER BY "k,c" DESC, id ASC LIMIT 2;
+CREATE MATERIALIZED VIEW quoted_order_mv AS
+    SELECT id, k AS "k,c", sum(v) OVER (PARTITION BY k ORDER BY id ASC) AS total
+    FROM dl.hidden_order_src ORDER BY "k,c" DESC, id ASC LIMIT 2;
+
+foreach mv dl.hidden_order dl.hidden_order_bound quoted_order
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = regexp_extract('{mv}_mv', '[^.]+$');
+----
+5
+
+endloop
+
+query III
+SELECT (SELECT list(id) FROM dl.hidden_order_mv) = [3,5,1,2,4],
+       (SELECT list(id) FROM dl.hidden_order_bound_mv) = [5,1],
+       (SELECT list(id) FROM quoted_order_mv) = [5,4];
+----
+true	true	true
+
+statement ok
+INSERT INTO dl.hidden_order_src VALUES (6,'d',2,'y'),(7,'c',4,'X');
+UPDATE dl.hidden_order_src SET label='x' WHERE id IN (2,7);
+DELETE FROM dl.hidden_order_src WHERE id IN (1,7);
+
+foreach mv dl.hidden_order dl.hidden_order_bound quoted_order
+
+statement ok
+PRAGMA refresh('{mv}_mv');
+
+query II
+SELECT count(*), (SELECT list(id) FROM {mv}_mv) = (SELECT list(id) FROM {mv}_expected)
+FROM (
+    (FROM {mv}_mv EXCEPT ALL FROM {mv}_expected)
+    UNION ALL
+    (FROM {mv}_expected EXCEPT ALL FROM {mv}_mv)
+);
+----
+0	true
+
+endloop
+
+statement ok
+RESET SESSION default_order;
+
 # The raw feed and both sides of the partition refresh use the window key's binary collation.
 statement ok
 SET SESSION default_collation = 'nocase';
