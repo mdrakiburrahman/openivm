@@ -2897,9 +2897,8 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 	return drop_program.sql;
 }
 
-// Unlike pragma preprocessing, post-bind runs when this particular statement
-// is prepared, after earlier statements in a native batch have executed. It
-// defers generated SQL binding until each preceding physical step has finished.
+// The post-bind hook renders lifecycle SQL after earlier client statements have
+// executed. Each generated statement binds after the preceding step finishes.
 void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (statement.plan && statement.plan->type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = statement.plan->Cast<LogicalGet>();
