@@ -33,6 +33,8 @@
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/planner.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -366,26 +368,38 @@ public:
 	//! Whether delta substitution needs a proof: an active derived input or a filtering/outer join
 	//! may yield values that cannot be discovered by evaluating the query over the changed rows.
 	bool NeedsRewrite(QueryNode &node, bool root = true) {
+		bool needs_rewrite = false;
 		for (auto &cte : node.cte_map.map) {
 			ctes[cte.first.GetIdentifierName()].may_change = MayChange(*cte.second->query_node);
-			if (NeedsRewrite(*cte.second->query_node, false)) {
-				return true;
-			}
+			needs_rewrite |= NeedsRewrite(*cte.second->query_node, false);
 		}
 		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 			auto &setop = node.Cast<SetOperationNode>();
-			return std::any_of(setop.children.begin(), setop.children.end(),
-			                   [&](auto &child) { return NeedsRewrite(*child, root); });
+			for (auto &child : setop.children) {
+				needs_rewrite |= NeedsRewrite(*child, root);
+			}
+			return needs_rewrite;
 		}
 		if (node.type != QueryNodeType::SELECT_NODE) {
 			return true;
 		}
 		auto &select = node.Cast<SelectNode>();
-		return (!root && MayChange(select) && !IsRowLocal(select)) ||
-		       (select.from_table && NeedsRewrite(*select.from_table));
+		if (!root && MayChange(select)) {
+			if (IsRowLocal(select)) {
+				has_changed_deduplication |=
+				    !select.groups.group_expressions.empty() ||
+				    std::any_of(select.modifiers.begin(), select.modifiers.end(),
+				                [](const auto &m) { return m->type == ResultModifierType::DISTINCT_MODIFIER; });
+			} else {
+				needs_rewrite = true;
+			}
+		}
+		needs_rewrite |= select.from_table && NeedsRewrite(*select.from_table);
+		return needs_rewrite;
 	}
 
 	bool has_group_expressions = false;
+	bool has_changed_deduplication = false;
 	bool has_join = false;
 	bool uses_mark_probe = false;
 	//! A null-supplying side was rewritten by RewriteNullExtension.
@@ -581,9 +595,10 @@ private:
 		auto &join = ref.Cast<JoinRef>();
 		bool filtering = join.type == JoinType::SEMI || join.type == JoinType::ANTI || join.type == JoinType::MARK;
 		bool may_share_probe = join.type == JoinType::INNER && MayChange(*join.left) && MayChange(*join.right);
+		bool needs_rewrite = NeedsRewrite(*join.left);
+		needs_rewrite |= NeedsRewrite(*join.right);
 		return filtering || (IsRightOuterJoin(join.type) && MayChange(*join.left)) ||
-		       (IsLeftOuterJoin(join.type) && MayChange(*join.right)) || may_share_probe || NeedsRewrite(*join.left) ||
-		       NeedsRewrite(*join.right);
+		       (IsLeftOuterJoin(join.type) && MayChange(*join.right)) || may_share_probe || needs_rewrite;
 	}
 
 	// The aliases that qualify the columns of a FROM subtree.
@@ -997,6 +1012,32 @@ struct FilteringJoinVariant {
 	//! Widening with deleted rows is sound only when every input below the root is row-local.
 	bool row_local_view = false;
 };
+
+static bool DeduplicationMayChangeValueIdentity(const LogicalOperator &node, const string &collation) {
+	if (node.type == LogicalOperatorType::LOGICAL_DISTINCT ||
+	    (node.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && node.expressions.empty() &&
+	     !node.Cast<LogicalAggregate>().groups.empty())) {
+		if (std::any_of(node.types.begin(), node.types.end(), [&](const LogicalType &type) {
+			    return SqlUtils::EqualityCanHideValueIdentity(type) ||
+			           SqlUtils::ContainsCollatedString(type, collation);
+		    })) {
+			return true;
+		}
+	}
+	return std::any_of(node.children.begin(), node.children.end(),
+	                   [&](const auto &child) { return DeduplicationMayChangeValueIdentity(*child, collation); });
+}
+
+static bool DeduplicationMayChangeValueIdentity(ClientContext &context, SelectStatement &query) {
+	bool result = false;
+	context.RunFunctionInTransaction([&] {
+		Planner planner(context);
+		planner.CreatePlan(query.Copy());
+		planner.plan->ResolveOperatorTypes();
+		result = DeduplicationMayChangeValueIdentity(*planner.plan, Settings::Get<DefaultCollationSetting>(context));
+	});
+	return result;
+}
 
 // Whether the view may join a derived input or contain a filtering/outer join. A false positive only costs a parse.
 static bool MayHaveAffectedVariantRewrite(const string &sql) {
@@ -2648,7 +2689,13 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		// NeedsRewrite, so such views parse each textual variant.
 		parse_each_variant = HasExpressionSubquery(*view_tree->node);
 		FilteringJoinAffectedRewriter analysis(context, changed_sources);
-		rewrite_variants = parse_each_variant || analysis.NeedsRewrite(*view_tree->node);
+		rewrite_variants = analysis.NeedsRewrite(*view_tree->node) || parse_each_variant;
+		// A changed DISTINCT can expose an untouched SQL-equal row with a different value identity,
+		// such as +0.0 after deleting -0.0. No delta-only probe can discover that representative.
+		if (analysis.has_changed_deduplication && DeduplicationMayChangeValueIdentity(context, *view_tree)) {
+			OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff for a changing derived DISTINCT\n");
+			return current_diff();
+		}
 		if (!rewrite_variants) {
 			// Nothing changes, so the plain view gives the join flags for widening.
 			if (!analysis.Rewrite(*view_tree->node, true)) {

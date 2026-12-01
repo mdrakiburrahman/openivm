@@ -234,6 +234,122 @@ WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_filtered';
 ----
 false	true
 
+# TOP_K may contribute a refill key absent from the source delta and from the old winners.
+statement ok
+CREATE TABLE refill_source(id INT);
+CREATE TABLE refill_dim(id INT, label VARCHAR);
+INSERT INTO refill_source VALUES (1), (2), (3);
+INSERT INTO refill_dim VALUES (2, 'keep'), (3, 'refill');
+CREATE VIEW q_refill AS SELECT p.id, d.label
+FROM (SELECT id FROM refill_source ORDER BY id LIMIT 2) p JOIN refill_dim d USING (id);
+CREATE MATERIALIZED VIEW m_refill AS SELECT p.id, d.label
+FROM (SELECT id FROM refill_source ORDER BY id LIMIT 2) p JOIN refill_dim d USING (id);
+
+statement ok
+DELETE FROM refill_source WHERE id = 1;
+PRAGMA refresh('m_refill');
+
+query III
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'm_refill'),
+       (SELECT COUNT(*) FROM (FROM m_refill EXCEPT ALL FROM q_refill)),
+       (SELECT COUNT(*) FROM (FROM q_refill EXCEPT ALL FROM m_refill));
+----
+2	0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(regexp_matches(s.sql, 'LIMIT\s+2'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_refill';
+----
+false	true
+
+statement ok
+INSERT INTO refill_source VALUES (0), (12), (NULL);
+UPDATE refill_source SET id = 1 WHERE id = 0;
+DELETE FROM refill_source WHERE id = 12;
+INSERT INTO refill_dim VALUES (1, 'new'), (9, 'discard');
+UPDATE refill_dim SET label = 'winner' WHERE id = 1;
+DELETE FROM refill_dim WHERE id = 9;
+PRAGMA refresh('m_refill');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_refill EXCEPT ALL FROM q_refill)),
+       (SELECT COUNT(*) FROM (FROM q_refill EXCEPT ALL FROM m_refill));
+----
+0	0
+
+# DISTINCT can replace a representative even when its SQL-equal support survives unchanged.
+statement ok
+SET threads = 1;
+CREATE TABLE distinct_sign_source(k INT, v DOUBLE);
+CREATE TABLE distinct_sign_dim(k INT);
+INSERT INTO distinct_sign_source VALUES (1, '-0.0'::DOUBLE), (NULL, '-0.0'::DOUBLE), (NULL, 0.0);
+INSERT INTO distinct_sign_dim VALUES (1), (NULL);
+CREATE VIEW q_distinct_sign AS SELECT d.k, signbit(d.v) AS neg
+FROM (SELECT DISTINCT k, v FROM distinct_sign_source) d
+JOIN distinct_sign_dim r ON d.k IS NOT DISTINCT FROM r.k;
+CREATE MATERIALIZED VIEW m_distinct_sign AS SELECT d.k, signbit(d.v) AS neg
+FROM (SELECT DISTINCT k, v FROM distinct_sign_source) d
+JOIN distinct_sign_dim r ON d.k IS NOT DISTINCT FROM r.k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'm_distinct_sign';
+----
+2
+
+statement ok
+DELETE FROM distinct_sign_source WHERE k = 1 OR signbit(v);
+INSERT INTO distinct_sign_source VALUES (1, 0.0), (4, '-0.0'::DOUBLE), (5, 0.0);
+UPDATE distinct_sign_source SET v = 1.0 WHERE k = 4;
+DELETE FROM distinct_sign_source WHERE k = 5;
+PRAGMA refresh('m_distinct_sign');
+
+query II
+SELECT (SELECT COUNT(*) FROM (FROM m_distinct_sign EXCEPT ALL FROM q_distinct_sign)),
+       (SELECT COUNT(*) FROM (FROM q_distinct_sign EXCEPT ALL FROM m_distinct_sign));
+----
+0	0
+
+query II
+SELECT k, neg FROM m_distinct_sign ORDER BY k NULLS LAST;
+----
+1	false
+NULL	false
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(contains(s.sql, 'openivm_affected_'))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'm_distinct_sign';
+----
+true	true
+
+statement ok
+CREATE TABLE distinct_case_source(k INT, v VARCHAR COLLATE NOCASE);
+INSERT INTO distinct_case_source VALUES (1, 'A'), (1, 'a');
+CREATE VIEW q_distinct_case AS SELECT hex(d.v) AS repr
+FROM (SELECT DISTINCT k, v FROM distinct_case_source) d JOIN distinct_sign_dim r USING (k);
+CREATE MATERIALIZED VIEW m_distinct_case AS SELECT hex(d.v) AS repr
+FROM (SELECT DISTINCT k, v FROM distinct_case_source) d JOIN distinct_sign_dim r USING (k);
+
+statement ok
+DELETE FROM distinct_case_source WHERE hex(v) = '41';
+INSERT INTO distinct_case_source VALUES (3, 'Z'), (4, 'Y');
+UPDATE distinct_case_source SET v = 'z' WHERE k = 3;
+DELETE FROM distinct_case_source WHERE k = 4;
+PRAGMA refresh('m_distinct_case');
+
+query III
+SELECT (SELECT type FROM openivm_views WHERE view_sql_name = 'm_distinct_case'),
+       (SELECT COUNT(*) FROM (FROM m_distinct_case EXCEPT ALL FROM q_distinct_case)),
+       (SELECT COUNT(*) FROM (FROM q_distinct_case EXCEPT ALL FROM m_distinct_case));
+----
+2	0	0
+
+query T
+SELECT repr FROM m_distinct_case;
+----
+61
+
 # Derived join maintenance uses its own table even when native publication sharing is enabled.
 statement ok
 SET openivm_shared_native_publication = true;
