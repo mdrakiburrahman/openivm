@@ -2003,6 +2003,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	    aggregate_outcome.handled_cascade_delta || emit_cascade_delta_for_recompute;
 	bool split_safe_full_refresh_cascade =
 	    dispatch_refresh_type == RefreshType::FULL_REFRESH && active_facts.target_dialect == SqlDialect::SPARK;
+	bool split_safe_snapshot_cascade = false;
 	auto build_snapshot_companion = [&]() {
 		auto dialect = active_facts.target_dialect;
 		auto rows = BuildSignedRowLists(column_names, "", "", dialect);
@@ -2010,15 +2011,50 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		auto data_columns = SqlUtils::WithoutMultiplicity(column_names);
 		string user_cols = StringUtil::Join(data_columns, data_columns.size(), ", ",
 		                                    [&](const string &column) { return DialectQuoteIdent(column, dialect); });
+		string decoded_cols;
+		if (dialect == SqlDialect::SPARK) {
+			// A Spark set operation normalizes floating keys, including the values it returns.
+			// Compare their round-trip strings and restore their types after the difference.
+			vector<string> encoded;
+			vector<string> decoded;
+			bool has_floating = false;
+			for (idx_t i = 0; i < column_names.size(); i++) {
+				if (column_names[i] == openivm::MULTIPLICITY_COL) {
+					continue;
+				}
+				auto column = DialectQuoteIdent(column_names[i], dialect);
+				if (column_types[i].IsFloating()) {
+					has_floating = true;
+					auto type = column_types[i].id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE";
+					encoded.push_back("CAST(" + column + " AS STRING) AS " + column);
+					decoded.push_back("CAST(" + column + " AS " + type + ") AS " + column);
+				} else {
+					encoded.push_back(column);
+					decoded.push_back(column);
+				}
+			}
+			if (has_floating) {
+				user_cols = StringUtil::Join(encoded, ", ");
+				decoded_cols = StringUtil::Join(decoded, ", ");
+			}
+			split_safe_snapshot_cascade = true;
+		}
+		auto difference = [&](const string &positive, const string &negative) {
+			string query = "(SELECT " + user_cols + " FROM " + positive + " EXCEPT ALL SELECT " + user_cols + " FROM " +
+			               negative + ")";
+			if (!decoded_cols.empty()) {
+				query = "(SELECT " + decoded_cols + " FROM " + query + " openivm_encoded_rows)";
+			}
+			return query;
+		};
 		pre_companion = dialect == SqlDialect::SPARK
 		                    ? BuildRefreshStageSQL(snapshot, "SELECT * FROM " + data_table, dialect)
 		                    : "CREATE OR REPLACE TEMP TABLE " + snapshot + " AS SELECT * FROM " + data_table + ";\n";
 		post_companion = BuildDeltaResetSQL(delta_view_name, delta_ts_filter) + "INSERT INTO " + delta_view_name +
-		                 " (" + rows.columns + ") SELECT " + rows.old_rows + " FROM (SELECT " + user_cols + " FROM " +
-		                 snapshot + " EXCEPT ALL SELECT " + user_cols + " FROM " + data_table +
-		                 ") openivm_diff UNION ALL SELECT " + rows.new_rows + " FROM (SELECT " + user_cols + " FROM " +
-		                 data_table + " EXCEPT ALL SELECT " + user_cols + " FROM " + snapshot +
-		                 ") openivm_diff;\nDROP TABLE IF EXISTS " + snapshot + ";\n";
+		                 " (" + rows.columns + ") SELECT " + rows.old_rows + " FROM " +
+		                 difference(snapshot, data_table) + " openivm_diff UNION ALL SELECT " + rows.new_rows +
+		                 " FROM " + difference(data_table, snapshot) + " openivm_diff;\nDROP TABLE IF EXISTS " +
+		                 snapshot + ";\n";
 		OPENIVM_DEBUG_PRINT("[UPSERT] Pre-companion: %s\n", pre_companion.c_str());
 		OPENIVM_DEBUG_PRINT("[UPSERT] Post-companion: %s\n", post_companion.c_str());
 	};
@@ -2219,7 +2255,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	}
 	if (has_downstream) {
-		if (skip_empty_enabled && !recompute_handles_own_cascade_delta && !split_safe_full_refresh_cascade) {
+		// The Spark snapshot difference is already netted and keeps floating representations.
+		if (skip_empty_enabled && !recompute_handles_own_cascade_delta && !split_safe_full_refresh_cascade &&
+		    !split_safe_snapshot_cascade) {
 			compact_delta_view_query =
 			    BuildCompactDeltaViewSQL(view_name, delta_view_name, column_names, delta_ts_filter);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compact delta-view query:\n%s\n", compact_delta_view_query.c_str());

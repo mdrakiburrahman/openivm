@@ -63,7 +63,7 @@ query II
 SELECT count(*) FILTER (WHERE starts_with(sql, 'CREATE TABLE openivm_affected_')
                         AND contains(sql, 'openivm_delta_a') AND contains(sql, 'openivm_delta_d')),
        count(*) FILTER (WHERE regexp_matches(lower(sql),
-          'create or replace temp table|count_star\(|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
+          'create( or replace)? temp(orary)? table|::integer|count_star\(|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
 FROM openivm_compile_with_facts('mv_{view}',
     '{"target_dialect":"spark","compile_only":true,"force_view_delta_cascade":{cascade}}');
 ----
@@ -75,7 +75,7 @@ endloop
 
 query II
 SELECT count(*) FILTER (WHERE starts_with(sql, 'CREATE TABLE openivm_current_')),
-       count(*) FILTER (WHERE regexp_matches(lower(sql), 'create or replace temp table|try\('))
+       count(*) FILTER (WHERE regexp_matches(lower(sql), 'create( or replace)? temp(orary)? table|::integer|try\('))
 FROM openivm_compile_with_facts('mv_expr', '{"target_dialect":"spark","compile_only":true}');
 ----
 1	0
@@ -86,7 +86,7 @@ query II
 SELECT count(*) FILTER (WHERE starts_with(lower(sql), 'insert into')
                          AND contains(sql, 'openivm_delta___openivm_mv_')) > 0,
        count(*) FILTER (WHERE '{dialect}' = 'spark' AND regexp_matches(lower(sql),
-          'create or replace temp table|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
+          'create( or replace)? temp(orary)? table|::integer|try\(|openivm_internal_value_key|list_transform|unnest\(range'))
 FROM openivm_compile_with_facts('mv_expr',
     '{"target_dialect":"{dialect}","compile_only":true,"force_view_delta_cascade":true}');
 ----
