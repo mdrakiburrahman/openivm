@@ -485,6 +485,13 @@ static string BuildAffectedSourceRefreshSQL(const string &data_table, const stri
 	       ";\n";
 }
 
+string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect) {
+	// Compiled Spark statements may execute in separate sessions.
+	string create = dialect == SqlDialect::SPARK ? "DROP TABLE IF EXISTS " + table + ";\nCREATE TABLE "
+	                                             : "CREATE OR REPLACE TEMP TABLE ";
+	return create + table + " AS\n" + query + ";\n\n";
+}
+
 string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_query_sql,
                                   const string &affected_subquery, const string &target_alias,
                                   const string &recompute_alias, const string &affected_alias,
@@ -501,7 +508,7 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 
 	string result;
 	if (!affected_temp_table.empty()) {
-		result += "CREATE OR REPLACE TEMP TABLE " + affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
+		result += BuildRefreshStageSQL(affected_temp_table, affected_subquery, dialect);
 	}
 	if (!upsert_keys.empty() && !recompute_temp_table.empty()) {
 		// Upsert form, for data tables carrying a UNIQUE index. Materialize the recomputed rows for
@@ -514,8 +521,9 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		// be removed explicitly before the upsert to avoid duplicate groups.
 		string keep_match = SqlUtils::BuildNullSafeKeyPredicate(upsert_keys, "openivm_keep.", target_alias + ".");
 		string nullable_key = SqlUtils::BuildAnyNullPredicate(upsert_keys, target_alias + ".");
-		result += "CREATE OR REPLACE TEMP TABLE " + recompute_temp_table + " AS\nSELECT * FROM (" + view_query_sql +
-		          ") " + recompute_alias + "\nWHERE " + insert_where + ";\n\n";
+		result += BuildRefreshStageSQL(
+		    recompute_temp_table,
+		    "SELECT * FROM (" + view_query_sql + ") " + recompute_alias + "\nWHERE " + insert_where, dialect);
 		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE " + delete_where + "\n  AND ((" +
 		          nullable_key + ")\n    OR NOT EXISTS (\n  SELECT 1 FROM " + recompute_temp_table +
 		          " AS openivm_keep WHERE " + keep_match + "\n));\n\n";

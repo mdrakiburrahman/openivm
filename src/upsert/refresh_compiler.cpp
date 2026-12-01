@@ -1143,6 +1143,21 @@ static string BuildAffectedGroupCascadeSQL(const string &view_name, const string
 	       "DROP TABLE IF EXISTS " + affected_temp + ";\n";
 }
 
+static string BuildAffectedGroupRecomputeSQL(const string &view_name, const string &data_table,
+                                             const string &view_query_sql, const string &affected_subquery,
+                                             const string &affected_temp, const vector<string> &keys,
+                                             const GroupRecomputeOutputOptions &output, SqlDialect dialect) {
+	string recompute_temp = output.indexed ? SqlUtils::QuoteIdentifier("openivm_recompute_" + view_name) : "";
+	if (output.publication_scope) {
+		output.publication_scope->columns = keys;
+	}
+	auto match = SqlUtils::BuildNullSafeMatch(keys, "openivm_aff", "openivm_tgt");
+	const vector<string> no_keys;
+	return BuildAffectedKeyRefreshSQL(data_table, view_query_sql, affected_subquery, "openivm_tgt", "AS openivm_tgt",
+	                                  "openivm_aff", match, match, affected_temp, output.indexed ? keys : no_keys,
+	                                  recompute_temp, output.publication_scope, output.data_columns, dialect);
+}
+
 // Columns whose equal values can differ in representation (-0.0 and 0.0), so the current diff
 // also replaces groups whose rows change only in such a value.
 static string RepresentationWitnesses(ClientContext &context, const string &data_table, SqlDialect dialect) {
@@ -1179,7 +1194,9 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const string &data_table,
                                                 const string &view_query_sql, const vector<string> &group_columns,
                                                 const string &catalog_prefix = "", bool emit_cascade_delta = false,
-                                                const string &witnesses = "") {
+                                                const string &witnesses = "",
+                                                const GroupRecomputeOutputOptions &output = {},
+                                                SqlDialect dialect = SqlDialect::DUCKDB) {
 	string current_temp = SqlUtils::QuoteIdentifier("openivm_current_" + view_name);
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
 	string current = "SELECT *" + witnesses + " FROM " + current_temp;
@@ -1188,15 +1205,13 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 	                        current + " EXCEPT ALL " + stored + ")\n  UNION ALL\n  (" + stored + " EXCEPT ALL " +
 	                        current + ")\n) openivm_changed";
 	string current_rows = "SELECT * FROM " + current_temp;
-	string sql = "CREATE OR REPLACE TEMP TABLE " + current_temp + " AS\n" + view_query_sql + ";\n\n";
+	string sql = BuildRefreshStageSQL(current_temp, view_query_sql, dialect);
 	if (emit_cascade_delta) {
 		sql += BuildAffectedGroupCascadeSQL(view_name, data_table, current_rows, affected_temp, changed_groups,
 		                                    group_columns, catalog_prefix);
 	} else {
-		sql += BuildAffectedKeyRefreshSQL(
-		    data_table, current_rows, changed_groups, "openivm_tgt", "openivm_recompute", "openivm_aff",
-		    SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_tgt"),
-		    SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_recompute"), affected_temp);
+		sql += BuildAffectedGroupRecomputeSQL(view_name, data_table, current_rows, changed_groups, affected_temp,
+		                                      group_columns, output, dialect);
 	}
 	return sql + "DROP TABLE IF EXISTS " + current_temp + ";\n";
 }
@@ -2409,8 +2424,11 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const vector<string> &group_columns,
                              const vector<GroupRecomputeDeltaSpec> &delta_table_specs, const string &catalog_prefix,
                              bool emit_cascade_delta, GroupRecomputeAffectedMode affected_mode,
-                             const string &affected_query_sql, bool has_source_deletes, SqlDialect dialect) {
+                             const string &affected_query_sql, bool has_source_deletes, SqlDialect dialect,
+                             const GroupRecomputeOutputOptions &output) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
+	D_ASSERT(!output.render_query ||
+	         (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS && !emit_cascade_delta));
 
 	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
 	// A cascade delta was still requested, so emit the whole-view signed delta rather than
@@ -2421,9 +2439,12 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 
 	string group_csv = SqlUtils::JoinQuotedColumns(group_columns);
 	auto current_diff = [&]() {
-		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, view_query_sql, group_columns, catalog_prefix,
-		                                         emit_cascade_delta,
-		                                         RepresentationWitnesses(context, data_table, dialect));
+		string rendered;
+		const auto &query = output.render_query ? (rendered = output.render_query(view_query_sql, output.data_columns))
+		                                        : view_query_sql;
+		return BuildCurrentDiffGroupRecomputeSQL(
+		    view_name, data_table, query, group_columns, catalog_prefix, emit_cascade_delta,
+		    RepresentationWitnesses(context, data_table, dialect), output, dialect);
 	};
 
 	string affected_temp_table = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
@@ -2624,15 +2645,16 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	// EXISTS-based, NULL-safe match (IS NOT DISTINCT FROM). The affected-keys subquery is shared by
 	// DELETE and INSERT, so materialize it once per refresh instead of recomputing the same delta-
 	// scoped view query twice.
-	string match_clause = SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_tgt");
-
 	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] %zu group cols, %zu source "
 	                    "deltas, cascade delta: %s\n",
 	                    group_columns.size(), delta_table_specs.size(), emit_cascade_delta ? "enabled" : "disabled");
 	if (!emit_cascade_delta) {
-		return BuildAffectedKeyRefreshSQL(data_table, recompute_query, affected_subquery, "openivm_tgt",
-		                                  "AS openivm_tgt", "openivm_aff", match_clause, match_clause,
-		                                  affected_temp_table);
+		if (output.render_query) {
+			recompute_query = output.render_query(recompute_query, output.data_columns);
+			affected_subquery = output.render_query(affected_subquery, group_columns);
+		}
+		return BuildAffectedGroupRecomputeSQL(view_name, data_table, recompute_query, affected_subquery,
+		                                      affected_temp_table, group_columns, output, dialect);
 	}
 
 	return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table, affected_subquery,
