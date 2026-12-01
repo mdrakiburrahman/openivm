@@ -92,9 +92,11 @@ The daemon reads settings through its own connection, so use `SET GLOBAL` for se
 
 ## Batching statements
 
-Don't send `CREATE MATERIALIZED VIEW` and a `PRAGMA` on that view in one query string (one `duckdb -c "..."` argument
-or one multi-statement client call): DuckDB prepares the `PRAGMA` before the view exists, and the batch fails
-([#35](https://github.com/ila/openivm/issues/35)). Send them as separate statements.
+DuckDB executes statements in a multi-statement client call in order. A native
+refresh that runs in the caller's transaction sees earlier DDL and DML in that
+call, including uncommitted changes. Cross-system refreshes that run on helper
+connections, including DuckLake targets with implicit control metadata, read
+committed changes. Commit source writes before refreshing those views.
 
 ## Side effects of loading OpenIVM
 
@@ -133,7 +135,7 @@ run any statement. See [refresh hooks](refresh_hooks.md).
 | `locked by another OpenIVM client` | Another process holds the view's refresh lease; retry. A crashed client's lease expires after `openivm_metadata_lease_seconds`. |
 | `DuckLake source table '<table>' changed while refreshing '<view>' in each of 3 attempts` | Another client kept committing to a source during every attempt. No change was lost; refresh again once the writes pause. See [DuckLake sources changing during a refresh](#ducklake-sources-changing-during-a-refresh). |
 | `OpenIVM refresh committed; external delta cleanup deferred` | Consumed deltas in another attached database couldn't be deleted after commit. The view is correct; the rows are retried on a later refresh. |
-| `... does not exist in IVM metadata` right after `CREATE` | The statements were sent in one query string; see [batching statements](#batching-statements). |
+| `... does not exist in IVM metadata` right after `CREATE` | Check that creation succeeded and that the refresh uses the view's catalog and schema. |
 | A scheduled view stopped updating | Check that a process with the database open is still running, then `PRAGMA refresh_status('<view>')` for the effective interval and last refresh. |
 | A refresh is slower than recomputing | `PRAGMA refresh_cost('<view>')` compares the estimates; `SET openivm_profile_refresh = true` records per-step timings in `openivm_refresh_profile`. |
 | Unsure what a refresh runs | `SET openivm_files_path = '<dir>'` writes the compiled SQL; see [inspect the generated SQL](build/building.md#inspect-the-generated-sql). |
