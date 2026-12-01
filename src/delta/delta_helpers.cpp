@@ -117,17 +117,25 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 	if (type.IsFloating()) {
 		return MakeNegativeZeroExpression(context, optimizer, std::move(value));
 	}
-	// Other dialects compare strings byte-wise and lack the serialized value key; they keep SQL equality.
+	// Collated bytes and the serialized value key are native DuckDB SQL; other dialects keep SQL equality.
 	if (openivm::CompileFactsContextSlot::Get(context).target_dialect != SqlDialect::DUCKDB) {
 		return nullptr;
 	}
 	bool collated = SqlUtils::ContainsCollatedString(type, Settings::Get<DefaultCollationSetting>(context));
 	if (type.id() == LogicalTypeId::VARCHAR && collated) {
-		return optimizer.BindScalarFunction(Identifier("unhex"),
-		                                    optimizer.BindScalarFunction(Identifier("hex"), std::move(value)));
+		// The bytes under a binary collation, without copying the string through hex(). The no-op cast lets the
+		// rendered SQL carry COLLATE "binary" (see PreserveBinaryCollationsForSerialization).
+		return BoundCastExpression::CreateDefault(std::move(value), LogicalType::VARCHAR_COLLATION("binary"),
+		                                          DefaultCasts::NopCast);
 	}
-	// Strings nested in STRUCT/LIST/MAP values compare by their serialized form too.
-	if (SqlUtils::EqualityCanHideValueIdentity(type) || collated) {
+	if (collated) {
+		return optimizer.BindScalarFunction(Identifier("openivm_internal_value_key"), std::move(value));
+	}
+	if (SqlUtils::IsTextIdentityType(type)) {
+		// Grouped next to the value itself, so the text form only has to tell apart SQL-equal values.
+		return BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR);
+	}
+	if (SqlUtils::EqualityCanHideValueIdentity(type)) {
 		return optimizer.BindScalarFunction(Identifier("openivm_internal_value_key"), std::move(value));
 	}
 	return nullptr;

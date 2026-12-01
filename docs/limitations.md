@@ -253,9 +253,10 @@ other dialects.
   session option `openivm_internal_refresh_collation`, which rejects any other use). The switch
   happens when those statements execute, so a hook earlier in the program that sets the
   session's collation affects neither them nor later nodes; it is also restored if the
-  transaction ends early. Views created by a release that did not record the collation
-  (NULL) keep refreshing under the refreshing session's current collation, including one only
-  its session sets (`SET SESSION`). Parts of the user-facing
+  transaction ends early. Views without recorded creation collation generally follow the
+  refreshing session's collation, including `SET SESSION` overrides. Legacy window definitions
+  without partition metadata that proves their stored semantics keep using the database default.
+  Parts of the user-facing
   view evaluated at read time (a HAVING predicate, an `ORDER BY ... LIMIT` wrapper) follow
   the reading session's collation, like any DuckDB view.
 

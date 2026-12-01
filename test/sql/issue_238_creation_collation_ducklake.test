@@ -300,3 +300,36 @@ query I
 FROM chk('dl.n_cw', 'e_cw');
 ----
 0
+
+# A DuckLake window created by #189 can have its collation in the partition metadata alone.
+statement ok
+UPDATE openivm_views SET default_collation = NULL WHERE view_sql_name = 'n_cw';
+
+query II
+SELECT type, contains(group_columns, '"creation_collation":"nocase"') FROM openivm_views WHERE view_sql_name = 'n_cw';
+----
+5	true
+
+query T
+SELECT DISTINCT default_collation FROM openivm_compile_with_facts('dl.n_cw',
+    '{"target_dialect":"duckdb","compile_only":true}');
+----
+nocase
+
+statement ok
+INSERT INTO dl.wt VALUES (11, 1, 'aL', 1), (12, 1, 'AL', 2), (13, NULL, NULL, 3);
+UPDATE dl.wt SET name = 'al' WHERE id = 11;
+DELETE FROM dl.wt WHERE id IN (8, 12);
+
+statement ok
+PRAGMA refresh('dl.n_cw');
+
+statement ok
+SET default_collation = 'nocase';
+CREATE OR REPLACE TABLE e_cw AS SELECT id, k, name, row_number() OVER (PARTITION BY name ORDER BY id) AS rn FROM dl.wt;
+SET default_collation = '';
+
+query I
+FROM chk('dl.n_cw', 'e_cw');
+----
+0

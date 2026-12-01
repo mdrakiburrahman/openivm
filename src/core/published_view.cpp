@@ -5,7 +5,9 @@
 #include "core/sql_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -171,14 +173,32 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 		OPENIVM_DEBUG_PRINT("[PUBLISH] Appending visible projection delta for %s\n", view_name.c_str());
 		return sql + clear_delta;
 	}
-	auto null_safe_match = [&](const vector<string> &match_columns) {
+	D_ASSERT(columns.size() == column_types.size());
+	case_insensitive_map_t<string> output_collations;
+	if (ducklake && dialect == SqlDialect::DUCKDB) {
+		for (idx_t i = 0; i < columns.size(); i++) {
+			if (SqlUtils::IsCollatedString(column_types[i], "")) {
+				output_collations.emplace(columns[i], StringType::GetCollation(column_types[i]));
+			}
+		}
+	}
+	auto null_safe_match = [&](const vector<string> &match_columns, bool scope_keys) {
 		return StringUtil::Join(match_columns, match_columns.size(), " AND ", [&](const string &column) {
 			auto quoted = quote(column);
-			return "v." + quoted + " IS NOT DISTINCT FROM d." + quoted;
+			auto left = "v." + quoted;
+			auto right = "d." + quoted;
+			auto match = output_collations.find(column);
+			if (match != output_collations.end()) {
+				// Scope by the logical partition collation, then replace the exact physical spelling.
+				auto collate = " COLLATE " + quote(scope_keys ? match->second : "binary");
+				left += collate;
+				right += collate;
+			}
+			return left + " IS NOT DISTINCT FROM " + right;
 		});
 	};
-	string equality = null_safe_match(columns);
-	string scope = null_safe_match(scope_columns);
+	string equality = null_safe_match(columns, false);
+	string scope = null_safe_match(scope_columns, true);
 	string scoped_query = query;
 	string old_query = "SELECT * FROM " + visible;
 	if (!scope.empty()) {
@@ -201,15 +221,19 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	// Keep sign-only and spelling-only changes so downstream expressions observe the new value.
 	D_ASSERT(columns.size() == column_types.size());
 	string group_list = identity.KeyList(columns, column_types, "", quote);
-	idx_t zero_sign_keys = 0;
+	idx_t representation_keys = 0;
 	for (idx_t index = 0; index < columns.size(); index++) {
-		if (column_types[index].IsFloating()) {
-			group_list += ", " + SqlUtils::NegativeZeroSQL(quoted_columns[index], dialect);
-			zero_sign_keys++;
+		if (identity.KeySQL(quoted_columns[index], column_types[index]).empty()) {
+			auto key = SqlUtils::ComparisonIdentitySQL(quoted_columns[index], column_types[index], dialect,
+			                                           identity.collation);
+			if (!key.empty()) {
+				group_list += ", " + key;
+				representation_keys++;
+			}
 		}
 	}
-	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu zero-sign grouping keys (collation '%s') for %s\n", zero_sign_keys,
-	                    identity.collation.c_str(), view_name.c_str());
+	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu representation grouping keys (collation '%s') for %s\n",
+	                    representation_keys, identity.collation.c_str(), view_name.c_str());
 	sql += create + changes + " AS SELECT " + identity.GroupedSelect(columns, column_types, "", quote) + ", SUM(" +
 	       weight + ") AS " + weight + " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
 	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +

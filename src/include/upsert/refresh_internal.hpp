@@ -177,7 +177,8 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
                                   const string &affected_temp_table = "", const vector<string> &upsert_keys = {},
                                   const string &recompute_temp_table = "",
                                   RefreshPublicationScope *publication_scope = nullptr,
-                                  const vector<string> &upsert_columns = {}, SqlDialect dialect = SqlDialect::DUCKDB);
+                                  const vector<string> &upsert_columns = {}, SqlDialect dialect = SqlDialect::DUCKDB,
+                                  bool replace_affected_table = true);
 string BuildSignedMultisetDeltaInsertSQL(const string &delta_table, const string &old_source, const string &new_source,
                                          const string &statement_prefix = "");
 // Insert column list plus the select lists that project a row as a retraction (-1) or an insertion (+1).
@@ -301,14 +302,16 @@ DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeS
 
 string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                    const string &view_query_sql, const vector<string> &delta_table_names,
-                                   const vector<string> &column_names, const string &data_table,
-                                   const string &delta_ts_filter, const string &internal_catalog_prefix,
-                                   const string &view_catalog_name, const string &view_schema_name,
-                                   const string &attached_db_catalog_name, const string &attached_db_schema_name,
-                                   bool cross_system, bool emit_cascade_delta = false,
-                                   bool running_window_incremental = false, bool *uses_running_suffix = nullptr,
+                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                   const string &data_table, const string &delta_ts_filter,
+                                   const string &internal_catalog_prefix, const string &view_catalog_name,
+                                   const string &view_schema_name, const string &attached_db_catalog_name,
+                                   const string &attached_db_schema_name, bool cross_system, bool has_join,
+                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
+                                   bool emit_cascade_delta = false, bool running_window_incremental = false,
+                                   bool *uses_running_suffix = nullptr,
                                    RefreshPublicationScope *publication_scope = nullptr,
-                                   const RowIdentity &identity = {});
+                                   const string &views_metadata_table = "", const RowIdentity &identity = {});
 string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
                           const string &view_name, bool cross_system, const string &attached_db_catalog_name,
                           const string &attached_db_schema_name, string *out_pre_meta = nullptr,

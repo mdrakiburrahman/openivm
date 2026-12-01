@@ -16,7 +16,9 @@
 #include "sql_dialect.hpp"
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/enums/catalog_type.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/main/config.hpp"
@@ -681,10 +683,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	const string cleanup_data_catalog = cross_system ? internal_catalog_name : string();
 	string data_table_bare = IncrementalTableNames::DataTableName(view_name);
 	string data_table = internal_catalog_prefix + SqlUtils::QuoteIdentifier(data_table_bare);
+	RefreshType view_query_type = metadata.GetViewType(view_name);
 	OPENIVM_DEBUG_PRINT("[UPSERT] Looking up delta view '%s' in catalog '%s.%s'\n",
 	                    SqlUtils::DeltaName(view_name).c_str(), view_catalog_name.c_str(), view_schema_name.c_str());
 	optional_ptr<TableCatalogEntry> delta_view_catalog_entry;
 	optional_ptr<CatalogEntry> index_delta_view_catalog_entry;
+	case_insensitive_map_t<LogicalType> collated_data_types;
 	if (internal_catalog_prefix.empty() || internal_catalog_name == default_db || target_is_native) {
 		con.BeginTransaction();
 		delta_view_catalog_entry = Catalog::GetEntry<TableCatalogEntry>(
@@ -699,13 +703,27 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                                            error_context),
 		                            Identifier(internal_catalog_name), Identifier(internal_schema_name)),
 		    OnEntryNotFound::RETURN_NULL);
+		// Delta DDL round-trips types through DESCRIBE, which omits explicit collations.
+		// Window diffs and projection deletes compare the stored data columns.
+		if (target_is_native && active_facts.target_dialect == SqlDialect::DUCKDB &&
+		    (view_query_type == RefreshType::WINDOW_PARTITION ||
+		     (view_query_type == RefreshType::SIMPLE_PROJECTION &&
+		      Settings::Get<DefaultCollationSetting>(context).empty()))) {
+			const auto &entry = Catalog::GetEntry<TableCatalogEntry>(
+			    planning_context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
+			                                    Identifier(data_table_bare)));
+			for (const auto &column : entry.GetColumns().Logical()) {
+				if (SqlUtils::IsCollatedString(column.Type(), "")) {
+					collated_data_types.emplace(column.Name().GetIdentifierName(), column.Type());
+				}
+			}
+		}
 		con.Rollback();
 	}
 	auto view_query_sql = metadata.GetViewQuery(view_name);
 	if (view_query_sql.empty()) {
 		throw ParserException("View not found! Please call IVM with a materialized view.");
 	}
-	RefreshType view_query_type = metadata.GetViewType(view_name);
 	OPENIVM_DEBUG_PRINT("[UPSERT] View: %s, Type: %d, Query: %s\n", view_name.c_str(), (int)view_query_type,
 	                    view_query_sql.c_str());
 	auto delta_sources = metadata.GetDeltaSources(view_name);
@@ -1158,7 +1176,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	RefreshType dispatch_refresh_type = use_full_recompute ? RefreshType::FULL_REFRESH : view_query_type;
 	refresh_plan.refresh_type = dispatch_refresh_type;
-	auto group_cols = metadata.GetGroupColumns(view_name);
+	auto group_cols = dispatch_refresh_type == RefreshType::WINDOW_PARTITION
+	                      ? metadata.GetWindowPartitionColumns(view_name)
+	                      : metadata.GetGroupColumns(view_name);
 	RefreshPublicationScope retained_publication_scope;
 	auto publication_scope = !publication_query.empty() && !global_publication && target_is_ducklake &&
 	                                 active_facts.target_dialect == SqlDialect::DUCKDB
@@ -1202,6 +1222,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
 			                                Identifier(SqlUtils::DeltaName(view_name))));
 			read_delta_columns(entry);
+			if (target_is_ducklake && view_query_type == RefreshType::WINDOW_PARTITION &&
+			    active_facts.target_dialect == SqlDialect::DUCKDB) {
+				// DuckLake strips collations from storage. The public view preserves the bound output types.
+				auto sql_name = metadata.GetViewSQLName(view_name);
+				auto &view = Catalog::GetEntry<ViewCatalogEntry>(
+				    *con.context, QualifiedName(Identifier(view_catalog_name), Identifier(view_schema_name),
+				                                Identifier(sql_name.empty() ? view_name : sql_name)));
+				view.BindView(*con.context);
+				auto columns = view.GetColumnInfo();
+				for (idx_t i = 0; i < columns->names.size(); i++) {
+					if (SqlUtils::IsCollatedString(columns->types[i], "")) {
+						collated_data_types.emplace(columns->names[i].GetIdentifierName(), columns->types[i]);
+					}
+				}
+			}
 		});
 	}
 	auto it = std::find(column_names.begin(), column_names.end(), string(openivm::TIMESTAMP_COL));
@@ -1211,6 +1246,23 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		column_names.erase(it);
 		if (offset < static_cast<decltype(offset)>(column_types.size())) {
 			column_types.erase(column_types.begin() + offset);
+		}
+	}
+	if (!collated_data_types.empty()) {
+		for (idx_t i = 0; i < column_names.size(); i++) {
+			auto match = collated_data_types.find(column_names[i]);
+			if (match != collated_data_types.end()) {
+				column_types[i] = match->second;
+			}
+		}
+		if (target_is_ducklake) {
+			// Publication reads the same uncollated backing columns as refresh.
+			for (idx_t i = 0; i < publication_columns.size(); i++) {
+				auto match = collated_data_types.find(publication_columns[i]);
+				if (match != collated_data_types.end()) {
+					publication_types[i] = match->second;
+				}
+			}
 		}
 	}
 	row_identity.columns = column_names;
@@ -1590,11 +1642,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		break;
 	}
 	case RefreshType::WINDOW_PARTITION: {
+		bool has_join = refresh_delta_activity ? refresh_delta_activity->has_join : metadata.HasJoin(view_name);
 		upsert_query = BuildWindowPartitionRefresh(
-		    metadata, con, view_name, view_query_sql, delta_table_names, column_names, data_table, delta_ts_filter,
-		    internal_catalog_prefix, view_catalog_name, view_schema_name, attached_db_catalog_name,
-		    attached_db_schema_name, cross_system, emit_cascade_delta_for_recompute, running_window_incremental,
-		    &window_uses_suffix, publication_scope, row_identity);
+		    metadata, con, view_name, view_query_sql, delta_table_names, column_names, column_types, data_table,
+		    delta_ts_filter, internal_catalog_prefix, view_catalog_name, view_schema_name, attached_db_catalog_name,
+		    attached_db_schema_name, cross_system, has_join,
+		    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
+		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
+		    !cross_system && !active_facts.compile_only && active_facts.target_dialect == SqlDialect::DUCKDB
+		        ? views_metadata_table
+		        : string(),
+		    row_identity);
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
