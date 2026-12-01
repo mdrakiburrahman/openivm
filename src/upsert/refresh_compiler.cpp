@@ -1220,6 +1220,7 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
 		sql += BuildAffectedGroupCascadeSQL(view_name, data_table, current_rows, affected_temp, changed_groups,
 		                                    group_columns, catalog_prefix);
 	} else {
+		affected_temp = QualifySparkRefreshStage(affected_temp, data_table, dialect);
 		sql += BuildAffectedGroupRecomputeSQL(view_name, data_table, current_rows, changed_groups, affected_temp,
 		                                      group_columns, output, dialect);
 	}
@@ -2515,6 +2516,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	};
 
 	string affected_temp_table = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
+	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
+	if (!emit_cascade_delta) {
+		affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
+	}
 	string recompute_query = view_query_sql;
 	if (affected_query_sql.empty() && affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	    ShouldUseCurrentDiffGroupRecompute(view_query_sql, delta_table_specs)) {
