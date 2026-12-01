@@ -1027,6 +1027,7 @@ static ProjectionInput ReadProjectionInput(TableRef &ref, const ProjectionCteInp
 		if (join.type == JoinType::INNER && children == ProjectionInput::DERIVED) {
 			return ProjectionInput::JOINED_DERIVED;
 		}
+		// FULL JOIN projections use the hidden keys in BuildFullOuterProjectionRefresh.
 		if (join.type == JoinType::LEFT || join.type == JoinType::RIGHT) {
 			return std::max(children, ProjectionInput::DERIVED);
 		}

@@ -135,7 +135,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const string &affected_query_sql = "", bool has_source_deletes = true,
                              SqlDialect dialect = SqlDialect::DUCKDB, const GroupRecomputeOutputOptions &output = {});
 
-//! Whether an inner join reads a deduplicated, ranked, or null-extended relation.
+//! Whether an inner join reads a deduplicated, ranked, or LEFT/RIGHT JOIN input.
 bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join);
 
 /// Aux-state DBSP-correct DISTINCT pipeline. v0: single-source view, single SUM
