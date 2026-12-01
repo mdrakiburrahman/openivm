@@ -68,6 +68,7 @@ struct AggregateGroupsOptions {
 	vector<string> preserved_side_cols;
 	bool force_group_recompute = false;
 	SqlDialect dialect = SqlDialect::DUCKDB;
+	RowIdentity row_identity;
 };
 
 struct AggregateGroupsOutcome {
@@ -83,14 +84,14 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
                                const vector<LogicalType> &column_types = {},
                                const DerivedAggregateOutputInfo &derived_outputs = {},
                                const DerivedAggregateOutputRenderer &render_derived_output = {});
-string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, const string &view_name,
-                                 const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                 const string &delta_ts_filter = "", const string &catalog_prefix = "",
-                                 bool insert_only = false, string *appended_rows = nullptr);
-string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
-                              const string &delta_view, const vector<string> &column_names,
+string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
+                                 const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
+                                 const string &catalog_prefix = "", bool insert_only = false,
+                                 string *appended_rows = nullptr, const RowIdentity &identity = {});
+string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
-                              bool insert_only = false, string *appended_rows = nullptr);
+                              bool insert_only = false, string *appended_rows = nullptr,
+                              const RowIdentity &identity = {});
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
@@ -125,7 +126,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const string &catalog_prefix = "", bool emit_cascade_delta = false,
                              GroupRecomputeAffectedMode affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF,
                              const string &affected_query_sql = "", bool has_source_deletes = true,
-                             SqlDialect dialect = SqlDialect::DUCKDB);
+                             const RowIdentity &identity = {});
 
 /// Aux-state DBSP-correct DISTINCT pipeline. v0: single-source view, single SUM
 /// aggregate. Generates a multi-statement SQL batch:

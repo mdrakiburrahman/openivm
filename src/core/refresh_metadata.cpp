@@ -12,6 +12,7 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -755,19 +756,23 @@ bool RefreshMetadata::RecordValues(const string &view_name, const string &table_
 	return true;
 }
 
-Value RefreshMetadata::GetPublishedQuery(const string &view_name) {
+Value RefreshMetadata::ReadOptionalViewValue(const string &view_name, const string &column) {
 	if (auto record = Record(view_name)) {
-		auto entry = record->view.find("published_query");
+		auto entry = record->view.find(column);
 		if (entry != record->view.end()) {
 			return entry->second;
 		}
 	}
-	auto result = con.Query("SELECT published_query FROM " + string(openivm::VIEWS_TABLE) +
+	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
 	                        " WHERE view_name = " + Value(view_name).ToSQLString());
 	if (result->HasError() || result->RowCount() == 0) {
 		return Value();
 	}
 	return result->Collection().GetValue(0, 0);
+}
+
+Value RefreshMetadata::GetPublishedQuery(const string &view_name) {
+	return ReadOptionalViewValue(view_name, "published_query");
 }
 
 Value RefreshMetadata::ReadViewValue(const string &view_name, const string &column) {
@@ -803,9 +808,8 @@ Value RefreshMetadata::ReadDeltaValue(const string &view_name, const string &tab
 	}
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 	    con,
-	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	        " WHERE view_name = " + Value(view_name).ToSQLString() +
-	        " AND table_name = " + Value(table_name).ToSQLString(),
+	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	        DeltaSourceKeyPredicate(view_name, table_name),
 	    "Could not read IVM metadata column '%s' for materialized view '%s' and table '%s': %s", column, view_name,
 	    table_name);
 	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
@@ -1255,17 +1259,28 @@ void RefreshMetadata::InvalidateSourceGeneration(ClientContext &context, const s
 }
 
 string RefreshMetadata::SourceDeltaMappingDDL(const string &catalog, const string &schema, const string &table,
-                                              const string &delta_schema, const string &delta_table) {
+                                              const string &delta_schema, const string &delta_table,
+                                              bool collated_identifiers) {
 	auto mapping = SqlUtils::FullName(catalog, DEFAULT_SCHEMA, openivm::SOURCE_DELTA_MAP_TABLE);
-	return "CREATE TABLE IF NOT EXISTS " + mapping +
-	       " (source_schema VARCHAR NOT NULL, table_name VARCHAR NOT NULL, delta_schema VARCHAR NOT NULL, "
-	       "delta_table_name VARCHAR NOT NULL, PRIMARY KEY (source_schema, table_name), "
-	       "UNIQUE (delta_schema, delta_table_name)); INSERT INTO " +
-	       mapping + " VALUES (" + Value(StringUtil::Lower(schema)).ToSQLString() + ", " +
-	       Value(StringUtil::Lower(SqlUtils::DeltaName(table))).ToSQLString() + ", " +
-	       Value(delta_schema).ToSQLString() + ", " + Value(delta_table).ToSQLString() +
-	       ") ON CONFLICT (source_schema, table_name) DO UPDATE SET delta_schema = excluded.delta_schema, "
-	       "delta_table_name = excluded.delta_table_name";
+	auto ddl = "CREATE TABLE IF NOT EXISTS " + mapping +
+	           " (source_schema VARCHAR NOT NULL, table_name VARCHAR NOT NULL, delta_schema VARCHAR NOT NULL, "
+	           "delta_table_name VARCHAR NOT NULL, PRIMARY KEY (source_schema, table_name), "
+	           "UNIQUE (delta_schema, delta_table_name)); ";
+	auto values = "VALUES (" + Value(StringUtil::Lower(schema)).ToSQLString() + ", " +
+	              Value(StringUtil::Lower(SqlUtils::DeltaName(table))).ToSQLString() + ", " +
+	              Value(delta_schema).ToSQLString() + ", " + Value(delta_table).ToSQLString() + ")";
+	if (!collated_identifiers) {
+		return ddl + "INSERT INTO " + mapping + " " + values +
+		       " ON CONFLICT (source_schema, table_name) DO UPDATE SET delta_schema = excluded.delta_schema, "
+		       "delta_table_name = excluded.delta_table_name";
+	}
+	// The registry stores folded identifiers, which are still distinct under byte-wise equality.
+	// An ON CONFLICT target would inherit the session collation on existing registry tables.
+	return ddl + "MERGE INTO " + mapping + " AS m USING (" + values +
+	       ") AS s(source_schema, table_name, delta_schema, delta_table_name)"
+	       " ON m.source_schema COLLATE \"binary\" = s.source_schema AND m.table_name COLLATE \"binary\" = s.table_name"
+	       " WHEN MATCHED THEN UPDATE SET delta_schema = s.delta_schema, delta_table_name = s.delta_table_name"
+	       " WHEN NOT MATCHED THEN INSERT BY NAME";
 }
 
 void RefreshMetadata::RemoveSourceDeltaMapping(ClientContext &context, const string &catalog, const string &schema,
@@ -1373,8 +1388,7 @@ RefreshMetadata::SourceLocation RefreshMetadata::GetSourceLocation(const string 
 		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 		    con,
 		    "SELECT source_catalog, source_schema, delta_schema, delta_table_name FROM " +
-		        string(openivm::DELTA_TABLES_TABLE) + " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) +
-		        "' AND table_name = '" + SqlUtils::EscapeValue(table_name) + "'",
+		        string(openivm::DELTA_TABLES_TABLE) + " WHERE " + DeltaSourceKeyPredicate(view_name, table_name),
 		    "Could not read IVM source location for materialized view '%s' and table '%s': %s", view_name, table_name);
 		values.assign(4, Value());
 		for (idx_t column = 0; result->RowCount() > 0 && column < values.size(); column++) {
@@ -1393,6 +1407,32 @@ RefreshMetadata::SourceLocation RefreshMetadata::GetSourceLocation(const string 
 
 string RefreshMetadata::GetInternalSchema(const string &view_name) {
 	return ReadViewString(view_name, "internal_schema");
+}
+
+Value RefreshMetadata::GetDefaultCollation(const string &view_name) {
+	auto collation = ReadOptionalViewValue(view_name, "default_collation");
+	if (collation.IsNull() && GetViewType(view_name) == RefreshType::WINDOW_PARTITION) {
+		// DuckLake window views can predate the general collation column and still store their creation collation.
+		return GetWindowCreationCollation(view_name);
+	}
+	return collation;
+}
+
+Value RefreshMetadata::GetRefreshCollation(const string &view_name, ClientContext &caller) {
+	auto collation = GetDefaultCollation(view_name);
+	if (!collation.IsNull()) {
+		return collation;
+	}
+	if (GetViewType(view_name) == RefreshType::WINDOW_PARTITION) {
+		optional<bool> requires_result_diff;
+		bool recovered = false;
+		GetWindowPartitionColumns(view_name, &requires_result_diff, &recovered);
+		if (!requires_result_diff || recovered) {
+			// Legacy window SQL can omit its original binary COLLATE and ran under the helper's default.
+			return Value(Settings::Get<DefaultCollationSetting>(DBConfig::GetConfig(caller)));
+		}
+	}
+	return Value(Settings::Get<DefaultCollationSetting>(caller));
 }
 
 RefreshMetadata::StoredViewLocation RefreshMetadata::GetInternalLocation(const string &view_name,
@@ -2308,15 +2348,20 @@ string RefreshMetadata::BuildDuckLakeTableIdAtSQL(const string &catalog_name, co
 	return BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, snapshot_expr, "t.table_id");
 }
 
+string RefreshMetadata::DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb) {
+	string collation = duckdb ? " COLLATE \"binary\"" : "";
+	return "view_name" + collation + " = " + Value(view_name).ToSQLString() + " AND table_name" + collation + " = " +
+	       Value(table_name).ToSQLString();
+}
+
 string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
                                                         const string &snapshot_expr, const string &delta_metadata_table,
-                                                        const string &source_table_id_expr) {
+                                                        const string &source_table_id_expr, bool duckdb) {
 	auto metadata_table = delta_metadata_table.empty() ? string(openivm::DELTA_TABLES_TABLE) : delta_metadata_table;
 	string identity_assignment = source_table_id_expr.empty() ? "" : ", source_table_id = " + source_table_id_expr;
 	return "UPDATE " + metadata_table + " SET last_snapshot_id = " + snapshot_expr + identity_assignment +
 	       ", last_update = " + string(openivm::UTC_NOW_SQL) + ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) +
-	       " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND table_name = '" +
-	       SqlUtils::EscapeValue(table_name) + "';\n";
+	       " WHERE " + DeltaSourceKeyPredicate(view_name, table_name, duckdb) + ";\n";
 }
 
 void RefreshMetadata::UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name,

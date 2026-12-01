@@ -1154,3 +1154,59 @@ WHERE stmt_kind = 'data' AND sql LIKE '%topk_facts_other.openivm_delta_topk_fact
     AND sql LIKE '%main.openivm_delta_topk_fact_src%';
 ----
 true
+
+# A caller's NOCASE setting cannot change a binary window's partition keys or nested top-k.
+statement ok
+SET SESSION default_collation = 'binary';
+
+statement ok
+CREATE TABLE topk_window_binary(id INT, g VARCHAR);
+INSERT INTO topk_window_binary VALUES (1,'A'), (2,'a'), (3,'z'), (4,NULL);
+
+statement ok
+CREATE VIEW expected_topk_window_binary AS
+SELECT id, g, COUNT(*) OVER (PARTITION BY g) AS n
+FROM (SELECT * FROM topk_window_binary ORDER BY id LIMIT 3) q;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_topk_window_binary AS SELECT * FROM expected_topk_window_binary;
+
+query II
+SELECT type, contains(lineage_json, '"k":"delta"')
+FROM openivm_views WHERE view_sql_name = 'mv_topk_window_binary';
+----
+5	true
+
+statement ok
+INSERT INTO topk_window_binary VALUES (0,'A'), (9,NULL);
+UPDATE topk_window_binary SET g = 'discarded' WHERE id = 9;
+DELETE FROM topk_window_binary WHERE id IN (3,9);
+
+statement ok
+SET SESSION default_collation = 'nocase';
+
+statement ok
+PRAGMA refresh('mv_topk_window_binary');
+
+statement ok
+SET SESSION default_collation = 'binary';
+
+query II
+SELECT
+    (SELECT count(*) FROM (FROM mv_topk_window_binary EXCEPT ALL FROM expected_topk_window_binary)),
+    (SELECT count(*) FROM (FROM expected_topk_window_binary EXCEPT ALL FROM mv_topk_window_binary));
+----
+0	0
+
+query II
+SELECT
+    (SELECT count(*) FROM (
+        SELECT id, hex(g), n FROM mv_topk_window_binary
+        EXCEPT ALL SELECT id, hex(g), n FROM expected_topk_window_binary
+    )),
+    (SELECT count(*) FROM (
+        SELECT id, hex(g), n FROM expected_topk_window_binary
+        EXCEPT ALL SELECT id, hex(g), n FROM mv_topk_window_binary
+    ));
+----
+0	0

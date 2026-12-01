@@ -507,7 +507,8 @@ struct WindowOutput {
 	}
 
 	bool IsCollated(idx_t index) const {
-		return dialect == SqlDialect::DUCKDB && SqlUtils::IsCollatedString(column_types[index], default_collation);
+		return dialect == SqlDialect::DUCKDB && column_types[index].id() == LogicalTypeId::VARCHAR &&
+		       SqlUtils::ContainsCollatedString(column_types[index], default_collation);
 	}
 
 	// A column as compared in a row diff: collated strings compare their bytes.
@@ -957,6 +958,7 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
                                    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
                                    bool emit_cascade_delta, bool running_window_incremental, bool *uses_running_suffix,
                                    RefreshPublicationScope *publication_scope, const string &views_metadata_table,
+                                   const RowIdentity &identity,
                                    const std::function<string()> &window_input_delta_keys) {
 	// Metadata recovered for a legacy view commits with this refresh.
 	string recovered_metadata_sql;
@@ -964,11 +966,11 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		if (uses_running_suffix) {
 			*uses_running_suffix = false;
 		}
-		auto dialect = openivm::CompileFactsContextSlot::Get(*con.context).target_dialect;
-		const WindowOutput output {
-		    column_names, column_types, dialect, Settings::Get<DefaultCollationSetting>(*con.context),
-		    emit_cascade_delta ? internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name))
-		                       : ""};
+		auto dialect = identity.dialect;
+		const WindowOutput output {column_names, column_types, dialect, identity.collation,
+		                           emit_cascade_delta ? internal_catalog_prefix +
+		                                                    SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name))
+		                                              : ""};
 		optional<bool> saved_result_diff;
 		auto partition_cols = metadata.GetWindowPartitionColumns(view_name, &saved_result_diff);
 		auto order_cols = metadata.GetWindowOrderColumns(view_name);

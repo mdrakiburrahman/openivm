@@ -201,6 +201,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Native programs retain this gate until commit/rollback; the staged executor acquires
 	// its re-entrant guard before suspending the caller transaction.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
+	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
+	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
+	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
 	auto statement = dynamic_cast<SQLStatement *>(parse_data_ref.statement.get());
 
@@ -1459,9 +1462,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	string group_cols_val = ViewListSqlLiteralOrNull(cols_to_store, analysis.found_window, window_requires_result_diff);
 	if (ducklake_window_partition) {
 		// The stored original SQL binds partition equality under the creation collation.
-		auto creation_collation = Value(Settings::Get<DefaultCollationSetting>(context));
 		group_cols_val = Value(RefreshMetadata::SerializeWindowColumns(cols_to_store, window_requires_result_diff,
-		                                                               false, creation_collation))
+		                                                               false, Value(creation_collation)))
 		                     .ToSQLString();
 	}
 	string window_order_cols_val = ViewListSqlLiteralOrNull(window_order_columns, true);
@@ -1491,7 +1493,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	    "refresh_interval, refresh_in_progress, group_columns, window_order_columns, aggregate_types, "
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
-	    "full_outer_join_cols, internal_schema) values ('" +
+	    "full_outer_join_cols, internal_schema, default_collation) values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
 	    "', '" + SqlUtils::EscapeSingleQuotes(view_query) + "', " + to_string((int)refresh_type) + ", " +
@@ -1500,7 +1502,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	    ", false, " + group_cols_val + ", " + window_order_cols_val + ", " + agg_types_val + ", " + having_val + ", " +
 	    group_recompute_mode_val + ", " + group_recompute_source_occurrences_val + ", " +
 	    (analysis.found_full_outer ? "true" : "false") + ", " + full_outer_join_cols_val + ", " +
-	    (internal_schema.empty() ? string("null") : Value(internal_schema).ToSQLString()) + ")";
+	    (internal_schema.empty() ? string("null") : Value(internal_schema).ToSQLString()) + ", " +
+	    Value(creation_collation).ToSQLString() + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -1763,16 +1766,29 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    SqlUtils::EscapeSingleQuotes(source_schema_val) + "', " + source_table_id_val + ", " + delta_schema_val +
 		    ", " + delta_table_name_val + ")");
 	}
+	const bool collated_identifiers = SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, creation_collation);
 	vector<string> source_metadata_ddl;
 	if (!source_metadata_values.empty()) {
-		source_metadata_ddl = MetadataLocator::ReplaceRowsSQL(
-		    metadata_location,
-		    "insert or replace into " + string(openivm::DELTA_TABLES_TABLE) +
-		        " (view_name, table_name, last_update, catalog_type, last_snapshot_id, "
-		        "last_refresh_ts, source_catalog, source_schema, source_table_id, delta_schema, delta_table_name) "
-		        "values " +
-		        StringUtil::Join(source_metadata_values, ", "),
-		    "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'");
+		auto insert =
+		    "into " + string(openivm::DELTA_TABLES_TABLE) +
+		    " (view_name, table_name, last_update, catalog_type, last_snapshot_id, "
+		    "last_refresh_ts, source_catalog, source_schema, source_table_id, delta_schema, delta_table_name) "
+		    "values " +
+		    StringUtil::Join(source_metadata_values, ", ");
+		auto view_key_filter = "view_name = " + Value(view_name).ToSQLString();
+		if (collated_identifiers) {
+			// INSERT OR REPLACE uses the session collation for its conflict keys. CREATE OR REPLACE
+			// already removed the old rows. A retry of an interrupted CREATE may also need cleanup.
+			if (!parse_data_ref.is_replace) {
+				source_metadata_ddl.push_back(
+				    "DELETE FROM " + string(openivm::DELTA_TABLES_TABLE) +
+				    " WHERE view_name COLLATE \"binary\" = " + Value(view_name).ToSQLString());
+			}
+			source_metadata_ddl.push_back("insert " + insert);
+		} else {
+			source_metadata_ddl =
+			    MetadataLocator::ReplaceRowsSQL(metadata_location, "insert or replace " + insert, view_key_filter);
+		}
 	}
 
 	const string files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
@@ -1964,10 +1980,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		if (parse_data_ref.is_replace) {
 			ddl.push_back(BuildPublishViewSQL(
-			    context, view_name, internal_catalog_prefix, published_query, visible_columns, visible_types,
-			    target_is_ducklake, SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {},
-			    creation_timestamp, SqlDialect::DUCKDB, "", "",
-			    RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)));
+			    view_name, internal_catalog_prefix, published_query, visible_columns, visible_types, target_is_ducklake,
+			    SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {}, creation_timestamp,
+			    SqlDialect::DUCKDB, "", "", RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE), false,
+			    false, RowIdentity {creation_collation, SqlDialect::DUCKDB}));
 		}
 		aux_metadata_ddl.push_back(BuildUpdateViewJsonSQL("published_query", published_query, view_name));
 		// DuckLake stores uncollated columns. The user-facing view applies the output collations again,
@@ -2030,18 +2046,20 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		bool local_source = Catalog::GetCatalog(context, Identifier(source.catalog_name)).IsDuckCatalog() &&
 		                    !IncrementalTableNames::IsMaintenanceTable(table_name);
 		if (local_source) {
-			create_delta +=
-			    ";\n" + RefreshMetadata::SourceDeltaMappingDDL(source.catalog_name, source.schema_name, table_name,
-			                                                   placement.schema_name, placement.table_name);
+			create_delta += ";\n" + RefreshMetadata::SourceDeltaMappingDDL(source.catalog_name, source.schema_name,
+			                                                               table_name, placement.schema_name,
+			                                                               placement.table_name, collated_identifiers);
 		}
 		auto mapping_probe =
 		    local_source
 		        ? "SELECT CASE WHEN EXISTS (SELECT 1 FROM " +
 		              SqlUtils::FullName(source.catalog_name, DEFAULT_SCHEMA, openivm::SOURCE_DELTA_MAP_TABLE) +
-		              " WHERE source_schema = " + Value(StringUtil::Lower(source.schema_name)).ToSQLString() +
-		              " AND table_name = " + Value(StringUtil::Lower(SqlUtils::DeltaName(table_name))).ToSQLString() +
-		              " AND delta_schema = " + Value(placement.schema_name).ToSQLString() +
-		              " AND delta_table_name = " + Value(placement.table_name).ToSQLString() +
+		              " WHERE source_schema COLLATE \"binary\" = " +
+		              Value(StringUtil::Lower(source.schema_name)).ToSQLString() +
+		              " AND table_name COLLATE \"binary\" = " +
+		              Value(StringUtil::Lower(SqlUtils::DeltaName(table_name))).ToSQLString() +
+		              " AND delta_schema COLLATE \"binary\" = " + Value(placement.schema_name).ToSQLString() +
+		              " AND delta_table_name COLLATE \"binary\" = " + Value(placement.table_name).ToSQLString() +
 		              ") THEN true ELSE error('Source delta mapping is not initialized') END"
 		        : string();
 		auto allocated = InitializeSourceDelta(context, con, source_delta, create_delta, mapping_probe);
@@ -2140,7 +2158,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		string snapshot_catalog = SqlUtils::QuoteIdentifier(entry.first);
 		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = (SELECT id FROM " +
 		              snapshot_catalog + ".current_snapshot()) WHERE view_name = '" +
-		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name IN (" +
+		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name COLLATE \"binary\" IN (" +
 		              StringUtil::Join(table_literals, ", ") + ")");
 	}
 
@@ -2301,6 +2319,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// This replaces the fragile thread-local pending-DDL mechanism.
 	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
 	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
+	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
 	for (auto &q : ddl) {
 		result.parameters.push_back(Value(q));
 	}
@@ -2931,7 +2950,8 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			    .Register(input.context, get.parameters, info.view_key, info.metadata_catalog, info.metadata_schema);
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
-			statement.plan = BindLifecycleProgram(input.context, input.binder, program);
+			statement.plan =
+			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
 			return;
 		}
 	}

@@ -106,6 +106,8 @@ public:
 	static void FailPoint(ClientContext &context, const string &point);
 	// Test-only: whether openivm_test_fail_point equals `point`.
 	static bool TestPoint(ClientContext &context, const string &point);
+	// Test-only: at `point`, commit openivm_test_concurrent_sql from another connection.
+	static void ConcurrentCommit(ClientContext &context, const string &point);
 };
 
 // Raised by a test fail point. Handlers must not run compensation for it: a crashed

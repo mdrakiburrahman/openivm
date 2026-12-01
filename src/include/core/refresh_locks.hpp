@@ -4,6 +4,7 @@
 #include "duckdb.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/scoped_optimizer_settings.hpp"
+#include "core/sql_utils.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
@@ -190,6 +191,11 @@ public:
 	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
 	//! the refresh optimizer overrides until that transaction ends.
 	void DisableRefreshOptimizers(ClientContext &context);
+	//! Such a program brackets each view's statements with SET openivm_internal_refresh_collation = id: ToggleCollation
+	//! first records the session's collation and pins `collation`, then restores it; transaction end closes leftovers.
+	idx_t AddCollationSwitch(string collation);
+	//! False when `id` is unknown or already switched back.
+	bool ToggleCollation(idx_t id);
 	void DeferUnusedSourceDeltaCleanup(const RefreshMetadata::DeltaSource &source);
 	// Helper-committed allocations must be reclaimed if the caller fails to publish ownership.
 	void RecordSourceDeltaAllocation(const RefreshMetadata::DeltaSource &source);
@@ -222,6 +228,7 @@ private:
 	void CleanupUnusedSourceDeltas(ClientContext &context, const vector<RefreshMetadata::DeltaSource> &sources,
 	                               vector<string> cleanup);
 	void Release();
+	void RestorePendingCollation();
 	string SourceDeltaCacheKey(const string &catalog, const string &schema, const string &table);
 	bool FindCachedSourceDelta(const string &catalog, const string &key, optional_idx epoch,
 	                           optional_ptr<TableCatalogEntry> &delta);
@@ -239,6 +246,14 @@ private:
 	const void *mutation_owner;
 	vector<string> deferred_delta_cleanup;
 	unique_ptr<ScopedDisabledOptimizers> refresh_optimizers;
+	struct CollationSwitch {
+		idx_t id;
+		string collation;
+		bool switched = false;
+		SessionCollation caller;
+	};
+	vector<CollationSwitch> collation_switches;
+	idx_t next_collation_switch = 0;
 	vector<RefreshMetadata::DeltaSource> deferred_source_delta_cleanup;
 	vector<RefreshMetadata::DeltaSource> allocated_source_deltas;
 	unordered_set<string> dropped_source_deltas;

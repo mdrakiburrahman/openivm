@@ -153,7 +153,9 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	      {"leftjoin_secondary_meta_json varchar default null", ADDED},
 	      {"published_query varchar default null", ADDED},
 	      {"pending_after_hook boolean default null", ADDED},
-	      {"internal_schema varchar default null", ADDED}}},
+	      {"internal_schema varchar default null", ADDED},
+	      // The default_collation the view was created under; NULL for views created before it was recorded.
+	      {"default_collation varchar default null", ADDED}}},
 	    {openivm::REFRESH_HOOKS_TABLE,
 	     {"view_name varchar primary key, hook_sql varchar not null, mode varchar not null default 'after'"}},
 	    {openivm::DELTA_TABLES_TABLE,

@@ -121,11 +121,15 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 	if (openivm::CompileFactsContextSlot::Get(context).target_dialect != SqlDialect::DUCKDB) {
 		return nullptr;
 	}
-	if (SqlUtils::IsCollatedString(type, Settings::Get<DefaultCollationSetting>(context))) {
+	bool collated = SqlUtils::ContainsCollatedString(type, Settings::Get<DefaultCollationSetting>(context));
+	if (type.id() == LogicalTypeId::VARCHAR && collated) {
 		// The bytes under a binary collation, without copying the string through hex(). The no-op cast lets the
 		// rendered SQL carry COLLATE "binary" (see PreserveBinaryCollationsForSerialization).
 		return BoundCastExpression::CreateDefault(std::move(value), LogicalType::VARCHAR_COLLATION("binary"),
 		                                          DefaultCasts::NopCast);
+	}
+	if (collated) {
+		return optimizer.BindScalarFunction(Identifier("openivm_internal_value_key"), std::move(value));
 	}
 	if (SqlUtils::IsTextIdentityType(type)) {
 		// Grouped next to the value itself, so the text form only has to tell apart SQL-equal values.

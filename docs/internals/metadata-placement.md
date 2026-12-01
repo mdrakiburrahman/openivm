@@ -504,7 +504,9 @@ delta tables that may still be invisible outside the caller transaction.
 `openivm_delta_tables` records each source's catalog and schema, the physical delta
 name (`delta_table_name`), and, for moved deltas, the internal schema (`delta_schema`).
 Older rows without a stored physical name retain their original naming rule.
-`openivm_views.internal_schema` records where a view's internal tables live.
+`openivm_views.internal_schema` records where a view's internal tables live, and
+`openivm_views.default_collation` the collation its refreshes use (see
+[limitations](../limitations.md#other-limitations)).
 Metadata identity comparisons follow DuckDB's ASCII-only identifier case folding:
 `items` and `ITEMS` identify the same table, while quoted schemas `"Ä"` and `"ä"`
 remain distinct. Unicode string case folding and application collations must not

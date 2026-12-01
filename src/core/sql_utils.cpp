@@ -1,6 +1,7 @@
 #include "core/sql_utils.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/openivm_debug.hpp"
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -73,7 +74,7 @@ string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &t
 	if (dialect != SqlDialect::DUCKDB) {
 		return "";
 	}
-	if (IsCollatedString(type, default_collation)) {
+	if (type.id() == LogicalTypeId::VARCHAR && ContainsCollatedString(type, default_collation)) {
 		// Byte comparison, without copying the string. Only for comparisons: the type stays VARCHAR.
 		return "(" + value + ") COLLATE \"binary\"";
 	}
@@ -97,11 +98,6 @@ bool SqlUtils::IsTextIdentityType(const LogicalType &type) {
 	       !TypeVisitor::Contains(type, [](const LogicalType &child) { return child.id() == LogicalTypeId::VARIANT; });
 }
 
-bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
-	return type.id() == LogicalTypeId::VARCHAR &&
-	       (!StringType::GetCollation(type).empty() || !default_collation.empty());
-}
-
 void SqlUtils::CopyDefaultCollation(ClientContext &from, ClientContext &to) {
 	auto collation = Settings::Get<DefaultCollationSetting>(from);
 	if (collation != Settings::Get<DefaultCollationSetting>(to)) {
@@ -115,16 +111,38 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
+	auto &db_config = DBConfig::GetConfig(to);
+	ExtensionOption option;
+	if (!db_config.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+		return;
+	}
+	Value value;
+	if (from.TryGetCurrentSetting(Identifier(name), value) && !value.IsNull()) {
+		to.config.user_settings.SetUserSetting(option.setting_index.GetIndex(), value);
+	} else {
+		to.config.user_settings.ClearSetting(option.setting_index.GetIndex());
+	}
+}
+
 // Mirrors DuckDB's collation binding: a column's own collation, else the default; these compare bytes.
 static bool IsByteWiseCollation(const string &collation) {
 	auto name = StringUtil::Lower(collation);
 	return name.empty() || name == "binary" || name == "c" || name == "posix";
 }
 
+bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
+	return type.id() == LogicalTypeId::VARCHAR &&
+	       (!StringType::GetCollation(type).empty() || !default_collation.empty());
+}
+
 bool SqlUtils::ContainsCollatedString(const LogicalType &type, const string &default_collation) {
 	return TypeVisitor::Contains(type, [&](const LogicalType &child) {
+		if (child.id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
 		auto own = StringType::GetCollation(child);
-		return child.id() == LogicalTypeId::VARCHAR && !IsByteWiseCollation(own.empty() ? default_collation : own);
+		return !IsByteWiseCollation(own.empty() ? default_collation : own);
 	});
 }
 
@@ -190,17 +208,60 @@ string RowIdentity::Match(const vector<string> &names, const vector<LogicalType>
 	});
 }
 
-void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
-	auto &db_config = DBConfig::GetConfig(to);
-	ExtensionOption option;
-	if (!db_config.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+string RowIdentity::SelectKeys() const {
+	return Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() ? "" : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
+}
+
+string RowIdentity::DiffSelect(const vector<string> &keys) const {
+	auto is_key = [&](idx_t i) {
+		return std::any_of(keys.begin(), keys.end(),
+		                   [&](const string &key) { return StringUtil::CIEquals(key, columns[i]); });
+	};
+	auto replaced = Join(columns, types, ", ", [&](idx_t i, const string &name, const string &key) {
+		return key.empty() || is_key(i) ? "" : key + " AS " + name;
+	});
+	auto appended = Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() || !is_key(i)
+		           ? ""
+		           : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
+	return "SELECT *" + (replaced.empty() ? string() : " REPLACE (" + replaced + ")") + appended;
+}
+
+SessionCollation SessionCollation::Capture(ClientContext &context) {
+	return {context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex),
+	        Settings::Get<DefaultCollationSetting>(context)};
+}
+
+void SessionCollation::Restore(ClientContext &context) const {
+	auto &settings = context.config.user_settings;
+	if (is_set) {
+		settings.SetUserSetting(DefaultCollationSetting::SettingIndex, Value(value));
+	} else {
+		settings.ClearSetting(DefaultCollationSetting::SettingIndex);
+	}
+}
+
+ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Value &collation_p) : context(context) {
+	if (collation_p.IsNull()) {
 		return;
 	}
-	Value value;
-	if (from.TryGetCurrentSetting(Identifier(name), value) && !value.IsNull()) {
-		to.config.user_settings.SetUserSetting(option.setting_index.GetIndex(), value);
-	} else {
-		to.config.user_settings.ClearSetting(option.setting_index.GetIndex());
+	collation = collation_p.ToString();
+	previous = SessionCollation::Capture(context);
+	if (previous.is_set && previous.value == collation) {
+		return;
+	}
+	Settings::Set<DefaultCollationSetting>(context, SetScope::SESSION, Value(collation));
+	applied = true;
+	OPENIVM_DEBUG_PRINT("[COLLATION] Using default_collation '%s' instead of '%s'\n", collation.c_str(),
+	                    previous.value.c_str());
+}
+
+ScopedDefaultCollation::~ScopedDefaultCollation() {
+	if (applied && Settings::Get<DefaultCollationSetting>(context) == collation) {
+		previous.Restore(context);
 	}
 }
 

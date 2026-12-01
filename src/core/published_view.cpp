@@ -126,12 +126,12 @@ bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const 
 	return probe->Collection().GetValue(0, 0).GetValue<bool>();
 }
 
-string BuildPublishViewSQL(ClientContext &context, const string &view_name, const string &prefix, const string &query,
+string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
                            const string &scope_rows, const vector<string> &delta_metadata_tables, bool consumers_absent,
-                           bool private_connection) {
+                           bool private_connection, const RowIdentity &identity) {
 	auto quote = [&](const string &name) {
 		return DialectQuoteIdent(name, dialect);
 	};
@@ -218,18 +218,24 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
-	// Keep sign-only and spelling-only changes when computing the published delta.
-	string group_list = column_list;
-	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
+	// Keep sign-only and spelling-only changes so downstream expressions observe the new value.
+	D_ASSERT(columns.size() == column_types.size());
+	string group_list = identity.KeyList(columns, column_types, "", quote);
+	idx_t representation_keys = 0;
 	for (idx_t index = 0; index < columns.size(); index++) {
-		auto identity =
-		    SqlUtils::ComparisonIdentitySQL(quoted_columns[index], column_types[index], dialect, default_collation);
-		if (!identity.empty()) {
-			group_list += ", " + identity;
+		if (identity.KeySQL(quoted_columns[index], column_types[index]).empty()) {
+			auto key = SqlUtils::ComparisonIdentitySQL(quoted_columns[index], column_types[index], dialect,
+			                                           identity.collation);
+			if (!key.empty()) {
+				group_list += ", " + key;
+				representation_keys++;
+			}
 		}
 	}
-	sql += create + changes + " AS SELECT " + column_list + ", SUM(" + weight + ") AS " + weight +
-	       " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
+	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu representation grouping keys (collation '%s') for %s\n",
+	                    representation_keys, identity.collation.c_str(), view_name.c_str());
+	sql += create + changes + " AS SELECT " + identity.GroupedSelect(columns, column_types, "", quote) + ", SUM(" +
+	       weight + ") AS " + weight + " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
 	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +
 	       " HAVING SUM(" + weight + ") <> 0;\n";
 	if (write_delta) {

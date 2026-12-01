@@ -233,6 +233,33 @@ other dialects.
   - Materialized views cannot be created inside a PostgreSQL metadata catalog.
   - The view-matching signature columns are not stored in remote metadata catalogs.
 
+- **Collation.** A view keeps the `default_collation` in effect when it was created
+  (`openivm_views.default_collation`), captured once: CREATE plans, records and populates the
+  view under that value even if `SET GLOBAL` changes the default meanwhile. Every refresh, incremental or full, plans and runs
+  under that collation, pinned at session scope on every connection it uses, whatever the
+  refreshing session, the daemon, a cascade or a concurrent `SET GLOBAL` sets,
+  so `SET default_collation` never regroups, re-partitions or re-matches the keys of an
+  existing view. `openivm_compile_with_facts` plans under it too and returns it in its
+  `default_collation` column; an external executor must run the compiled program under that
+  collation. Statements that consolidate or match whole rows (projection deltas, the published
+  table, the delta passed to downstream views, DuckLake LEFT JOIN projections) also compare
+  strings byte-wise (`COLLATE "binary"`, or the serialized value for strings inside STRUCT, LIST
+  and MAP values), so a case-only update of a NOCASE view is applied; group, partition, join and
+  DISTINCT keys follow the view's collation. Other dialects compare strings byte-wise already
+  and get no such keys. To change a view's collation,
+  recreate it (`CREATE OR REPLACE`). A refresh
+  inside an explicit transaction runs each view's statements in the caller's connection
+  under the view's collation and then restores the session's (through the internal, hidden
+  session option `openivm_internal_refresh_collation`, which rejects any other use). The switch
+  happens when those statements execute, so a hook earlier in the program that sets the
+  session's collation affects neither them nor later nodes; it is also restored if the
+  transaction ends early. Views without recorded creation collation generally follow the
+  refreshing session's collation, including `SET SESSION` overrides. Legacy window definitions
+  without partition metadata that proves their stored semantics keep using the database default.
+  Parts of the user-facing
+  view evaluated at read time (a HAVING predicate, an `ORDER BY ... LIMIT` wrapper) follow
+  the reading session's collation, like any DuckDB view.
+
 - **Refresh in a multi-statement query string.** `PRAGMA refresh` resolves view metadata
   when DuckDB expands the pragma, before earlier statements in the same query string have
   run. A single `duckdb -c "CREATE MATERIALIZED VIEW ...; PRAGMA refresh(...)"` call

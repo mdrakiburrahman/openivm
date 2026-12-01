@@ -802,15 +802,18 @@ string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &
 }
 
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,
-                                const vector<string> &column_names, const string &delta_ts_filter) {
+                                const vector<string> &column_names, const string &delta_ts_filter,
+                                const RowIdentity &identity) {
 	auto data_columns = SqlUtils::WithoutMultiplicity(column_names);
 	if (data_columns.empty()) {
 		return "";
 	}
 
 	string col_list = SqlUtils::JoinQuotedColumns(column_names);
-	string data_select = SqlUtils::JoinQuotedColumns(data_columns);
-	const string &group_by = data_select;
+	// Collation-equal strings group by their bytes instead (RowIdentity).
+	auto types = identity.TypesOf(column_names);
+	string data_select = identity.GroupedSelect(column_names, types);
+	string group_by = identity.KeyList(column_names, types);
 
 	string where_clause = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string delete_filter = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
@@ -1270,13 +1273,11 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	                                     all_ducklake ? "TRUE" : affected + "openivm_lj." + lk + ")", affected_cte);
 }
 
-static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, const string &view_name,
-                                                   const vector<string> &column_names,
-                                                   const vector<string> &delta_table_names, const string &data_table,
-                                                   const string &view_query_sql, const string &qdv,
-                                                   const string &delta_ts_filter, const string &lk,
-                                                   bool can_use_runtime_delta_shape, bool nullable_side_quiet,
-                                                   ProjectionDeleteRetryPlan *delete_retry_plan) {
+static string BuildLeftJoinHybridProjectionRefresh(
+    RefreshMetadata &metadata, const string &view_name, const vector<string> &column_names,
+    const vector<string> &delta_table_names, const string &data_table, const string &view_query_sql, const string &qdv,
+    const string &delta_ts_filter, const string &lk, bool can_use_runtime_delta_shape, bool nullable_side_quiet,
+    ProjectionDeleteRetryPlan *delete_retry_plan, const RowIdentity &identity) {
 	// The primary LEFT JOIN delta omits NULL-padding transition corrections. For a single outer join,
 	// those corrections change the output cardinality of their preserved-side key, so compare the
 	// primary cardinality prediction with the current query. Exact tuple deltas are safe for matching
@@ -1320,9 +1321,10 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 		return "";
 	}
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
-	string delta_columns = SqlUtils::JoinQualifiedQuotedColumns(data_columns, "openivm_delta");
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "openivm_target");
-	string match_conditions = SqlUtils::BuildNullSafeMatch(data_columns, "openivm_target", "openivm_net");
+	// Collation-equal values are different rows here too: group, match and rank them by their bytes instead.
+	auto types = identity.TypesOf(column_names);
+	string match_conditions = identity.Match(column_names, types, "openivm_target", "openivm_net");
 
 	string transition_query;
 	if (!nullable_side_quiet) {
@@ -1369,8 +1371,9 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 	                            ? "openivm_grouped.*, ROW_NUMBER() OVER () AS openivm_net_id"
 	                            : "openivm_grouped.*";
 	sql += "CREATE OR REPLACE TEMP TABLE " + net_table + " AS\nSELECT " + net_projection + " FROM (\nSELECT " +
-	       delta_columns + ", SUM(openivm_delta." + mul + ")::BIGINT AS openivm_net\nFROM " + delta_source +
-	       " openivm_delta" + safe_join + safe_where + "\nGROUP BY " + delta_columns + "\nHAVING SUM(openivm_delta." +
+	       identity.GroupedSelect(column_names, types, "openivm_delta.") + ", SUM(openivm_delta." + mul +
+	       ")::BIGINT AS openivm_net\nFROM " + delta_source + " openivm_delta" + safe_join + safe_where +
+	       "\nGROUP BY " + identity.KeyList(column_names, types, "openivm_delta.") + "\nHAVING SUM(openivm_delta." +
 	       mul + ") <> 0\n) openivm_grouped;\n\n";
 	if (nullable_side_quiet) {
 		if (try_exhaustive_delete) {
@@ -1409,8 +1412,8 @@ static string BuildLeftJoinHybridProjectionRefresh(RefreshMetadata &metadata, co
 		       delete_candidate_columns + ", openivm_net.openivm_net\n  FROM " + data_table +
 		       " openivm_target JOIN openivm_delete_net openivm_net ON " + match_conditions +
 		       "\n), openivm_ranked_deletes AS (\n  SELECT rowid, openivm_net, ROW_NUMBER() OVER (PARTITION BY " +
-		       select_columns + " ORDER BY rowid) AS openivm_rn\n  FROM openivm_delete_candidates\n)\nDELETE FROM " +
-		       data_table +
+		       identity.KeyList(column_names, types) +
+		       " ORDER BY rowid) AS openivm_rn\n  FROM openivm_delete_candidates\n)\nDELETE FROM " + data_table +
 		       " WHERE rowid IN (SELECT rowid FROM openivm_ranked_deletes WHERE openivm_rn <= -openivm_net);\n\n";
 	}
 	sql += "INSERT INTO " + data_table + " SELECT " + select_columns + " FROM " + net_table +
@@ -1445,7 +1448,8 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
                                              const vector<string> &delta_table_names, const string &data_table,
                                              const string &view_query_sql, const string &delta_ts_filter,
                                              const string &catalog_prefix, bool can_use_runtime_delta_shape,
-                                             bool nullable_side_quiet, ProjectionDeleteRetryPlan *delete_retry_plan) {
+                                             bool nullable_side_quiet, ProjectionDeleteRetryPlan *delete_retry_plan,
+                                             const RowIdentity &identity) {
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -1459,7 +1463,7 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 	}
 	string hybrid_refresh = BuildLeftJoinHybridProjectionRefresh(
 	    metadata, view_name, column_names, delta_table_names, data_table, view_query_sql, qdv, delta_ts_filter, lk,
-	    can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan);
+	    can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity);
 	if (!hybrid_refresh.empty()) {
 		return hybrid_refresh;
 	}
@@ -1519,14 +1523,13 @@ bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_na
 	return true;
 }
 
-string CompileProjectionRefresh(ClientContext &context, RefreshMetadata &metadata, SqlDialect dialect,
-                                const string &view_name, const vector<string> &column_names,
+string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name, const vector<string> &column_names,
                                 const vector<LogicalType> &column_types, const vector<string> &delta_table_names,
                                 const string &data_table, const string &view_query_sql, const string &delta_ts_filter,
                                 const string &catalog_prefix, bool has_full_outer, bool has_left_join,
                                 bool skip_proj_delete, bool insert_only, const vector<string> &active_delta_table_names,
                                 bool can_use_runtime_delta_shape, ProjectionDeleteRetryPlan *delete_retry_plan,
-                                string *appended_rows) {
+                                string *appended_rows, const RowIdentity &identity) {
 	if (has_full_outer) {
 		return BuildFullOuterProjectionRefresh(metadata, view_name, delta_table_names, data_table, view_query_sql,
 		                                       delta_ts_filter, catalog_prefix);
@@ -1536,16 +1539,15 @@ string CompileProjectionRefresh(ClientContext &context, RefreshMetadata &metadat
 		if (insert_only && nullable_side_quiet) {
 			OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN insert-only append for %s (nullable side quiet)\n",
 			                    view_name.c_str());
-			return CompileProjectionsFilters(context, dialect, view_name, column_names, column_types, delta_ts_filter,
-			                                 catalog_prefix,
-			                                 /*insert_only=*/true, appended_rows);
+			return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
+			                                 /*insert_only=*/true, appended_rows, identity);
 		}
-		return BuildLeftJoinProjectionRefresh(metadata, view_name, column_names, delta_table_names, data_table,
-		                                      view_query_sql, delta_ts_filter, catalog_prefix,
-		                                      can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan);
+		return BuildLeftJoinProjectionRefresh(
+		    metadata, view_name, column_names, delta_table_names, data_table, view_query_sql, delta_ts_filter,
+		    catalog_prefix, can_use_runtime_delta_shape, nullable_side_quiet, delete_retry_plan, identity);
 	}
-	return CompileProjectionsFilters(context, dialect, view_name, column_names, column_types, delta_ts_filter,
-	                                 catalog_prefix, skip_proj_delete, appended_rows);
+	return CompileProjectionsFilters(view_name, column_names, column_types, delta_ts_filter, catalog_prefix,
+	                                 skip_proj_delete, appended_rows, identity);
 }
 
 ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connection &con, const string &view_name) {

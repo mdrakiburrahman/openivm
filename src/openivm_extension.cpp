@@ -103,8 +103,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "testing only: simulate a crash at a refresh protocol step (after_intent, after_view_delta, "
 	     "before_data_commit, after_data_commit), a failing data statement (data_statement_error), a lease takeover "
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
-	     "(concurrent_commit_before_data, concurrent_commit_after_data, or concurrent_commit_then_data_error after the "
-	     "interruption marker, followed by a failing data statement)",
+	     "(concurrent_commit_before_data, concurrent_commit_after_data, concurrent_commit_then_data_error after the "
+	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
+	     "planning and running a CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
 	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
@@ -265,6 +266,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
+	{
+		// Internal: hidden like debug options, session-only; the callback rejects unregistered ids.
+		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
+		                                  "default_collation and back",
+		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
+		                                  /*is_debug=*/true, /*is_deprecated=*/false);
+		refresh_collation.supports_global = false;
+		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
+	}
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.
 	try {

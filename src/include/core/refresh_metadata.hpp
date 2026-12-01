@@ -50,6 +50,8 @@ private:
 	                  vector<Value> &values) const;
 	static RefreshType ParseViewType(const string &view_name, const Value &type_value);
 	Value ReadViewValue(const string &view_name, const string &column);
+	// Like ReadViewValue, but NULL when the column cannot be read (metadata from an older release).
+	Value ReadOptionalViewValue(const string &view_name, const string &column);
 	string ReadViewString(const string &view_name, const string &column);
 	bool ReadViewBool(const string &view_name, const string &column);
 	// One column of a view's openivm_delta_tables row for `table_name`; NULL when missing.
@@ -207,7 +209,8 @@ public:
 	static void InvalidateSourceGeneration(ClientContext &context, const string &catalog, const string &schema,
 	                                       const string &table, bool drop_schema = false);
 	static string SourceDeltaMappingDDL(const string &catalog, const string &schema, const string &table,
-	                                    const string &delta_schema, const string &delta_table);
+	                                    const string &delta_schema, const string &delta_table,
+	                                    bool collated_identifiers);
 	static void RemoveSourceDeltaMapping(ClientContext &context, const string &catalog, const string &schema,
 	                                     const string &name, bool drop_schema);
 	// Allocation and native DML admission must also see ownership committed after
@@ -225,6 +228,10 @@ public:
 	// Schema of a view's backing, publication, auxiliary-state and MV delta tables when
 	// openivm_internal_schema placed them apart from the view; empty means the view's schema.
 	string GetInternalSchema(const string &view_name);
+	// The default_collation the view was created under; NULL for a view created before it was recorded.
+	Value GetDefaultCollation(const string &view_name);
+	// The collation a refresh plans and runs under: the creation collation, else (older views) the caller's.
+	Value GetRefreshCollation(const string &view_name, ClientContext &caller);
 	StoredViewLocation GetInternalLocation(const string &view_name, const string &fallback_catalog = "",
 	                                       const string &fallback_schema = "");
 	// MV companions remain owned without consumers, across metadata locations and replay.
@@ -378,9 +385,11 @@ public:
 
 	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
 	                                        const string &table_name, const string &snapshot_expr);
+	//! The stored keys are already canonical. Application collation must not alias metadata rows.
+	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb = true);
 	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
 	                                              const string &snapshot_expr, const string &delta_metadata_table = "",
-	                                              const string &source_table_id_expr = "");
+	                                              const string &source_table_id_expr = "", bool duckdb = true);
 	void UpdateDuckLakeRefreshMetadata(const string &view_name, const string &table_name, int64_t snapshot_id,
 	                                   int64_t source_table_id = -1);
 

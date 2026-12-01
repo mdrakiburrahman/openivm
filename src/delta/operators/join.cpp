@@ -11,6 +11,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/parser/constraint.hpp"
@@ -1710,10 +1711,13 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	    !compile_only && skip_empty_enabled && !has_left_join &&
 	    (non_empty_leaf_count == 1 || all_non_empty_deltas_are_tiny); // mull-ignore: cxx_eq_to_ne
 	unique_ptr<Connection> key_probe_con;
+	unique_ptr<ScopedDefaultCollation> probe_collation;
 	if (key_domain_probe_enabled) {
 		key_probe_con = make_uniq<Connection>(*context.db);
 		// Probe committed watermarks in the metadata schema the compiler selected.
 		RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
+		probe_collation = make_uniq<ScopedDefaultCollation>(*key_probe_con->context,
+		                                                    Value(Settings::Get<DefaultCollationSetting>(context)));
 	}
 
 	TransitionKeyCTEIndexes transition_cte_indexes;
