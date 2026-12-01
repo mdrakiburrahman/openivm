@@ -70,6 +70,7 @@ struct AggregateGroupsOptions {
 	vector<string> preserved_side_cols;
 	bool force_group_recompute = false;
 	NonFiniteRepairGuard nonfinite_repair_guard = NonFiniteRepairGuard::NONE;
+	std::function<string(const string &)> render_repair_query;
 	SqlDialect dialect = SqlDialect::DUCKDB;
 };
 
@@ -93,7 +94,8 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
                                const DerivedAggregateOutputInfo &derived_outputs = {},
                                const DerivedAggregateOutputRenderer &render_derived_output = {},
                                SqlDialect dialect = SqlDialect::DUCKDB,
-                               NonFiniteRepairGuard repair_guard = NonFiniteRepairGuard::NONE);
+                               NonFiniteRepairGuard repair_guard = NonFiniteRepairGuard::NONE,
+                               const std::function<string(const string &)> &render_repair_query = {});
 string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, const string &view_name,
                                  const vector<string> &column_names, const vector<LogicalType> &column_types,
                                  const string &delta_ts_filter = "", const string &catalog_prefix = "",

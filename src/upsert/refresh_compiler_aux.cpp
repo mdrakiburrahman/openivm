@@ -3,6 +3,7 @@
 #include "core/compiled_sql_archive.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/parser_sql_extractors.hpp"
 #include "core/sql_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_internal.hpp"
@@ -1144,12 +1145,45 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	}
 	string raw_delta = "(" + ddist_cte + "SELECT " + StringUtil::Join(projections, ", ") + " FROM ddist WHERE " +
 	                   weight_column + " <> 0" + (post_filter.empty() ? "" : " AND (" + post_filter + ")") + ")";
+	auto aggregate_options = options;
+	if (options.dialect == SqlDialect::DUCKDB) {
+		aggregate_options.render_repair_query = [&](const string &query) {
+			if (!meta.selected_view_sql.empty()) {
+				return SqlUtils::ReplaceTableReferences(meta.selected_view_sql, "openivm_distinct_selected",
+				                                        selected_new);
+			}
+			if (!meta.selected_input_sql.empty()) {
+				return query;
+			}
+			// Tuple deltas still read the old aux state. Read the updated representatives
+			// through an overlay only when repair runs, before committing the aux updates.
+			auto dinput = SqlUtils::QuoteIdentifier(dinput_table);
+			vector<string> adjusted;
+			for (auto &column : distinct_cols) {
+				auto name = SqlUtils::QuoteIdentifier(column);
+				adjusted.push_back("COALESCE(_aux." + name + ", i." + name + ") AS " + name);
+			}
+			for (idx_t i = 0; i < state_names.size(); i++) {
+				adjusted.push_back("COALESCE(_aux." + state_names[i] + ", 0) + " + state_values[i] + " AS " +
+				                   state_names[i]);
+			}
+			auto post_delta = "(SELECT " + SqlUtils::JoinQualifiedQuotedColumns(distinct_cols, "_aux");
+			for (auto &state : state_names) {
+				post_delta += ", _aux." + state;
+			}
+			post_delta += " FROM " + aux_q + " _aux ANTI JOIN " + dinput + " i ON " + aux_match_aliased +
+			              " UNION ALL SELECT " + StringUtil::Join(adjusted, ", ") + " FROM " + dinput +
+			              " i LEFT JOIN " + aux_q + " _aux ON " + aux_match_aliased + ")";
+			return UseDistinctRepresentatives(query, meta, post_delta);
+		};
+	}
 	string aggregate_sql =
 	    group_columns.empty()
 	        ? CompileSimpleAggregates(view_name, column_names, options.view_query_sql, false, "", catalog_prefix,
 	                                  options.column_types, derived_outputs, options.render_derived_output,
-	                                  options.dialect, options.nonfinite_repair_guard)
-	        : CompileAggregateGroups(view_name, column_names, options);
+	                                  options.dialect, options.nonfinite_repair_guard,
+	                                  aggregate_options.render_repair_query)
+	        : CompileAggregateGroups(view_name, column_names, aggregate_options);
 	string delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	sql += SqlUtils::ReplaceTableReferences(aggregate_sql, delta_view, raw_delta);
 
