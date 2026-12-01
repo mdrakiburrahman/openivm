@@ -25,6 +25,11 @@
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include <chrono>
 
 namespace duckdb {
@@ -1183,17 +1188,111 @@ void UpsertDeltaQueriesLocked(ClientContext &context, const FunctionParameters &
 	RefreshViewsLocked(context, parameters, false);
 }
 
+// The delta shape (UNCHANGED, INSERT_ONLY or MIXED) of a native source's rows at or after `watermark`, as the caller's
+// transaction sees them including its uncommitted rows; "" when unreadable.
+static string CallerTransactionDeltaShape(ClientContext &context, const RefreshMetadata::DeltaSource &source,
+                                          const Value &watermark) {
+	if (watermark.IsNull()) {
+		return "";
+	}
+	auto since = watermark.DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
+	auto delta = Catalog::GetEntry<TableCatalogEntry>(context,
+	                                                  QualifiedName(Identifier(source.catalog_name),
+	                                                                Identifier(source.delta_schema_name),
+	                                                                Identifier(source.delta_table_name)),
+	                                                  OnEntryNotFound::RETURN_NULL);
+	if (!delta || !delta->IsDuckTable() || !delta->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
+	    !delta->ColumnExists(Identifier(openivm::MULTIPLICITY_COL))) {
+		return "";
+	}
+	auto &timestamp_column = delta->GetColumn(Identifier(openivm::TIMESTAMP_COL));
+	auto &multiplicity_column = delta->GetColumn(Identifier(openivm::MULTIPLICITY_COL));
+	if (timestamp_column.Type().id() != LogicalTypeId::TIMESTAMP ||
+	    multiplicity_column.Type().id() != LogicalTypeId::INTEGER) {
+		return "";
+	}
+	vector<StorageIndex> column_ids = {StorageIndex(timestamp_column.StorageOid()),
+	                                   StorageIndex(multiplicity_column.StorageOid())};
+	TableFilterSet filters; // zone maps skip rows kept only for lagging views
+	filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+	                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::TIMESTAMP(since)));
+	auto &transaction = DuckTransaction::Get(context, delta->catalog);
+	auto &storage = delta->GetStorage();
+	TableScanState scan;
+	storage.InitializeScan(context, transaction, scan, column_ids, &filters);
+	DataChunk rows;
+	rows.Initialize(Allocator::Get(context), {LogicalType::TIMESTAMP, LogicalType::INTEGER});
+	bool changed = false;
+	while (true) {
+		rows.Reset();
+		storage.Scan(transaction, rows, scan);
+		if (rows.size() == 0) {
+			break;
+		}
+		UnifiedVectorFormat timestamps, multiplicities;
+		rows.data[0].ToUnifiedFormat(timestamps);
+		rows.data[1].ToUnifiedFormat(multiplicities);
+		auto timestamp_data = UnifiedVectorFormat::GetData<timestamp_t>(timestamps);
+		auto multiplicity_data = UnifiedVectorFormat::GetData<int32_t>(multiplicities);
+		for (idx_t row = 0; row < rows.size(); row++) {
+			auto ts = timestamps.sel->get_index(row);
+			auto mul = multiplicities.sel->get_index(row);
+			if (!timestamps.validity.RowIsValid(ts) || timestamp_data[ts] < since) {
+				continue;
+			}
+			if (!multiplicities.validity.RowIsValid(mul) || multiplicity_data[mul] < 0) {
+				return "MIXED";
+			}
+			changed = true;
+		}
+	}
+	return changed ? "INSERT_ONLY" : "UNCHANGED";
+}
+
+// Materialized-view names, read once per transactional refresh program: an earlier node writes such a source's deltas,
+// so its shape is never read in advance. Like FindViewKey, a view without a recorded catalog matches any catalog.
+struct MaterializedViewNames {
+	bool loaded = false;
+	bool readable = false;
+	unordered_set<string> keys;
+
+	static string Key(const string &catalog, const string &schema, const string &name) {
+		return StringUtil::Lower(catalog) + '\0' + StringUtil::Lower(schema) + '\0' + StringUtil::Lower(name);
+	}
+	bool Load(Connection &con) {
+		if (!loaded) {
+			loaded = true;
+			auto result = con.Query("SELECT COALESCE(view_catalog, ''), COALESCE(view_schema, 'main'), "
+			                        "COALESCE(view_sql_name, view_name) FROM " +
+			                        string(openivm::VIEWS_TABLE));
+			readable = !result->HasError();
+			if (readable) {
+				for (auto &row : result->Collection().Rows()) {
+					keys.insert(
+					    Key(row.GetValue(0).ToString(), row.GetValue(1).ToString(), row.GetValue(2).ToString()));
+				}
+			}
+		}
+		return readable;
+	}
+	bool Contains(const string &catalog, const string &schema, const string &name) const {
+		return keys.count(Key(catalog, schema, name)) || keys.count(Key("", schema, name));
+	}
+};
+
 static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connection &metadata_con,
                                                const string &view_catalog_name, const string &view_schema_name,
                                                const string &view_name, const string &attached_db_catalog_name,
-                                               const string &attached_db_schema_name, Value &creation_collation) {
+                                               const string &attached_db_schema_name, bool shapes_are_exact,
+                                               MaterializedViewNames &view_names, Value &creation_collation) {
 	RefreshMetadata metadata(metadata_con, &context);
 	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
 	auto view_record = metadata.LoadView(view_name);
 	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	auto sources = metadata.GetDeltaSources(view_name);
 	DeltaActivityResult conservative_activity;
-	conservative_activity.has_join = metadata.HasJoin(view_name) || sources.size() > 1;
+	const bool has_join = metadata.HasJoin(view_name);
+	conservative_activity.has_join = has_join || sources.size() > 1;
 	conservative_activity.tables_with_changes = sources.size();
 	conservative_activity.any_has_deletes = true;
 	conservative_activity.all_ducklake = false;
@@ -1221,13 +1320,59 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	OPENIVM_DEBUG_PRINT("[REFRESH] Checked %zu DuckLake sources in the caller transaction for %s\n",
 	                    conservative_activity.sources.size(), view_name.c_str());
 
-	// The planning connection cannot see transaction-local delta rows. Compile all
-	// registered native sources conservatively; the returned SQL executes through
-	// the caller context and therefore sees exactly the caller's transaction.
-	// Earlier pipeline nodes have not executed yet. Compile a reusable delta program,
-	// rather than specializing joins to the currently empty intermediate delta tables.
+	// The planning connection cannot see transaction-local deltas, so the join rule compiles without reading them
+	// (compile_only). The program runs right away in the caller's transaction, so the delta shapes it sees now are
+	// exact facts for join pruning, except for sources written earlier in the program: materialized views, and all
+	// sources after a refresh hook. Only joins use shapes.
 	auto facts = openivm::CompileFacts::Default();
 	facts.compile_only = true;
+	if (shapes_are_exact && has_join) {
+		RefreshMetadata record_reader(metadata_con);
+		auto record = record_reader.LoadView(view_name);
+		// A full refresh has no join terms.
+		if (record && (record_reader.GetViewType(view_name) == RefreshType::FULL_REFRESH ||
+		               StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode", ""), "full"))) {
+			record.reset();
+		}
+		if (record && view_names.Load(metadata_con)) {
+			// Like SourcePredicate, a delta row without a source catalog or schema matches the source's.
+			auto watermark = [&](const RefreshMetadata::DeltaSource &source) {
+				for (auto &row : record->deltas) {
+					auto field = [&](const char *name) {
+						auto entry = row.find(name);
+						return entry == row.end() ? Value() : entry->second;
+					};
+					auto catalog = field("source_catalog");
+					auto schema = field("source_schema");
+					if (field("table_name").ToString() == source.table_name &&
+					    (catalog.IsNull() || StringUtil::CIEquals(catalog.ToString(), source.catalog_name)) &&
+					    (schema.IsNull() || StringUtil::CIEquals(schema.ToString(), source.schema_name))) {
+						return field("last_update");
+					}
+				}
+				return Value();
+			};
+			for (auto &source : sources) {
+				if (StringUtil::CIEquals(source.catalog_type, "ducklake")) {
+					continue;
+				}
+				auto key = RefreshMetadata::SourceTableName(source.table_name, source.catalog_name, source.schema_name);
+				auto table = StringUtil::CIStartsWith(key, openivm::DELTA_PREFIX)
+				                 ? key.substr(string(openivm::DELTA_PREFIX).size())
+				                 : key;
+				if (StringUtil::CIStartsWith(table, "openivm_") ||
+				    view_names.Contains(source.catalog_name, source.schema_name, table)) {
+					continue;
+				}
+				auto shape = CallerTransactionDeltaShape(context, source, watermark(source));
+				if (!shape.empty()) {
+					facts.delta_shape[SqlUtils::FullName(source.catalog_name, source.schema_name, table)] = shape;
+				}
+			}
+		}
+		OPENIVM_DEBUG_PRINT("[REFRESH] Read %zu caller-transaction delta shapes for %s\n", facts.delta_shape.size(),
+		                    view_name.c_str());
+	}
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	vector<string> deferred_cleanup;
 	auto program =
@@ -1393,7 +1538,6 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 
 	// Switch to each view's collation as its statements execute: a hook or concurrent SET GLOBAL may have moved it.
 	auto caller_collation = SessionCollation::Capture(context);
-	bool hooks_emitted = false;
 	string program;
 	unordered_set<string> seen;
 	vector<pair<string, ViewLocation>> ordered_nodes;
@@ -1410,6 +1554,8 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		ordered_nodes.emplace_back(node, location);
 	}
 
+	bool hook_before = false; // shapes read now hold only for nodes before any hook
+	MaterializedViewNames view_names;
 	for (auto &entry : ordered_nodes) {
 		auto &node = entry.first;
 		auto &location = entry.second;
@@ -1418,15 +1564,15 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		ReadRefreshHook(metadata_con, node, hook_sql, hook_mode);
 		if (!hook_sql.empty() && hook_mode == "before") {
 			program += hook_sql + ";\n";
-			hooks_emitted = true;
+			hook_before = true;
 		}
 		if (hook_mode != "replace") {
 			Value creation_collation;
 			auto node_program = BuildTransactionalRefreshViewSQL(
 			    context, metadata_con, location.catalog_name, location.schema_name, node,
-			    target.attached_db_catalog_name, target.attached_db_schema_name, creation_collation);
+			    target.attached_db_catalog_name, target.attached_db_schema_name, !hook_before, view_names, creation_collation);
 			string toggle;
-			if (hooks_emitted || !caller_collation.is_set || caller_collation.value != creation_collation.ToString()) {
+			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString()) {
 				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString());
 				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
 			}
@@ -1434,7 +1580,7 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		}
 		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
 			program += hook_sql + ";\n";
-			hooks_emitted = true;
+			hook_before = true;
 		}
 	}
 	program += "SELECT true AS Success";

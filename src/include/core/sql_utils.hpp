@@ -51,6 +51,9 @@ public:
 	static string EscapeSingleQuotes(const string &input);
 	// Null for a parse error, multiple statements, or a statement other than SELECT.
 	static unique_ptr<SelectStatement> TryParseSelect(const string &sql);
+	// Every expression of a query node that can hold a subquery: the SELECT list, GROUP BY, WHERE, HAVING
+	// and QUALIFY of a SELECT, then the node's modifiers.
+	static void ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback);
 	static vector<string> SplitSQLStatements(const string &sql);
 	static string SQLStatementPreview(const string &statement);
 	static string DeltaName(const string &name);

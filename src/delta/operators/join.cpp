@@ -12,6 +12,8 @@
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -106,11 +108,26 @@ static column_binding_set_t RenumberBindings(const vector<ColumnBinding> &bindin
 	return result;
 }
 
-// The column a join key refers to, looking through casts.
+// An integer cast into a type covering the source range keeps every value; non-ANSI Spark wraps narrowing casts.
+static bool IsExactIntegerCast(const LogicalType &from, const LogicalType &to) {
+	if (!from.IsIntegral() || !to.IsIntegral() || from.HasAlias() || to.HasAlias()) {
+		return false;
+	}
+	auto from_size = GetTypeIdSize(from.InternalType());
+	auto to_size = GetTypeIdSize(to.InternalType());
+	if (from.IsUnsigned() == to.IsUnsigned()) {
+		return to_size >= from_size;
+	}
+	return from.IsUnsigned() && to_size > from_size; // unsigned fits only a strictly wider signed type
+}
+
+// The column a join key refers to, looking only through exact casts: FK pruning and the key-domain probe need equal
+// keys to imply equal columns, which a lossy cast (INTEGER to FLOAT merges 16777216 and 16777217) breaks.
 static bool TryGetDeltaJoinColumnRef(Expression &expr, ColumnBinding &binding) {
 	if (BoundCastExpression::IsCast(expr)) {
-		return TryGetDeltaJoinColumnRef(*BoundCastExpression::ChildMutable(expr.Cast<BoundFunctionExpression>()),
-		                                binding);
+		auto &child = *BoundCastExpression::ChildMutable(expr.Cast<BoundFunctionExpression>());
+		return IsExactIntegerCast(child.GetReturnType(), expr.GetReturnType()) &&
+		       TryGetDeltaJoinColumnRef(child, binding);
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 		return false;
@@ -941,12 +958,13 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 			                    get ? get->function.GetName().GetIdentifierName().c_str() : "constant values");
 			continue;
 		}
-		if (!get) {
+		// Compile-only programs run later against deltas this compiler cannot see.
+		if (!get || compile_only) {
 			continue;
 		}
 		auto table_ref = get->GetTable();
 		int64_t total_count, delete_count, base_count;
-		auto activity = compile_only ? nullptr : FactDeltaActivity(facts, *table_ref);
+		auto activity = FactDeltaActivity(facts, *table_ref);
 		auto storage_rows = SqlUtils::StorageRowCount(*table_ref);
 		if (activity && storage_rows.IsValid()) {
 			// The refresh already counted this delta at the same watermark; a native base table
@@ -1206,12 +1224,39 @@ static vector<FKRelation> DetectCompileFactsFKRelations(const openivm::CompileFa
 ///   Net:              R_old ⋈ ΔS⁺ = ∅  (FK integrity: no old FK row references new PKs)
 ///
 /// Works regardless of whether ΔR is empty or not — the ΔR⋈ΔS⁺ parts cancel exactly.
+///
+/// A skipped set K is exact only if every nonempty T ⊆ K has a parent with an FK child outside T (whose old rows
+/// cannot match the parent's new keys). A closed T, e.g. reciprocal FKs a <-> b where Δa ⋈ Δb survives only in the
+/// term with both, keeps one leaf's terms.
 static uint64_t ComputeSkipBits(const vector<FKRelation> &fk_relations, uint64_t insert_only_mask) {
 	uint64_t skip_bits = 0;
 	for (auto &fk : fk_relations) {
 		if (insert_only_mask & (1ULL << fk.pk_leaf)) {
 			skip_bits |= (1ULL << fk.pk_leaf);
 		}
+	}
+	while (skip_bits) {
+		uint64_t closed = skip_bits; // largest subset whose parents keep all their FK children inside it
+		bool shrunk = true;
+		while (shrunk) {
+			shrunk = false;
+			for (auto &fk : fk_relations) {
+				if ((closed & (1ULL << fk.pk_leaf)) && !(closed & (1ULL << fk.fk_leaf))) {
+					closed &= ~(1ULL << fk.pk_leaf);
+					shrunk = true;
+				}
+			}
+		}
+		if (!closed) {
+			break;
+		}
+		uint64_t keep = closed; // the highest closed leaf keeps its terms
+		while (keep & (keep - 1)) {
+			keep &= keep - 1;
+		}
+		OPENIVM_DEBUG_PRINT("[DeltaJoin] FK cycle: keeping delta terms of leaf mask %llu\n",
+		                    static_cast<unsigned long long>(keep));
+		skip_bits &= ~keep;
 	}
 	return skip_bits;
 }
@@ -1223,14 +1268,33 @@ string FactDeltaShape(const openivm::CompileFacts &facts, TableCatalogEntry &tab
 	auto rank = [](const string &shape) {
 		return StringUtil::CIEquals(shape, "UNCHANGED") ? 1 : StringUtil::CIEquals(shape, "INSERT_ONLY") ? 2 : 3;
 	};
+	// An empty shape is unknown (rank 3) too, so a separate flag marks the first match.
 	string result;
+	bool found = false;
 	for (auto &entry : facts.delta_shape) {
-		if (SourceFactMatches(entry.first, table) && (result.empty() || rank(entry.second) > rank(result) ||
+		if (SourceFactMatches(entry.first, table) && (!found || rank(entry.second) > rank(result) ||
 		                                              (rank(entry.second) == rank(result) && entry.second > result))) {
 			result = entry.second;
+			found = true;
 		}
 	}
 	return result;
+}
+
+// Whether an insert-only table makes the leaf insert-only: true through scans, projections and filters, not through a
+// LIMIT/TOP_N, aggregate, DISTINCT or window, where an insert can evict rows (a new top-1 row).
+static bool LeafPreservesInsertOnly(const JoinLeafInfo &leaf) {
+	for (auto *node = leaf.node; node; node = node->children.empty() ? nullptr : node->children[0].get()) {
+		if (node->type == LogicalOperatorType::LOGICAL_GET) {
+			return true;
+		}
+		if ((node->type != LogicalOperatorType::LOGICAL_PROJECTION &&
+		     node->type != LogicalOperatorType::LOGICAL_FILTER) ||
+		    node->children.size() != 1) {
+			return false;
+		}
+	}
+	return false;
 }
 
 static uint64_t ComputeFactsInsertOnlyMask(const openivm::CompileFacts &facts, const vector<JoinLeafInfo> &leaves) {
@@ -1241,41 +1305,270 @@ static uint64_t ComputeFactsInsertOnlyMask(const openivm::CompileFacts &facts, c
 			continue;
 		}
 		auto shape = facts.assume_insert_only ? string() : FactDeltaShape(facts, *get->GetTable());
-		if (facts.assume_insert_only || StringUtil::CIEquals(shape, "INSERT_ONLY") ||
-		    StringUtil::CIEquals(shape, "UNCHANGED")) {
+		if (StringUtil::CIEquals(shape, "UNCHANGED") ||
+		    ((facts.assume_insert_only || StringUtil::CIEquals(shape, "INSERT_ONLY")) &&
+		     LeafPreservesInsertOnly(leaves[i]))) {
 			mask |= (1ULL << i);
 		}
 	}
 	return mask;
 }
 
+// Catalog scans under `root` not declared UNCHANGED. Without any, the subtree (unchanged sources or constant relations
+// such as VALUES) contributes no delta term.
+static idx_t CountChangingScans(const openivm::CompileFacts &facts, LogicalOperator &root) {
+	idx_t changing = 0;
+	vector<LogicalOperator *> pending = {&root};
+	while (!pending.empty()) {
+		auto *node = pending.back();
+		pending.pop_back();
+		if (node->type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = node->Cast<LogicalGet>();
+			if (get.GetTable() && !StringUtil::CIEquals(FactDeltaShape(facts, *get.GetTable()), "UNCHANGED")) {
+				changing++;
+			}
+		}
+		for (auto &child : node->children) {
+			pending.push_back(child.get());
+		}
+	}
+	return changing;
+}
+
+static bool SubtreeIsUnchanged(const openivm::CompileFacts &facts, LogicalOperator &root) {
+	return CountChangingScans(facts, root) == 0;
+}
+
 static uint64_t ComputeFactsUnchangedMask(const openivm::CompileFacts &facts, const vector<JoinLeafInfo> &leaves) {
 	uint64_t mask = 0;
 	for (size_t i = 0; i < leaves.size(); i++) {
-		vector<LogicalOperator *> pending = {leaves[i].node};
-		bool all_unchanged = true;
-		while (!pending.empty() && all_unchanged) {
-			auto *node = pending.back();
-			pending.pop_back();
-			if (node->type == LogicalOperatorType::LOGICAL_GET) {
-				auto &get = node->Cast<LogicalGet>();
-				if (get.GetTable().get() == nullptr) {
-					continue;
-				}
-				all_unchanged = StringUtil::CIEquals(FactDeltaShape(facts, *get.GetTable()), "UNCHANGED");
-			}
-			for (auto &child : node->children) {
-				pending.push_back(child.get());
-			}
-		}
-		// A supported leaf without a catalog-backed table is an inline constant
-		// relation (for example VALUES). It cannot contribute a delta term and is
-		// therefore unchanged for every compiled refresh.
-		if (all_unchanged) {
+		if (SubtreeIsUnchanged(facts, *leaves[i].node)) {
 			mask |= (1ULL << i);
 		}
 	}
 	return mask;
+}
+
+static bool IsInnerJoin(const LogicalOperator &node, bool or_cross_product) {
+	return (or_cross_product && node.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) ||
+	       (node.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	        node.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER);
+}
+
+static bool ReferencesAny(const Expression &expression, const column_binding_set_t &bindings) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	    bindings.count(expression.Cast<BoundColumnRefExpression>().Binding())) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(
+	    expression, [&](const Expression &child) { found = found || ReferencesAny(child, bindings); });
+	return found;
+}
+
+static column_binding_set_t BindingSet(const vector<ColumnBinding> &bindings) {
+	return column_binding_set_t(bindings.begin(), bindings.end());
+}
+
+// Positions in `child` (output bindings) of the bindings in `wanted`, in `wanted` order.
+static vector<ProjectionIndex> SelectBindings(const vector<ColumnBinding> &child, const vector<ColumnBinding> &wanted) {
+	vector<ProjectionIndex> map;
+	for (auto &binding : wanted) {
+		for (idx_t i = 0; i < child.size(); i++) {
+			if (child[i] == binding) {
+				map.emplace_back(i);
+				break;
+			}
+		}
+	}
+	return map;
+}
+
+// A positional projection map over a child whose outputs were reordered: select the same bindings by identity.
+static void RemapProjectionMap(vector<ProjectionIndex> &map, const vector<ColumnBinding> &old_child,
+                               const vector<ColumnBinding> &new_child) {
+	vector<ColumnBinding> selected;
+	if (map.empty()) {
+		selected = old_child;
+	} else {
+		for (auto &index : map) {
+			selected.push_back(old_child[index.GetIndex()]);
+		}
+	}
+	map = SelectBindings(new_child, selected);
+}
+
+// Rotate outer(inner(A, U), B) into outer(inner(A, B), U) when only U is UNCHANGED, so
+// WrapChangingInputsBesideUnchanged can share U. Inner joins are associative and A's and B's leaves keep their order,
+// so every term keeps its scans. Changes nothing when a condition is not a comparison, mixes A and U on one side, or A
+// and B share no condition.
+static bool RotateUnchangedInputUp(const openivm::CompileFacts &facts, LogicalOperator &outer) {
+	if (!IsInnerJoin(outer, false)) {
+		return false;
+	}
+	auto &outer_join = outer.Cast<LogicalComparisonJoin>();
+	for (idx_t inner_side = 0; inner_side < 2; inner_side++) {
+		auto &inner = *outer.children[inner_side];
+		if (!IsInnerJoin(inner, false) || SubtreeIsUnchanged(facts, *outer.children[1 - inner_side])) {
+			continue;
+		}
+		auto &inner_join = inner.Cast<LogicalComparisonJoin>();
+		for (idx_t unchanged_side = 0; unchanged_side < 2; unchanged_side++) {
+			auto &unchanged = *inner.children[unchanged_side];
+			auto &changing = *inner.children[1 - unchanged_side];
+			if (!SubtreeIsUnchanged(facts, unchanged) || SubtreeIsUnchanged(facts, changing)) {
+				continue;
+			}
+			auto all_comparisons = [](const vector<JoinCondition> &conditions) {
+				return std::all_of(conditions.begin(), conditions.end(),
+				                   [](const JoinCondition &condition) { return condition.IsComparison(); });
+			};
+			if (!all_comparisons(outer_join.conditions) || !all_comparisons(inner_join.conditions)) {
+				return false;
+			}
+			auto unchanged_bindings = BindingSet(unchanged.GetColumnBindings());
+			auto changing_bindings = BindingSet(changing.GetColumnBindings());
+			bool joins_changing = false;
+			for (auto &condition : outer_join.conditions) {
+				auto &inner_expression = inner_side == 0 ? *condition.LeftReference() : *condition.RightReference();
+				bool on_unchanged = ReferencesAny(inner_expression, unchanged_bindings);
+				if (on_unchanged && ReferencesAny(inner_expression, changing_bindings)) {
+					return false;
+				}
+				joins_changing = joins_changing || !on_unchanged;
+			}
+			if (!joins_changing) {
+				return false;
+			}
+			auto outputs = outer.GetColumnBindings();
+			// New outer join: (A JOIN B) on the left, U on the right.
+			vector<JoinCondition> outer_conditions;
+			for (auto &condition : inner_join.conditions) {
+				if (unchanged_side == 0) {
+					condition.Swap();
+				}
+				outer_conditions.push_back(std::move(condition));
+			}
+			vector<JoinCondition> inner_conditions;
+			for (auto &condition : outer_join.conditions) {
+				auto &inner_expression = inner_side == 0 ? *condition.LeftReference() : *condition.RightReference();
+				if (!ReferencesAny(inner_expression, unchanged_bindings)) {
+					inner_conditions.push_back(std::move(condition));
+					continue;
+				}
+				if (inner_side == 0) {
+					condition.Swap();
+				}
+				outer_conditions.push_back(std::move(condition));
+			}
+			auto inner_owned = std::move(outer.children[inner_side]);
+			auto b_owned = std::move(outer.children[1 - inner_side]);
+			auto a_owned = std::move(inner_owned->children[1 - unchanged_side]);
+			auto u_owned = std::move(inner_owned->children[unchanged_side]);
+			// A keeps the side the inner join had under the outer join, so the changing leaves keep their order.
+			auto &new_left = inner_side == 0 ? a_owned : b_owned;
+			auto &new_right = inner_side == 0 ? b_owned : a_owned;
+			inner_owned->children.clear();
+			inner_owned->children.push_back(std::move(new_left));
+			inner_owned->children.push_back(std::move(new_right));
+			inner_join.conditions = std::move(inner_conditions);
+			inner_join.left_projection_map.clear();
+			inner_join.right_projection_map.clear();
+			inner_join.filter_pushdown.reset();
+			inner_owned->ResolveOperatorTypes();
+			outer.children[0] = std::move(inner_owned);
+			outer.children[1] = std::move(u_owned);
+			outer_join.conditions = std::move(outer_conditions);
+			outer_join.filter_pushdown.reset();
+			// Keep the previous outputs. An empty selection ("all columns") outputs a superset, which is safe: parents
+			// rebind by identity or remap their positional maps (RotateUnchangedInputsUp, CompileJoinDelta).
+			outer_join.left_projection_map = SelectBindings(outer.children[0]->GetColumnBindings(), outputs);
+			outer_join.right_projection_map = SelectBindings(outer.children[1]->GetColumnBindings(), outputs);
+			outer.ResolveOperatorTypes();
+			OPENIVM_DEBUG_PRINT("[DeltaJoin] Rotated an unchanged join input above its changing sibling\n");
+			return true;
+		}
+	}
+	return false;
+}
+
+// Rotate unchanged inputs up the inner join tree, children first, remapping projection maps over rotated children.
+// `rotate_self` false keeps this node's output order.
+static bool RotateUnchangedInputsUp(const openivm::CompileFacts &facts, LogicalOperator &node, bool rotate_self) {
+	if (!IsInnerJoin(node, false)) {
+		return false;
+	}
+	auto &join = node.Cast<LogicalComparisonJoin>();
+	bool rotated = false;
+	for (idx_t side = 0; side < 2; side++) {
+		auto old_child = node.children[side]->GetColumnBindings();
+		if (RotateUnchangedInputsUp(facts, *node.children[side], true)) {
+			RemapProjectionMap(side == 0 ? join.left_projection_map : join.right_projection_map, old_child,
+			                   node.children[side]->GetColumnBindings());
+			node.ResolveOperatorTypes();
+			rotated = true;
+		}
+	}
+	while (rotate_self && RotateUnchangedInputUp(facts, node)) {
+		rotated = true;
+		auto old_child = node.children[0]->GetColumnBindings();
+		if (RotateUnchangedInputsUp(facts, *node.children[0], true)) {
+			RemapProjectionMap(join.left_projection_map, old_child, node.children[0]->GetColumnBindings());
+			node.ResolveOperatorTypes();
+		}
+	}
+	return rotated;
+}
+
+// The operator whose child is `target`, or nullptr.
+static LogicalOperator *FindParent(LogicalOperator &root, const LogicalOperator &target) {
+	for (auto &child : root.children) {
+		if (child.get() == &target) {
+			return &root;
+		}
+		if (auto *parent = FindParent(*child, target)) {
+			return parent;
+		}
+	}
+	return nullptr;
+}
+
+// d(X JOIN U) = dX JOIN U for an UNCHANGED U: wrap such a changing join X in an identity projection so the join rule
+// compiles it as one leaf and joins U once instead of once per delta term of X. X gets the flat tree's terms, except
+// in N-term order after a changing leaf (`nterm`, `changing_before`), whose term would need X's old state.
+static bool WrapChangingInputsBesideUnchanged(const openivm::CompileFacts &facts, Binder &binder,
+                                              unique_ptr<LogicalOperator> &node, LogicalOperator &region, bool nterm,
+                                              idx_t changing_before) {
+	if (!IsInnerJoin(*node, true)) {
+		return false;
+	}
+	idx_t left_changing = CountChangingScans(facts, *node->children[0]);
+	for (idx_t side = 0; side < 2; side++) {
+		auto &changing = node->children[side];
+		bool preceded = changing_before + (side == 1 ? left_changing : 0) > 0;
+		// One changing scan yields one delta term either way.
+		if (IsInnerJoin(*changing, true) && SubtreeIsUnchanged(facts, *node->children[1 - side]) &&
+		    CountChangingScans(facts, *changing) >= 2 && !(nterm && preceded)) {
+			auto original_bindings = changing->GetColumnBindings();
+			changing->ResolveOperatorTypes();
+			auto wrapper = LogicalProjection::CreateIdentity(binder.GenerateTableIndex(), std::move(changing));
+			wrapper->ResolveOperatorTypes();
+			ColumnBindingReplacer replacer;
+			auto wrapper_bindings = wrapper->GetColumnBindings();
+			for (idx_t i = 0; i < original_bindings.size(); i++) {
+				replacer.replacement_bindings.emplace_back(original_bindings[i], wrapper_bindings[i]);
+			}
+			replacer.stop_operator = wrapper.get();
+			changing = std::move(wrapper);
+			replacer.VisitOperator(region);
+			OPENIVM_DEBUG_PRINT("[DeltaJoin] Sharing an unchanged join input across the delta of its sibling\n");
+			return true;
+		}
+	}
+	bool wrapped = WrapChangingInputsBesideUnchanged(facts, binder, node->children[0], region, nterm, changing_before);
+	return WrapChangingInputsBesideUnchanged(facts, binder, node->children[1], region, nterm,
+	                                         changing_before + left_changing) ||
+	       wrapped;
 }
 
 static bool RegularNtermPreservesFKPruning(ClientContext &context, const openivm::CompileFacts &facts,
@@ -1324,13 +1617,18 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	DeltaStatus delta_status = DetectDeltaStatus(input.context.metadata_con, input.context.view, leaves, source_cache,
 	                                             leaf_refs, compile_facts);
 	uint64_t total_terms = (1ULL << N) - 1;
-	uint64_t non_empty_mask = total_terms & ~delta_status.empty_mask & ~delta_status.constant_mask;
+	bool compile_only = compile_facts.compile_only;
+	// Compile-only output depends only on the view and the caller's facts (#242): constant leaves and declared
+	// UNCHANGED sources are known empty.
+	uint64_t known_empty_mask = compile_only
+	                                ? delta_status.constant_mask | ComputeFactsUnchangedMask(compile_facts, leaves)
+	                                : delta_status.empty_mask;
+	uint64_t non_empty_mask = total_terms & ~known_empty_mask; // known_empty_mask covers constant leaves
 	idx_t non_empty_leaf_count = std::bitset<64>(non_empty_mask).count();
 
 	// FK-aware pruning: detect insert-only PK leaves whose delta terms cancel algebraically.
 	bool fk_pruning_enabled = SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true);
 	uint64_t skip_bits = 0;
-	bool compile_only = compile_facts.compile_only;
 	// FK pruning pays for catalog constraint inspection. When every leaf changed
 	// in a small 2/3-way join, the remaining inclusion-exclusion space is tiny and
 	// the flag benchmark shows the inspection cost can dominate. Keep it for the
@@ -1345,8 +1643,16 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 		auto fk_relations = has_compile_fk_facts ? DetectCompileFactsFKRelations(compile_facts, leaves, key_probes)
 		                                         : DetectFKRelations(leaves, key_probes, declarations);
 		if (!fk_relations.empty()) {
-			uint64_t insert_only_mask = has_compile_fk_facts ? ComputeFactsInsertOnlyMask(compile_facts, leaves)
-			                                                 : delta_status.insert_only_mask;
+			uint64_t insert_only_mask = compile_only ? ComputeFactsInsertOnlyMask(compile_facts, leaves)
+			                                         : delta_status.insert_only_mask & delta_status.empty_mask;
+			if (!compile_only) {
+				// A nonempty insert-only delta keeps a leaf insert-only only through row-preserving operators.
+				for (size_t i = 0; i < N; i++) {
+					if ((delta_status.insert_only_mask & (1ULL << i)) && LeafPreservesInsertOnly(leaves[i])) {
+						insert_only_mask |= (1ULL << i);
+					}
+				}
+			}
 			skip_bits = ComputeSkipBits(fk_relations, insert_only_mask);
 		}
 	}
@@ -1354,16 +1660,9 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	// Empty-delta skipping: skip terms where any table in the mask has zero delta rows.
 	// A join with an empty input always produces zero rows.
 	bool skip_empty_enabled = SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
-	// Compile-only plans also execute against caller-local and future deltas that
-	// the metadata connection cannot see. Only constant leaves are known empty;
-	// use that same inventory for term pruning and kept-outer-join guards below.
-	uint64_t known_empty_mask = compile_only ? delta_status.constant_mask : delta_status.empty_mask;
+	// The same known-empty inventory drives term pruning and the kept-outer-join guards below.
 	uint64_t empty_mask = skip_empty_enabled ? known_empty_mask : 0;
 
-	Connection key_probe_con(*context.db);
-	// Probes match keys like the plan does: under the planning context's (the view's creation) collation.
-	ScopedDefaultCollation probe_collation(*key_probe_con.context,
-	                                       Value(Settings::Get<DefaultCollationSetting>(context)));
 	// Key-domain pruning can erase the last remaining term when exactly one input
 	// changed and its delta keys cannot match the unchanged side. That is the
 	// important performance case covered by mv_inner_join. When multiple leaves
@@ -1372,12 +1671,18 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	// shows that overhead can dominate. Keep probing for single-source changes and
 	// for tiny multi-source changes where the probe is cheap.
 	bool all_non_empty_deltas_are_tiny = non_empty_mask && ((non_empty_mask & ~delta_status.tiny_mask) == 0);
+	// The probe reads the pending deltas, so compile-only programs skip it (#242, #252).
 	bool key_domain_probe_enabled =
-	    skip_empty_enabled && !has_left_join &&
+	    !compile_only && skip_empty_enabled && !has_left_join &&
 	    (non_empty_leaf_count == 1 || all_non_empty_deltas_are_tiny); // mull-ignore: cxx_eq_to_ne
+	unique_ptr<Connection> key_probe_con;
+	unique_ptr<ScopedDefaultCollation> probe_collation;
 	if (key_domain_probe_enabled) {
+		key_probe_con = make_uniq<Connection>(*context.db);
 		// Probe committed watermarks in the metadata schema the compiler selected.
-		RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, key_probe_con);
+		RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
+		probe_collation = make_uniq<ScopedDefaultCollation>(
+		    *key_probe_con->context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	}
 
 	TransitionKeyCTEIndexes transition_cte_indexes;
@@ -1416,7 +1721,7 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 					if (other_is_delta && i > probe.other_leaf) { // mull-ignore: cxx_gt_to_ge,cxx_gt_to_le
 						continue;
 					}
-					if (!DeltaKeyHasMatch(key_probe_con, leaf_refs[i], probe.delta_column, leaf_refs[probe.other_leaf],
+					if (!DeltaKeyHasMatch(*key_probe_con, leaf_refs[i], probe.delta_column, leaf_refs[probe.other_leaf],
 					                      probe.other_column, other_is_delta)) {
 						key_domain_empty = true;
 						break;
@@ -1642,12 +1947,78 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	ClientContext &context = input.context.input.context;
 	Binder &binder = input.context.input.optimizer.binder;
 	input.plan->ResolveOperatorTypes();
-	const vector<ColumnBinding> all_original_bindings = input.plan->GetColumnBindings();
+	vector<ColumnBinding> all_original_bindings = input.plan->GetColumnBindings();
 	bool ducklake_nterm_enabled = SqlUtils::GetBoolSetting(context, "openivm_ducklake_nterm", true);
 	bool collect_ducklake_leaves = ducklake_nterm_enabled && input.context.model.type == RefreshType::SIMPLE_PROJECTION;
 	JoinPlanFacts join_facts;
 	vector<size_t> join_path;
 	CollectJoinPlanFacts(input.plan.get(), join_path, true, collect_ducklake_leaves, join_facts);
+	auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
+	bool fk_pruning_enabled = SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true);
+	auto leaf_sources = [](const vector<JoinLeafInfo> &leaves) {
+		case_insensitive_set_t sources;
+		for (auto &leaf : leaves) {
+			auto get = GetLeafScan(leaf);
+			if (get && get->GetTable()) {
+				auto &table = *get->GetTable();
+				sources.insert(SqlUtils::FullName(table.catalog.GetName(), table.schema.name, table.name));
+			}
+		}
+		return sources;
+	};
+	vector<openivm::CachedConstraint> declarations;
+	bool declarations_read = false;
+	// Spark cannot reuse a subplan across delta arms, so its programs share declared-UNCHANGED inputs. Only for inner
+	// joins over native scans without FK relations, which could prune terms across the shared input.
+	if (compile_facts.compile_only && compile_facts.target_dialect == SqlDialect::SPARK &&
+	    std::any_of(compile_facts.delta_shape.begin(), compile_facts.delta_shape.end(),
+	                [](const auto &source) { return StringUtil::CIEquals(source.second, "UNCHANGED"); }) &&
+	    join_facts.only_inner_joins && join_facts.existing_multiplicity_bindings.empty() &&
+	    compile_facts.fk_relations.empty() &&
+	    std::none_of(join_facts.leaves.begin(), join_facts.leaves.end(), [](const JoinLeafInfo &leaf) {
+		    auto *get = GetLeafScan(leaf);
+		    return get && get->function.GetName().GetIdentifierName() == "ducklake_scan";
+	    })) {
+		if (fk_pruning_enabled) {
+			auto sources = leaf_sources(join_facts.leaves);
+			auto &checked = input.context.source_sets_without_fk_declarations;
+			auto within_checked = std::any_of(checked.begin(), checked.end(), [&](const case_insensitive_set_t &set) {
+				return std::all_of(sources.begin(), sources.end(),
+				                   [&](const string &source) { return set.count(source) > 0; });
+			});
+			if (!within_checked) {
+				declarations = openivm::ReadConstraintDeclarations(context, sources);
+				if (declarations.empty()) {
+					checked.push_back(sources);
+				}
+			}
+			declarations_read = true;
+		}
+		if (declarations.empty()) {
+			// Rotating the root may reorder its outputs: only under parents binding by identity (a filter's
+			// positional map is remapped to the old order, and CompileFilterDelta appends the multiplicity).
+			auto *parent = FindParent(*input.root, *input.plan);
+			bool parent_binds_by_identity =
+			    parent && (parent->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+			               parent->type == LogicalOperatorType::LOGICAL_FILTER ||
+			               parent->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+			if (RotateUnchangedInputsUp(compile_facts, *input.plan, parent_binds_by_identity)) {
+				auto rotated_bindings = input.plan->GetColumnBindings();
+				if (parent_binds_by_identity && parent->type == LogicalOperatorType::LOGICAL_FILTER) {
+					auto &filter = parent->Cast<LogicalFilter>();
+					RemapProjectionMap(filter.projection_map, all_original_bindings, rotated_bindings);
+				}
+				all_original_bindings = std::move(rotated_bindings);
+			}
+			bool nterm = input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
+			             SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
+			if (WrapChangingInputsBesideUnchanged(compile_facts, binder, input.plan, *input.plan, nterm, 0)) {
+				input.plan->ResolveOperatorTypes();
+			}
+			join_facts = JoinPlanFacts();
+			CollectJoinPlanFacts(input.plan.get(), join_path, true, collect_ducklake_leaves, join_facts);
+		}
+	}
 	// Output bindings and types, without the multiplicity columns of wrapped deltas.
 	vector<ColumnBinding> original_bindings;
 	vector<LogicalType> types;
@@ -1702,19 +2073,9 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	if (N > openivm::MAX_JOIN_TABLES) { // mull-ignore: cxx_gt_to_ge
 		throw NotImplementedException("IVM not supported for joins with more than 16 tables");
 	}
-	auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
 	auto unchanged_mask = ComputeFactsUnchangedMask(compile_facts, leaves);
-	vector<openivm::CachedConstraint> declarations;
-	if (SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true) && compile_facts.fk_relations.empty()) {
-		case_insensitive_set_t sources;
-		for (auto &leaf : leaves) {
-			auto get = GetLeafScan(leaf);
-			if (get && get->GetTable()) {
-				auto &table = *get->GetTable();
-				sources.insert(SqlUtils::FullName(table.catalog.GetName(), table.schema.name, table.name));
-			}
-		}
-		declarations = openivm::ReadConstraintDeclarations(context, sources);
+	if (fk_pruning_enabled && compile_facts.fk_relations.empty() && !declarations_read) {
+		declarations = openivm::ReadConstraintDeclarations(context, leaf_sources(leaves));
 	}
 	// Equality probes between leaf columns, shared by FK detection and key-domain pruning. The DuckLake path only
 	// traces bare scan leaves.

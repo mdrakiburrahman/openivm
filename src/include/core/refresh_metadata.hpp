@@ -461,9 +461,24 @@ public:
 	struct SemiAntiAuxMeta {
 		string aux_table;
 		SemiAntiJoinType join_type = SemiAntiJoinType::SEMI;
+		// A plain relation name, or with derived_left a "(SELECT <left_cols> FROM ... [WHERE ...])"
+		// whose leaf relations' deltas refresh reads; left_nonlinear when it is diffed instead of
+		// maintained by delta terms (see ClassifySemiAntiInput). Likewise for the right side.
 		string left_table;
+		bool derived_left = false;
+		bool left_nonlinear = false;
+		// A non-linear left input whose rows change only per value of left column left_scope_col:
+		// per leaf, the column equated with it (SemiAntiInputScopeColumns), or empty.
+		string left_scope_col;
+		vector<string> left_scope_cols;
+		// The collation the key's equality compares with, when its columns have one.
+		string left_scope_collation;
 		string left_alias;
 		string right_table;
+		bool derived_right = false;
+		bool right_nonlinear = false;
+		// SELECT DISTINCT: the data table holds each visible output once with its support count.
+		bool distinct_output = false;
 		string right_alias;
 		string predicate;
 		string post_filter;
@@ -595,6 +610,13 @@ public:
 	static vector<string> ExpectedCountDistinctAuxColumns(const CountDistinctAuxMeta &meta);
 	static vector<string> ExpectedFilteredGroupCountAuxColumns(const FilteredGroupCountAuxMeta &meta);
 	static vector<string> ExpectedSemiAntiAuxColumns(const SemiAntiAuxMeta &meta);
+	// The one-row table of an uncorrelated NOT IN's exact right row and NULL-key counts, or empty. Aux
+	// tuples keep those counts as of their last zero crossing, all their visibility depends on.
+	static string SemiAntiRightStatsTable(const SemiAntiAuxMeta &meta);
+	// Where a full refresh moves aux state it leaves behind, until the next rebuild drops it.
+	static string StaleAuxTableName(const string &aux_table) {
+		return aux_table + "_stale";
+	}
 	bool AuxStateNeedsRepair(const string &view_name, const string &catalog_name, const string &schema_name);
 	vector<string> GetAuxiliaryTables(const string &view_name);
 };

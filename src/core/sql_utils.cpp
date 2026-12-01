@@ -659,6 +659,25 @@ string SqlUtils::EscapeSingleQuotes(const string &input) {
 	return StringUtil::Replace(input, "'", "''");
 }
 
+void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(ParsedExpression &)> &callback) {
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		auto &select = node.Cast<SelectNode>();
+		for (auto &expression : select.select_list) {
+			callback(*expression);
+		}
+		for (auto &expression : select.groups.group_expressions) {
+			callback(*expression);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				callback(**clause);
+			}
+		}
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+	    node, [&](unique_ptr<ParsedExpression> &expression) { callback(*expression); });
+}
+
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
 	auto parser = Parser::GetBuiltinParser();
 	try {

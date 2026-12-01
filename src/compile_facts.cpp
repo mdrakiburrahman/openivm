@@ -180,6 +180,7 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 	auto resolved = ResolveViewCatalogFromContext(context, con, view_name);
 	view_name = resolved.view_name;
 	RefreshMetadata metadata(con);
+	auto view_record = metadata.LoadView(view_name);
 	RefreshType type = metadata.GetViewType(view_name);
 	auto default_collation = metadata.GetDefaultCollation(view_name);
 
@@ -192,7 +193,9 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 		                         resolved.cross_system, "", "", resolved.cross_system ? &out_pre_meta : nullptr,
 		                         resolved.cross_system ? &out_post_meta : nullptr,
 		                         /*compile_profile=*/nullptr, /*precomputed_delta_activity=*/nullptr,
-		                         /*out_adaptive_estimate=*/nullptr, /*facts=*/facts_owned.get());
+		                         /*out_adaptive_estimate=*/nullptr, /*facts=*/facts_owned.get(),
+		                         /*metadata_connection=*/nullptr, /*delete_retry_plan=*/nullptr,
+		                         /*write_query_file=*/true, /*deferred_cleanup=*/nullptr, view_record);
 	}
 
 	auto result = make_uniq<CompileWithFactsBindData>();

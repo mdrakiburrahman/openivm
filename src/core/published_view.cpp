@@ -198,8 +198,7 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
-	// SQL equality merges signed zeros and collation-equal strings (grouped by bytes, RowIdentity). Keep sign- and
-	// case-only retractions and insertions so downstream expressions observe the newly published value.
+	// Keep sign-only and spelling-only changes so downstream expressions observe the new value.
 	D_ASSERT(columns.size() == column_types.size());
 	string group_list = identity.KeyList(columns, column_types, "", quote);
 	idx_t zero_sign_keys = 0;
