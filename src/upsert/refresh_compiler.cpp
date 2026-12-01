@@ -2288,7 +2288,7 @@ string CompileProjectionsFilters(const string &view_name, const vector<string> &
 
 string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
-                              string *appended_rows) {
+                              string *appended_rows, bool name_insert_columns) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2299,6 +2299,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		                            data_table, delta_view);
 	}
 	string select_columns = SqlUtils::JoinQuotedColumns(data_columns);
+	auto insert_target = name_insert_columns ? data_table + " (" + select_columns + ")" : data_table;
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
 	string match_conditions = SqlUtils::BuildNullSafeMatch(data_columns, "v", "d");
 
@@ -2312,7 +2313,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		if (appended_rows) {
 			*appended_rows = rows;
 		}
-		return "INSERT INTO " + data_table + " " + rows + ";\n";
+		return "INSERT INTO " + insert_target + " " + rows + ";\n";
 	}
 
 	// Separate SQL-equal zero representations in both consolidation and copy
@@ -2367,7 +2368,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	string insert_query = "WITH openivm_net AS (\n  " + cte_body +
 	                      "\n)\n"
 	                      "INSERT INTO " +
-	                      data_table + " SELECT " + select_columns +
+	                      insert_target + " SELECT " + select_columns +
 	                      "\nFROM openivm_net, generate_series(1, openivm_net._net::BIGINT)\nWHERE "
 	                      "openivm_net._net > 0;\n";
 

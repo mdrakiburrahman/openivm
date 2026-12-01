@@ -1,0 +1,222 @@
+# name: test/sql/native_shared_publication.test
+# description: A native projection shares its physical table with publication and retains its visible delta
+# group: [sql]
+
+require openivm
+
+load {TEST_DIR}/native_shared_publication.db
+
+statement ok
+SET openivm_shared_native_publication=true;
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+CREATE TABLE events (id INTEGER, k INTEGER, v DOUBLE);
+
+statement ok
+INSERT INTO events VALUES (1,1,7), (2,1,7), (3,NULL,'-0.0'::DOUBLE), (4,2,NULL);
+
+statement ok
+CREATE VIEW expected_parent AS SELECT k, v FROM events;
+
+statement ok
+CREATE VIEW expected_child AS SELECT k, signbit(v) AS negative, v FROM expected_parent;
+
+statement ok
+CREATE MATERIALIZED VIEW parent AS SELECT k, v FROM events;
+
+statement ok
+CREATE MATERIALIZED VIEW child AS SELECT k, signbit(v) AS negative, v FROM parent;
+
+query II
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm_visible_%'),
+       (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm_data_%');
+----
+2	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+----
+0	0
+
+restart
+
+statement ok
+SET openivm_cascade_refresh='off';
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE events SET v=8 WHERE id=1;
+
+statement ok
+UPDATE events SET v=0.0 WHERE id=3;
+
+statement ok
+DELETE FROM events WHERE id=2;
+
+statement ok
+INSERT INTO events VALUES (5,1,8), (6,1,8), (7,NULL,NULL);
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+PRAGMA refresh('child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+----
+0	0
+
+statement ok
+COMMIT;
+
+statement ok
+INSERT INTO events VALUES (8,4,42), (9,NULL,10);
+
+statement ok
+SET openivm_refresh_mode='full';
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+SET openivm_refresh_mode='incremental';
+
+statement ok
+PRAGMA refresh('child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+----
+0	0
+
+# The child's watermark trails two parent refreshes.
+statement ok
+INSERT INTO events VALUES (10,4,50);
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+UPDATE events SET v=51 WHERE id=10;
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+PRAGMA refresh('child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+----
+0	0
+
+# Preserve the projection's stored output names when a source column is renamed.
+statement ok
+ALTER TABLE events RENAME COLUMN v TO reading;
+
+statement ok
+CREATE OR REPLACE VIEW expected_parent AS SELECT k, reading AS v FROM events;
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE events SET reading=-4 WHERE id=5;
+
+statement ok
+PRAGMA refresh('parent');
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+PRAGMA refresh('child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+----
+0	0
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+----
+0	0
+
+# A replacement can use the separate publication path while the child keeps its source.
+statement ok
+CREATE OR REPLACE VIEW expected_parent AS SELECT k, reading AS v FROM events ORDER BY id DESC LIMIT 2;
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW parent AS SELECT k, reading AS v FROM events ORDER BY id DESC LIMIT 2;
+
+query II
+SELECT (SELECT count(*) FROM (FROM parent EXCEPT ALL FROM expected_parent)),
+       (SELECT count(*) FROM (FROM expected_parent EXCEPT ALL FROM parent));
+----
+0	0
+
+statement ok
+PRAGMA refresh('child');
+
+query II
+SELECT (SELECT count(*) FROM (FROM child EXCEPT ALL FROM expected_child)),
+       (SELECT count(*) FROM (FROM expected_child EXCEPT ALL FROM child));
+----
+0	0
+
+statement ok
+DROP MATERIALIZED VIEW parent CASCADE;
+
+query II
+SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'openivm_visible_%'),
+       (SELECT count(*) FROM duckdb_views() WHERE view_name LIKE 'openivm_data_%');
+----
+0	0

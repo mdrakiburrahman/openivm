@@ -218,7 +218,8 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
                            const string &attached_catalog = "", const string &attached_schema = "",
                            const string &catalog_prefix = "", const string &metadata_prefix = "",
                            string *out_post_meta = nullptr, vector<string> *deferred_cleanup = nullptr,
-                           const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "");
+                           const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "",
+                           const string &shared_data_table = "");
 
 // True when no active delta touches a LEFT/FULL OUTER JOIN null-extended source.
 bool LeftJoinDeltaNullableQuiet(RefreshMetadata &metadata, const string &view_name,
