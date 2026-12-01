@@ -1180,11 +1180,17 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 			auto type = column.GetType();
 			auto witness = SqlUtils::ValueIdentitySQL(name, type);
 			if (dialect != SqlDialect::DUCKDB && StringUtil::StartsWith(witness, "openivm_internal_value_key(")) {
-				if (dialect != SqlDialect::SPARK || type.id() != LogicalTypeId::INTERVAL) {
-					throw NotImplementedException(
-					    "Lossless group-recompute identity for this type requires native DuckDB execution");
+				if (dialect == SqlDialect::SPARK) {
+					auto spark_name = DialectQuoteIdent(column.GetName().GetIdentifierName(), dialect);
+					witness = type.id() == LogicalTypeId::INTERVAL ? "CAST(" + spark_name + " AS STRING)"
+					                                               : SqlUtils::SparkFloatingValueSQL(spark_name, type);
+					if (witness != spark_name) {
+						witnesses += ", " + witness;
+						continue;
+					}
 				}
-				witness = "CAST(" + name + " AS STRING)";
+				throw NotImplementedException(
+				    "Lossless group-recompute identity for this type requires native DuckDB execution");
 			}
 			if (!witness.empty()) {
 				witnesses += ", " + witness;
@@ -1201,6 +1207,7 @@ static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const s
                                                 const GroupRecomputeOutputOptions &output = {},
                                                 SqlDialect dialect = SqlDialect::DUCKDB) {
 	string current_temp = SqlUtils::QuoteIdentifier("openivm_current_" + view_name);
+	current_temp = QualifySparkRefreshStage(current_temp, data_table, dialect);
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
 	string current = "SELECT *" + witnesses + " FROM " + current_temp;
 	string stored = "SELECT *" + witnesses + " FROM " + data_table;

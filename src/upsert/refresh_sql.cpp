@@ -2092,6 +2092,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		auto dialect = active_facts.target_dialect;
 		auto rows = BuildSignedRowLists(column_names, "", "", dialect);
 		string snapshot = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
+		snapshot = QualifySparkRefreshStage(snapshot, data_table, dialect);
 		auto data_columns = SqlUtils::WithoutMultiplicity(column_names);
 		string user_cols = StringUtil::Join(data_columns, data_columns.size(), ", ",
 		                                    [&](const string &column) { return DialectQuoteIdent(column, dialect); });
@@ -2107,11 +2108,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					continue;
 				}
 				auto column = DialectQuoteIdent(column_names[i], dialect);
-				if (column_types[i].IsFloating()) {
+				auto value = SqlUtils::SparkFloatingValueSQL(column, column_types[i]);
+				if (value != column) {
 					has_floating = true;
-					auto type = column_types[i].id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE";
-					encoded.push_back("CAST(" + column + " AS STRING) AS " + column);
-					decoded.push_back("CAST(" + column + " AS " + type + ") AS " + column);
+					encoded.push_back(value + " AS " + column);
+					decoded.push_back(SqlUtils::SparkFloatingValueSQL(column, column_types[i], true) + " AS " + column);
 				} else {
 					encoded.push_back(column);
 					decoded.push_back(column);
