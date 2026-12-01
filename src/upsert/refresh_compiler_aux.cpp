@@ -1151,7 +1151,8 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	string aggregate_sql =
 	    group_columns.empty()
 	        ? CompileSimpleAggregates(view_name, column_names, options.view_query_sql, false, "", catalog_prefix,
-	                                  options.column_types, derived_outputs, options.render_derived_output)
+	                                  options.column_types, derived_outputs, options.render_derived_output,
+	                                  options.dialect, options.guard_nonfinite_repair)
 	        : CompileAggregateGroups(view_name, column_names, options);
 	string delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	sql += SqlUtils::ReplaceTableReferences(aggregate_sql, delta_view, raw_delta);

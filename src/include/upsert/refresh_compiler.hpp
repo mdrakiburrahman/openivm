@@ -67,6 +67,7 @@ struct AggregateGroupsOptions {
 	bool derived_output_expressions_complete = false;
 	vector<string> preserved_side_cols;
 	bool force_group_recompute = false;
+	bool guard_nonfinite_repair = false;
 	SqlDialect dialect = SqlDialect::DUCKDB;
 };
 
@@ -80,12 +81,16 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 bool ScalarAggregateNeedsOutputBindings(const vector<string> &column_names,
                                         const DerivedAggregateOutputInfo &derived_outputs);
 
+constexpr const char *NONFINITE_REPAIR_FLAG = "openivm_nonfinite_aggregate";
+constexpr const char *NONFINITE_REPAIR_MARKER = "/* openivm_nonfinite_aggregate_repair */";
+
 string CompileSimpleAggregates(const string &view_name, const vector<string> &column_names,
                                const string &view_query_sql = "", bool has_minmax = false,
                                const string &delta_ts_filter = "", const string &catalog_prefix = "",
                                const vector<LogicalType> &column_types = {},
                                const DerivedAggregateOutputInfo &derived_outputs = {},
-                               const DerivedAggregateOutputRenderer &render_derived_output = {});
+                               const DerivedAggregateOutputRenderer &render_derived_output = {},
+                               SqlDialect dialect = SqlDialect::DUCKDB, bool guard_nonfinite_repair = false);
 string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
                                  const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                                  const string &catalog_prefix = "", bool insert_only = false,

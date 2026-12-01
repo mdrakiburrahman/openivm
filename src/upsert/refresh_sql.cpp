@@ -584,7 +584,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
                           RefreshCostEstimate *out_adaptive_estimate, const openivm::CompileFacts *facts_in,
                           Connection *metadata_connection, ProjectionDeleteRetryPlan *delete_retry_plan,
                           bool write_query_file, vector<string> *deferred_cleanup,
-                          shared_ptr<const RefreshMetadata::ViewRecord> view_record) {
+                          shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair) {
 	// Cross-system programs journal refresh_in_progress only through these outputs.
 	if (cross_system && (!out_pre_meta || !out_post_meta)) {
 		throw InternalException("OpenIVM cross-system refresh compilation requires pre/post metadata outputs");
@@ -1378,6 +1378,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.derived_output_expressions_complete = derived_output_info.complete;
 		options.column_types = column_types;
 		options.dialect = active_facts.target_dialect;
+		options.guard_nonfinite_repair = guard_nonfinite_repair;
 		return options;
 	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
@@ -1612,9 +1613,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.group_col.c_str(), aux_meta.sum_col.c_str(), aux_meta.comparison_op.c_str(),
 			                    aux_meta.threshold_sql.c_str());
 		} else {
-			upsert_query = CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
-			                                       internal_catalog_prefix, column_types, derived_output_info,
-			                                       render_derived_output);
+			upsert_query =
+			    CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
+			                            internal_catalog_prefix, column_types, derived_output_info,
+			                            render_derived_output, active_facts.target_dialect, guard_nonfinite_repair);
 		}
 		break;
 	}

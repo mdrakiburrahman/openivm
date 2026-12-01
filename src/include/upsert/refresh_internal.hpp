@@ -316,7 +316,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
                           const openivm::CompileFacts *facts = nullptr, Connection *metadata_connection = nullptr,
                           ProjectionDeleteRetryPlan *delete_retry_plan = nullptr, bool write_query_file = true,
                           vector<string> *deferred_cleanup = nullptr,
-                          shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr);
+                          shared_ptr<const RefreshMetadata::ViewRecord> view_record = nullptr,
+                          bool guard_nonfinite_repair = false);
 
 } // namespace duckdb
 

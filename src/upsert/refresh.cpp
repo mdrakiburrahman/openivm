@@ -12,6 +12,7 @@
 #include "core/sql_utils.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "upsert/refresh_compiler.hpp"
 #include "upsert/refresh_cost_model.hpp"
 #include "upsert/refresh_internal.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
@@ -346,7 +347,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		                       cross_system ? &meta_post_sql : nullptr, profiler.Enabled() ? &compile_profile : nullptr,
 		                       precomputed_delta_activity, adaptive_refresh ? &cost_estimate : nullptr,
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
-		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record);
+		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
+		                       /*guard_nonfinite_repair=*/!cross_system);
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data
@@ -474,17 +476,30 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				}
 			}
 			bool fail_data_statement = !fail_data_point.empty();
+			bool guarded_repair = program.find(NONFINITE_REPAIR_MARKER) != string::npos;
 			bool split_program = profiler.Enabled() || (retry_plan && retry_plan->IsActive()) || lease.Active() ||
-			                     crash_after_view_delta || fail_data_statement;
+			                     crash_after_view_delta || fail_data_statement || guarded_repair;
 			if (!split_program) {
 				executed_statement_count++;
 				return exec_con.Query(program);
 			}
 
 			auto statements = SqlUtils::SplitSQLStatements(program);
-			executed_statement_count += statements.size();
 			unique_ptr<QueryResult> program_result;
+			bool repair_needed = true;
 			for (idx_t stmt_idx = 0; stmt_idx < statements.size(); stmt_idx++) {
+				if (guarded_repair && !repair_needed &&
+				    StringUtil::StartsWith(statements[stmt_idx], NONFINITE_REPAIR_MARKER)) {
+					if (archive_enabled) {
+						auto skipped =
+						    std::find(archived.statements.begin(), archived.statements.end(), statements[stmt_idx]);
+						if (skipped != archived.statements.end()) {
+							archived.statements.erase(skipped);
+						}
+					}
+					continue;
+				}
+				executed_statement_count++;
 				if (lease.Active()) {
 					if (stmt_idx == 1 && MetadataLocator::TestPoint(context, "lease_lost_mid_data")) {
 						lease.SimulateTakeover(true);
@@ -493,12 +508,23 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				}
 				auto stmt_start = std::chrono::steady_clock::now();
 				program_result = exec_con.Query(statements[stmt_idx]);
-				profiler.AddStep("execute_refresh_sql_stmt", stmt_start,
-				                 "statement=" + to_string(stmt_idx + 1) + "/" + to_string(statements.size()) +
-				                     ", bytes=" + to_string(statements[stmt_idx].size()) +
-				                     ", sql=" + SqlUtils::SQLStatementPreview(statements[stmt_idx]));
+				if (profiler.Enabled()) {
+					profiler.AddStep("execute_refresh_sql_stmt", stmt_start,
+					                 "statement=" + to_string(stmt_idx + 1) + "/" + to_string(statements.size()) +
+					                     ", bytes=" + to_string(statements[stmt_idx].size()) +
+					                     ", sql=" + SqlUtils::SQLStatementPreview(statements[stmt_idx]));
+				}
 				if (program_result->HasError()) {
 					break;
+				}
+				if (guarded_repair && program_result->ColumnCount() == 1 &&
+				    program_result->GetNames()[0] == NONFINITE_REPAIR_FLAG) {
+					auto rows = program_result->Collection().GetRows();
+					repair_needed = std::any_of(rows.begin(), rows.end(), [](const ColumnDataRow &row) {
+						auto flag = row.GetValue(0);
+						return !flag.IsNull() && flag.GetValue<bool>();
+					});
+					OPENIVM_DEBUG_PRINT("[REFRESH] %s non-finite aggregate repair\n", repair_needed ? "Run" : "Skip");
 				}
 				if (crash_after_view_delta && WritesViewDelta(statements[stmt_idx], vn)) {
 					MetadataLocator::FailPoint(context, "after_view_delta");

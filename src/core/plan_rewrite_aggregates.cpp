@@ -190,9 +190,7 @@ unique_ptr<Expression> MakeNegativeZeroExpression(ClientContext &context, Optimi
 static bool IsDecomposedSumAlias(const string &alias) {
 	return StringUtil::StartsWith(alias, openivm::SUM_COL_PREFIX) ||
 	       StringUtil::StartsWith(alias, openivm::VAR_SQ_COL_PREFIX) ||
-	       StringUtil::StartsWith(alias, openivm::VAR_SQP_COL_PREFIX) ||
-	       (StringUtil::StartsWith(alias, openivm::FINITE_SUM_COL_PREFIX) &&
-	        StringUtil::EndsWith(alias, "_decomposed"));
+	       StringUtil::StartsWith(alias, openivm::VAR_SQP_COL_PREFIX);
 }
 
 void RewriteNonFiniteSumInputs(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
@@ -201,7 +199,21 @@ void RewriteNonFiniteSumInputs(ClientContext &context, Binder &binder, unique_pt
 	if (!aggregate || spine.projections.empty()) {
 		return;
 	}
-	// Plain SUM and the SUMs behind AVG and variance also need to retract non-finite inputs.
+	std::set<idx_t> computed_inputs;
+	VisitSpineAggregateInputs(spine, aggregate->aggregate_index, [&](ColumnBinding binding, bool computed) {
+		if (computed) {
+			computed_inputs.insert(binding.column_index.GetIndex());
+		}
+	});
+	// Preserve the existing derived-only path; a computed aggregate needs recoverable
+	// state for every floating SUM it shares the MERGE with, including AVG helpers.
+	if (std::none_of(computed_inputs.begin(), computed_inputs.end(), [&](idx_t index) {
+		    auto &sum = aggregate->expressions[index]->Cast<BoundAggregateExpression>();
+		    auto alias = sum.GetAlias().GetIdentifierName();
+		    return !IsDecomposedSumAlias(alias) && !StringUtil::StartsWith(alias, openivm::COUNT_COL_PREFIX);
+	    })) {
+		return;
+	}
 	Optimizer optimizer(binder, context);
 	column_binding_map_t<unique_ptr<Expression>> replacements;
 	const auto original_aggregate_count = aggregate->expressions.size();
@@ -212,9 +224,6 @@ void RewriteNonFiniteSumInputs(ClientContext &context, Binder &binder, unique_pt
 			continue;
 		}
 		auto argument = sum.GetChildren()[0]->Copy();
-		// Decomposed AVG and variance already know whether the underlying input is empty.
-		auto state_suffix =
-		    to_string(index) + (IsDecomposedSumAlias(sum.GetAlias().GetIdentifierName()) ? "_decomposed" : "");
 		auto argument_type = argument->GetReturnType();
 		auto positive_infinity = Value::DOUBLE(std::numeric_limits<double>::infinity()).DefaultCastAs(argument_type);
 		auto negative_infinity = Value::DOUBLE(-std::numeric_limits<double>::infinity()).DefaultCastAs(argument_type);
@@ -237,11 +246,11 @@ void RewriteNonFiniteSumInputs(ClientContext &context, Binder &binder, unique_pt
 		    MakeAggregate(context, "sum",
 		                  make_uniq<BoundCaseExpression>(finite->Copy(), std::move(large_input),
 		                                                 make_uniq<BoundConstantExpression>(Value(argument_type))),
-		                  string(openivm::LARGE_SUM_COL_PREFIX) + state_suffix);
+		                  string(openivm::LARGE_SUM_COL_PREFIX) + to_string(index));
 		sum.GetChildrenMutable()[0] = make_uniq<BoundCaseExpression>(
 		    std::move(finite), make_uniq<BoundCaseExpression>(std::move(large), constant(0), argument->Copy()),
 		    make_uniq<BoundConstantExpression>(Value(argument_type)));
-		sum.SetAlias(Identifier(string(openivm::FINITE_SUM_COL_PREFIX) + state_suffix));
+		sum.SetAlias(Identifier(string(openivm::FINITE_SUM_COL_PREFIX) + to_string(index)));
 		ColumnBinding large_binding(aggregate->aggregate_index, ProjectionIndex(aggregate->expressions.size()));
 		aggregate->expressions.push_back(std::move(large_sum));
 		vector<ColumnBinding> counts;
@@ -397,9 +406,7 @@ void InjectSumNonNullCounts(ClientContext &context, unique_ptr<LogicalOperator> 
 		    sum.GetChildren().size() != 1) {
 			continue;
 		}
-		auto sum_alias = sum.GetAlias().GetIdentifierName();
-		// The large lane is only read when nonzero. Its NULL count would duplicate the finite lane's count.
-		if (IsDecomposedSumAlias(sum_alias) || StringUtil::StartsWith(sum_alias, openivm::LARGE_SUM_COL_PREFIX)) {
+		if (IsDecomposedSumAlias(sum.GetAlias().GetIdentifierName())) {
 			continue;
 		}
 

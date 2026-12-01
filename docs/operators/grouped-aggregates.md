@@ -42,11 +42,12 @@ when necessary and finalizes the output after combining the old state and delta.
 Group cardinality is tracked separately, so deleting a group still removes it
 even when its projected count contains a constant.
 
-Floating SUM inputs retain finite subtotals and separate NaN, positive-infinity
-and negative-infinity counts. This includes the sums used to maintain AVG and
-variance. Removing the last non-finite input can restore a finite result.
-Existing views created without these hidden columns need to be recreated from
-their original SQL to use the new state.
+The normal floating SUM update applies the signed delta. If a changed group
+has a non-finite aggregate or intermediate sum after that update, refresh
+recomputes that group before publishing it. This allows plain SUM, AVG, and
+variance to recover a finite result when the last non-finite input is deleted.
+Supported computed SUM expressions can maintain finite subtotals and separate
+NaN, positive-infinity, and negative-infinity counts.
 
 Grouped finalization joins the affected deltas to stored MV state before MERGE.
 Scalar aggregates update their raw state and then finalize the single output row.
