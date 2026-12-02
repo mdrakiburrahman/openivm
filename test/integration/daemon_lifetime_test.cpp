@@ -264,11 +264,66 @@ static void TestDisableAfterLoad(const string &directory) {
 	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "a re-enabled daemon");
 }
 
+static void TestScheduledFailureStatus(const string &directory) {
+	std::cerr << "CASE scheduled refresh failure and recovery are visible" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	Configure(con, directory);
+	CreateScheduledView(con, AGG_QUERY);
+	Execute(con, "SELECT CASE WHEN (SELECT type FROM openivm_views WHERE view_sql_name='mv')=0 "
+	             "THEN true ELSE error('Expected grouped incremental refresh') END; "
+	             "CREATE TABLE hook_log(i INT); "
+	             "INSERT INTO openivm_refresh_hooks "
+	             "SELECT view_name, 'INSERT INTO hook_log SELECT error(''scheduled failure'')', 'after' "
+	             "FROM openivm_views WHERE view_sql_name='mv';");
+	auto status = [&] {
+		auto result = con.Query("PRAGMA refresh_status('mv');");
+		if (result->HasError()) {
+			throw InvalidInputException(result->GetError());
+		}
+		if (result->ColumnCount() < 8 || result->GetNames()[7] != "last_error") {
+			throw InvalidInputException("refresh_status did not return last_error");
+		}
+		return result;
+	};
+	if (!status()->Collection().GetValue(7, 0).IsNull()) {
+		throw InvalidInputException("A fresh schedule reported a failure");
+	}
+	ChangeSource(con, 1);
+	MakeDue(con);
+	auto deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (true) {
+		auto result = status();
+		auto error = result->Collection().GetValue(7, 0);
+		if (result->Collection().GetValue(4, 0).ToString() == "failed" && !error.IsNull() &&
+		    error.ToString().find("scheduled failure") != string::npos) {
+			break;
+		}
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("The scheduler did not expose its refresh failure");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	if (BagEqual(con, "mv", AGG_QUERY)) {
+		throw InvalidInputException("A failed after-hook committed the scheduled refresh");
+	}
+	Execute(con, "DELETE FROM openivm_refresh_hooks;");
+	WaitForScheduledRefresh({{&con, AGG_QUERY}}, "the repaired schedule");
+	deadline = steady_clock::now() + std::chrono::seconds(30);
+	while (!status()->Collection().GetValue(7, 0).IsNull()) {
+		if (steady_clock::now() >= deadline) {
+			throw InvalidInputException("A successful scheduled refresh did not clear the error");
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		return 2;
 	}
 	try {
+		TestScheduledFailureStatus(argv[1]);
 		TestCloseIdle(argv[1]);
 		TestCloseDuringRefresh(argv[1]);
 		TestKeepRunning(argv[1]);

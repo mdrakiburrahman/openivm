@@ -17,6 +17,9 @@ incremental maintenance and recompute per refresh is controlled separately by
 `openivm_adaptive_refresh` (see below). OpenIVM also recomputes in full when it recovers from an
 interrupted refresh or when a DuckLake source's table identity or schema changed since the last refresh.
 
+Explicit `full` refresh also runs when the delta tables are empty. Use it to rebuild a view after
+writes made by a DuckDB process without OpenIVM loaded.
+
 ```sql
 -- Use incremental refresh (default)
 SET openivm_refresh_mode = 'incremental';

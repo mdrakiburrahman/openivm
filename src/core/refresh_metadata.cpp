@@ -2094,11 +2094,7 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 	// Scanning duckdb_tables() also opens external catalogs, taking DuckLake/SQLite
 	// read locks while a foreground refresh may be committing its writes.
 	string query;
-	for (auto &location : MetadataLocations(con)) {
-		if (!con.TableInfo(Identifier(location.catalog), Identifier(location.schema),
-		                   Identifier(openivm::VIEWS_TABLE))) {
-			continue;
-		}
+	for (auto &location : MetadataLocator::All(con, openivm::VIEWS_TABLE)) {
 		auto catalog_literal = "'" + SqlUtils::EscapeValue(location.catalog) + "'";
 		auto schema_literal = "'" + SqlUtils::EscapeValue(location.schema) + "'";
 		if (!query.empty()) {
@@ -2115,27 +2111,22 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 	if (query.empty()) {
 		return {};
 	}
-	auto result = con.Query(query);
+	// The daemon prunes saved errors only after it has a complete inventory.
+	auto result = SqlUtils::QueryOrThrow(con, query, "Cannot enumerate scheduled materialized views: %s");
 	vector<ScheduledView> views;
-	if (result->HasError()) {
-		OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] GetScheduledViews query error: %s\n", result->GetError().c_str());
-	}
-	if (!result->HasError()) {
-		for (size_t i = 0; i < result->RowCount(); i++) {
-			ScheduledView sv;
-			sv.metadata_catalog = result->Collection().GetValue(5, i).ToString();
-			sv.metadata_schema = result->Collection().GetValue(6, i).ToString();
-			sv.view_name = result->Collection().GetValue(0, i).ToString();
-			sv.catalog_name =
-			    result->Collection().GetValue(1, i).IsNull() ? "" : result->Collection().GetValue(1, i).ToString();
-			sv.schema_name = result->Collection().GetValue(2, i).IsNull()
-			                     ? DEFAULT_SCHEMA
-			                     : result->Collection().GetValue(2, i).ToString();
-			sv.interval_seconds = result->Collection().GetValue(3, i).GetValue<int64_t>();
-			sv.last_update =
-			    result->Collection().GetValue(4, i).IsNull() ? "" : result->Collection().GetValue(4, i).ToString();
-			views.push_back(sv);
-		}
+	for (size_t i = 0; i < result->RowCount(); i++) {
+		ScheduledView sv;
+		sv.metadata_catalog = result->Collection().GetValue(5, i).ToString();
+		sv.metadata_schema = result->Collection().GetValue(6, i).ToString();
+		sv.view_name = result->Collection().GetValue(0, i).ToString();
+		sv.catalog_name =
+		    result->Collection().GetValue(1, i).IsNull() ? "" : result->Collection().GetValue(1, i).ToString();
+		sv.schema_name = result->Collection().GetValue(2, i).IsNull() ? DEFAULT_SCHEMA
+		                                                              : result->Collection().GetValue(2, i).ToString();
+		sv.interval_seconds = result->Collection().GetValue(3, i).GetValue<int64_t>();
+		sv.last_update =
+		    result->Collection().GetValue(4, i).IsNull() ? "" : result->Collection().GetValue(4, i).ToString();
+		views.push_back(sv);
 	}
 	std::sort(views.begin(), views.end(), [](const ScheduledView &left, const ScheduledView &right) {
 		if (left.metadata_catalog != right.metadata_catalog) {

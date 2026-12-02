@@ -45,11 +45,13 @@ public:
 
 	~RefreshDaemon() override;
 
-	// Get the effective interval for a view (may be larger than configured due to backoff).
-	int64_t GetEffectiveInterval(const string &view_name) const;
+	struct ViewStatus {
+		int64_t effective_interval = -1;
+		bool refreshing = false;
+		string last_error;
+	};
 
-	// Check if a view is currently being refreshed by the daemon.
-	bool IsRefreshing(const string &view_name) const;
+	ViewStatus GetViewStatus(const string &view_name, const Value &last_refresh) const;
 
 	// Apply a new openivm_daemon_wake_seconds value and run a cycle now.
 	void SetWakeSeconds(int64_t seconds);
@@ -75,9 +77,13 @@ private:
 		std::unordered_map<string, int64_t> effective_intervals;
 		bool adaptive_backoff = true; // daemon thread only
 
-		// Track which view the daemon is currently refreshing
-		mutable std::mutex refreshing_mutex;
+		struct Failure {
+			timestamp_t reported_at;
+			string message;
+		};
+		mutable std::mutex status_mutex;
 		string currently_refreshing;
+		std::unordered_map<string, Failure> failures;
 
 		void Signal(bool stop);
 		int64_t GetEffectiveInterval(const string &view_name) const;
