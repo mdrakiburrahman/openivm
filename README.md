@@ -1,21 +1,27 @@
 # OpenIVM
 
-A DuckDB extension for **incremental view maintenance** (IVM). Create materialized views pipelines with standard SQL, then refresh them incrementally — without recomputing the entire query.
+A DuckDB extension for **incremental view maintenance** (IVM). Define materialized views in SQL, compose them into pipelines, and refresh supported queries incrementally.
 
 Based on the [OpenIVM paper](https://dl.acm.org/doi/10.1145/3626246.3654743) (SIGMOD 2024).
 
 ## Quick start
 
-OpenIVM is currently under testing. We hope to release it as a community extension
-by the end of 2026. [Issues and feature requests](https://github.com/ila/openivm/issues)
+This is the first release of OpenIVM. We have tested it extensively and provide
+it as is under the [MIT license](LICENSE). Production use is at your own risk.
+We aim to publish a bug-fix release by the end of 2026. [Issues and feature requests](https://github.com/openivm/openivm/issues)
 are welcome.
 
-OpenIVM currently requires a source build with DuckDB v2.0.0. Follow the
-[build and setup guide](docs/build/building.md) first; the built CLI already loads OpenIVM.
+Follow the [source build guide](docs/build/building.md) to build the DuckDB v2.0.0
+CLI with OpenIVM. From the repository root, start the built CLI, which already loads
+OpenIVM.
+
+```sh
+./build/release/duckdb
+```
+
+Run the following SQL in the DuckDB prompt.
 
 ```sql
-LOAD 'openivm'; -- No-op in the source-built CLI (statically linked); needed only in other DuckDB clients.
-
 -- Create a base table and a materialized view
 CREATE TABLE sales (region VARCHAR, product VARCHAR, amount INT);
 INSERT INTO sales VALUES ('US', 'Widget', 100), ('EU', 'Gadget', 200);
@@ -39,7 +45,13 @@ Run these statements at the prompt, from a SQL file, or in one multi-statement D
 client call. DuckDB executes the preceding `CREATE MATERIALIZED VIEW` and `INSERT`
 before it expands `PRAGMA refresh`.
 
-Views with `REFRESH EVERY` are maintained automatically by a background daemon. See [automatic refresh](docs/refresh/automatic-refresh.md).
+A background daemon maintains views with `REFRESH EVERY` while the DuckDB
+database is open. OpenIVM may support trigger-based refresh in the future.
+DuckLake currently lacks table triggers. See [automatic refresh](docs/refresh/automatic-refresh.md).
+
+For native DuckDB source tables, use connections with OpenIVM loaded for inserts,
+updates, and deletes so it can capture the changes. See the [build and setup
+guide](docs/build/building.md#6-use-an-existing-duckdb-database).
 
 Base table schema changes (`ADD`, `DROP`, `RENAME COLUMN`) are propagated by OpenIVM. Delta tables are synced, referenced renames update MV metadata, and referenced drops are blocked with an error. See [schema evolution](docs/internals/schema-evolution.md).
 
@@ -85,7 +97,7 @@ Note: without cascading refresh, views refreshing independently may see stale up
 
 ## Supported operators
 
-MVs can be created using any SQL construct. Unsupported operators automatically fall back to [full refresh](docs/refresh/refresh-strategies.md).
+Many query shapes that cannot be maintained incrementally use [full refresh](docs/refresh/refresh-strategies.md). See [limitations](docs/limitations.md) for unsupported cases.
 
 | Operator | Strategy | Documentation |
 |----------|----------|---------------|
@@ -101,7 +113,7 @@ MVs can be created using any SQL construct. Unsupported operators automatically 
 | `SEMI JOIN`, `ANTI JOIN`, `EXISTS`, `NOT EXISTS` | Aux-state incremental for supported projection shapes | [Semi & anti join](docs/operators/semi-anti-join.md) |
 | `UNION ALL` | Incremental | [Union all](docs/operators/union-all.md) |
 | `DISTINCT` | Incremental | [Distinct](docs/operators/distinct.md) |
-| `ORDER BY ... LIMIT k` (top-k) | Incremental; the limit is applied when the view is read | [Top-k](docs/operators/top-k.md) |
+| `ORDER BY ... LIMIT k` (top-k) | Incremental, with top-k selected at publication | [Top-k](docs/operators/top-k.md) |
 | Window functions (`ROW_NUMBER`, `RANK`, etc.) | Partition-level recompute | [Window functions](docs/operators/window-functions.md) |
 | `LIST` aggregates | Incremental | [List aggregates](docs/operators/list-aggregates.md) |
 | `WITH` (CTEs), decorrelated subqueries, scalar correlated subqueries | Incremental when the lowered plan uses supported operators; scalar `SINGLE` delim shapes use affected-key recompute | [CTEs & subqueries](docs/operators/cte-subquery.md) |
@@ -113,9 +125,6 @@ MVs can be created using any SQL construct. Unsupported operators automatically 
 |---------|------|---------|-------------|---------------|
 | `openivm_cascade_refresh` | VARCHAR | `downstream` | Cascade mode: `off`, `upstream`, `downstream`, `both` | [Pipelines](docs/refresh/pipelines.md) |
 | `openivm_refresh_mode` | VARCHAR | `incremental` | `full` forces full recompute; `incremental` (or `auto`) uses the strategy chosen at creation | [Refresh strategies](docs/refresh/refresh-strategies.md) |
-| `openivm_adaptive_refresh` | BOOLEAN | `false` | Experimental: pick incremental or full refresh per run with the learned cost model | [Refresh strategies](docs/refresh/refresh-strategies.md) |
-| `openivm_cost_decay` | DOUBLE | `0.9` | Decay factor (0.0–1.0) for the learned cost model; higher adapts more slowly | [Cost model](docs/internals/cost_model.md) |
-| `openivm_adaptive_backoff` | BOOLEAN | `true` | Auto-increase refresh interval when refresh takes longer than interval | [Automatic refresh](docs/refresh/automatic-refresh.md) |
 | `openivm_disable_daemon` | BOOLEAN | `false` | Do not start the background refresh daemon at extension load; set later, the daemon skips its cycles | [Automatic refresh](docs/refresh/automatic-refresh.md) |
 | `openivm_daemon_wake_seconds` | BIGINT | `30` | Seconds between the refresh daemon's checks for due views | [Automatic refresh](docs/refresh/automatic-refresh.md) |
 | `openivm_profile_refresh` | BOOLEAN | `false` | Record per-step refresh timings in `openivm_refresh_profile` | [Automatic refresh](docs/refresh/automatic-refresh.md) |
@@ -168,56 +177,17 @@ MVs can be created using any SQL construct. Unsupported operators automatically 
 | `PRAGMA refresh_history('view_name')` | Show refresh execution history (for learned cost model) | [Refresh strategies](docs/refresh/refresh-strategies.md) |
 | `PRAGMA refresh_start_daemon` | (Re)start the current database's background refresh daemon; not allowed inside a transaction | — |
 | `PRAGMA openivm_files('view_name')` | Show paths and status of the compiled SQL reference files | [Build: inspect SQL](docs/build/building.md#inspect-the-generated-sql) |
-| `PRAGMA openivm_declare_rely_fk(child_table, child_columns, parent_table, parent_columns)` | Declare a trusted (RELY) foreign key used by FK-aware join pruning | — |
 | `openivm_compile_with_facts(view_name, facts_json)` | Table function: compile a refresh program as rows without executing it | [Build: compiled SQL](docs/build/building.md#inspect-or-save-compiled-sql-without-files) |
 
 ## Schemas, metadata, and compiled SQL
 
-- **Can schemas contain same-named views or source tables?** Yes. Use
-  `PRAGMA refresh('dl.observation.product_summary')` to identify a view explicitly.
-  A short name works when it identifies one MV; ambiguous names produce an error.
-- **Where are internal tables stored?** Control metadata (`openivm_views`,
-  `openivm_delta_tables`, history, profile, hooks and dependency tables) lives in
-  the native catalog that owns the view — the native frontend database for DuckLake
-  views — in the schema set by `openivm_metadata_schema` (empty keeps the existing schema; new metadata starts in `main`). MV backing,
-  publication, auxiliary-state and MV delta tables live in the MV's schema; native
-  source deltas live with their source. `SET openivm_internal_schema = 'openivm_internal'`
-  puts newly created internal tables in that schema of each data catalog instead
-  (source deltas get schema-qualified names there). Changing the metadata schema
-  never moves them. A small `main.openivm_source_deltas` routing table stays in each
-  native source catalog so change capture works with the metadata catalog detached.
-- **Why are DuckLake delta tables empty?** DuckLake source changes come from
-  snapshots. Internal MV delta tables are still created for lifecycle handling
-  and can be empty. Leave them in place.
-- **Can metadata stay outside DuckLake?** It already does. Start the built CLI with
-  `./build/release/duckdb openivm_frontend.duckdb`, then attach your lake. Reopen
-  that frontend and reattach the same lake under the same name in later sessions.
-  Use `openivm_metadata_catalog` and `openivm_metadata_schema` for
-  [custom metadata placement](docs/internals/metadata-placement.md), including PostgreSQL.
-- **Can the frontend run without a local database file?** Yes, with persistent
-  metadata in an attached catalog. Reattach the lake and metadata catalog and
-  select the metadata location on every startup. See the
-  [startup sequence](docs/ducklake.md#running-without-a-persistent-frontend-file).
-- **Can control metadata use its own schema?** Yes: `SET openivm_metadata_schema = 'openivm'`.
-  Existing metadata is found where it lives and moved automatically by the next
-  `CREATE MATERIALIZED VIEW` or refresh; do not move OpenIVM tables by hand. See
-  [metadata placement](docs/internals/metadata-placement.md).
-- **Where is the generated SQL?** File export is opt-in. Create an output directory
-  and set `openivm_files_path` before CREATE or refresh. Then call
-  `PRAGMA openivm_files('dl.observation.product_summary')` to inspect exact paths.
-  This pragma reports files; it does not generate them.
-- **Can compiled SQL be stored in a table?** Set `openivm_archive_compiled_sql = true`
-  before CREATE or refresh to record executed programs in `openivm_compiled_programs`
-  and `openivm_compiled_statements`. Recording defaults to off; when enabled,
-  `openivm_compiled_sql_retention` keeps the latest 10 distinct programs per view and
-  operation by default (set it to 1 for latest-only history). File export stays
-  independent. Compiled SQL contains state-specific cutoffs; it is an
-  inspection record, not a reusable refresh procedure.
-
-See [schema and metadata examples](docs/ducklake.md#schemas-metadata-and-internal-tables),
-[exporting and inspecting SQL files](docs/build/building.md#inspect-the-generated-sql),
-[the compiled SQL archive](docs/build/building.md#archived-compiled-sql),
-and [saving compiled SQL as rows](docs/build/building.md#inspect-or-save-compiled-sql-without-files).
+- Use `PRAGMA refresh('catalog.schema.view')` when a view name is ambiguous.
+- OpenIVM manages its own tables for refresh state. For persistent DuckLake views,
+  reopen the same DuckDB frontend and reattach the lake under the same name.
+  See [DuckLake setup](docs/ducklake.md) and [metadata placement](docs/internals/metadata-placement.md).
+- To inspect generated SQL, use [compiled SQL export](docs/build/building.md#inspect-the-generated-sql).
+  To compile a refresh without running it, use
+  [`openivm_compile_with_facts`](docs/build/building.md#inspect-or-save-compiled-sql-without-files).
 
 ## Documentation
 

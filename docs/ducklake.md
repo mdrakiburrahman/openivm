@@ -30,7 +30,7 @@ CREATE MATERIALIZED VIEW dl.product_summary AS
 
 -- Insert new data and refresh
 INSERT INTO dl.sales VALUES (1, 5, 50);
-PRAGMA refresh('product_summary');
+PRAGMA refresh('dl.product_summary');
 
 SELECT * FROM dl.product_summary ORDER BY pname;
 -- Alpha | 150 | 2
@@ -268,7 +268,7 @@ If all tables are unchanged, the refresh is skipped entirely via the [empty delt
 
 ## Supported operators
 
-DuckLake-backed views support the same operator families as standard DuckDB tables, with DuckLake-specific join maintenance:
+DuckLake-backed views support the following operator families. The refresh strategy depends on the query shape:
 
 - Projection, filter, expressions
 - Grouped and ungrouped aggregates, including AVG and STDDEV/VARIANCE decomposition
@@ -278,7 +278,7 @@ DuckLake-backed views support the same operator families as standard DuckDB tabl
 - UNION ALL
 - DISTINCT
 - Semi/anti joins for supported aux-state shapes
-- Window functions on supported single-table shapes
+- [Window functions](operators/window-functions.md) on supported single-table and join shapes
 - CTEs and decorrelated subqueries
 - Chained/cascading materialized views
 
@@ -311,11 +311,9 @@ The option defaults to false and does not enable snapshot publication in Spark.
 
 ## Limitations
 
-- **Metadata and data are separate transactions.** OpenIVM's metadata lives in the native DuckDB database that
-  loaded the extension (no separate server needed), while data and deltas live in the attached DuckLake catalog. A
-  refresh commits lake-side writes and native metadata separately, not atomically; creation, refresh and `DROP VIEW`
-  use staged steps for this reason. A DuckLake file being readable by another DuckDB build says nothing about
-  OpenIVM extension compatibility.
+- **Metadata and data commit separately.** View data is published atomically in DuckLake. OpenIVM commits control
+  metadata and source watermarks in a separate transaction. CREATE and `DROP VIEW` are also staged across catalogs.
+  See [concurrency and operations](concurrency.md) and [metadata placement](internals/metadata-placement.md).
 - **MotherDuck is unverified.** There is no integration coverage for managed DuckLake on MotherDuck; local success
   does not establish it.
 
