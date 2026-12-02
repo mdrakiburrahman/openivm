@@ -888,15 +888,14 @@ static void TestMetadataSchemaMigration(bool create_trigger) {
 		CheckBag(owner, "SELECT * FROM " + view, "SELECT * FROM \"Source.Space\".source", "Migrated MV bag mismatch");
 	};
 	check_bag(create_trigger ? "main.sibling" : "main.mv");
-	Execute(owner,
-	        "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM duckdb_tables() "
-	        "WHERE schema_name='main' AND table_name IN "
-	        "('openivm_views','openivm_delta_tables','openivm_refresh_hooks','openivm_refresh_history',"
-	        "'openivm_refresh_profile','openivm_mv_dependencies','openivm_match_log','openivm_constraints_cache')) "
-	        "AND (SELECT count(*) FROM \"Control.Space\".openivm_refresh_hooks WHERE hook_sql=" +
-	            hook +
-	            ")=1 "
-	            "THEN true ELSE error('Migration split metadata or lost the hook') END;");
+	Execute(owner, "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM duckdb_tables() "
+	               "WHERE schema_name='main' AND table_name IN "
+	               "('openivm_views','openivm_delta_tables','openivm_refresh_hooks','openivm_refresh_history',"
+	               "'openivm_refresh_profile','openivm_mv_dependencies','openivm_match_log')) "
+	               "AND (SELECT count(*) FROM \"Control.Space\".openivm_refresh_hooks WHERE hook_sql=" +
+	                   hook +
+	                   ")=1 "
+	                   "THEN true ELSE error('Migration split metadata or lost the hook') END;");
 	vector<string> survivors = {"main.mv"};
 	if (create_trigger) {
 		survivors.push_back("main.sibling");

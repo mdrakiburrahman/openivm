@@ -1129,40 +1129,6 @@ optional_ptr<TableCatalogEntry> RefreshMetadata::FindRegisteredSourceDelta(Clien
 	return FindSourceDeltaImpl(context, catalog, schema, table, SourceDeltaLookup::REGISTERED);
 }
 
-string RefreshMetadata::SourceGenerationDDL(const string &catalog, const string &schema, const string &table) {
-	auto registry = SqlUtils::FullName(catalog, DEFAULT_SCHEMA, openivm::SOURCE_GENERATIONS_TABLE);
-	return "CREATE TABLE IF NOT EXISTS " + registry +
-	       " (source_schema VARCHAR NOT NULL, table_name VARCHAR NOT NULL, generation VARCHAR NOT NULL, "
-	       "PRIMARY KEY(source_schema,table_name)); INSERT INTO " +
-	       registry + " VALUES (" + Value(StringUtil::Lower(schema)).ToSQLString() + ", " +
-	       Value(StringUtil::Lower(table)).ToSQLString() + ", uuid()::VARCHAR) ON CONFLICT DO NOTHING;";
-}
-
-string RefreshMetadata::SourceGeneration(ClientContext &context, const string &catalog, const string &schema,
-                                         const string &table) {
-	auto registry = Catalog::GetEntry<TableCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(catalog), Identifier(DEFAULT_SCHEMA), Identifier(openivm::SOURCE_GENERATIONS_TABLE)),
-	    OnEntryNotFound::RETURN_NULL);
-	if (!registry) {
-		return "";
-	}
-	TableFilterSet filters;
-	filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL,
-	                                                                                Value(StringUtil::Lower(schema))));
-	filters.PushFilter(ProjectionIndex(1), ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL,
-	                                                                                Value(StringUtil::Lower(table))));
-	vector<StorageIndex> columns {StorageIndex(0), StorageIndex(1), StorageIndex(2)};
-	TableScanState scan;
-	auto &transaction = DuckTransaction::Get(context, registry->catalog);
-	auto &storage = registry->GetStorage();
-	storage.InitializeScan(context, transaction, scan, columns, &filters);
-	DataChunk rows;
-	rows.Initialize(Allocator::Get(context), registry->GetTypes());
-	storage.Scan(transaction, rows, scan);
-	return rows.size() ? rows.GetValue(2, 0).ToString() : string();
-}
-
 // Registry deletions must participate in the caller's snapshot, rollback and
 // local uniqueness bookkeeping, including DROP -> CREATE in one transaction.
 static void DeleteRegistryRows(ClientContext &context, TableCatalogEntry &entry,
@@ -1213,47 +1179,6 @@ static void DeleteRegistryRows(ClientContext &context, TableCatalogEntry &entry,
 			LocalStorage::Get(context, entry.catalog).GetStorage(storage)->AppendToDeleteIndexes(row_ids, deleted);
 			storage.Delete(*state, context, entry.Cast<DuckTableEntry>(), row_ids, count);
 		}
-	}
-}
-
-void RefreshMetadata::InvalidateSourceGeneration(ClientContext &context, const string &catalog, const string &schema,
-                                                 const string &table, bool drop_schema) {
-	auto &state = TransactionalMVLockState::Get(context);
-	// A declaration can commit after an explicit transaction took its snapshot.
-	// Never retire a source while leaving such an invisible assertion's token live.
-	Connection committed(*context.db);
-	if (committed.TableInfo(Identifier(catalog), Identifier(DEFAULT_SCHEMA),
-	                        Identifier(openivm::SOURCE_GENERATIONS_TABLE))) {
-		auto query = "SELECT table_name,generation FROM " +
-		             SqlUtils::FullName(catalog, DEFAULT_SCHEMA, openivm::SOURCE_GENERATIONS_TABLE) +
-		             " WHERE source_schema=" + Value(StringUtil::Lower(schema)).ToSQLString();
-		if (!drop_schema) {
-			query += " AND table_name=" + Value(StringUtil::Lower(table)).ToSQLString();
-		}
-		auto rows = SqlUtils::QueryOrThrow(committed, query, "%s");
-		for (idx_t row = 0; row < rows->RowCount(); row++) {
-			auto name = rows->Collection().GetValue(0, row).ToString();
-			if (!state.HasInvalidatedSourceGeneration(catalog, schema, name) &&
-			    SourceGeneration(context, catalog, schema, name) != rows->Collection().GetValue(1, row).ToString()) {
-				throw TransactionException("OpenIVM source incarnation changed after this transaction's snapshot; "
-				                           "retry before dropping or replacing %s",
-				                           SqlUtils::FullName(catalog, schema, name));
-			}
-		}
-	}
-	auto registry = Catalog::GetEntry<TableCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(catalog), Identifier(DEFAULT_SCHEMA), Identifier(openivm::SOURCE_GENERATIONS_TABLE)),
-	    OnEntryNotFound::RETURN_NULL);
-	if (registry) {
-		DeleteRegistryRows(context, *registry, [&](DataChunk &rows, idx_t row) {
-			auto matches = StringUtil::CIEquals(rows.GetValue(0, row).ToString(), schema) &&
-			               (drop_schema || StringUtil::CIEquals(rows.GetValue(1, row).ToString(), table));
-			if (matches) {
-				state.RecordSourceGenerationInvalidation(catalog, schema, rows.GetValue(1, row).ToString());
-			}
-			return matches;
-		});
 	}
 }
 

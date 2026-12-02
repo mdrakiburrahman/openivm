@@ -195,11 +195,6 @@ static const vector<std::pair<string, vector<MetadataColumn>>> &MetadataTableDef
 	      "primary key (view_name, operation, version, stmt_order)"}},
 	    {openivm::REFRESH_LEASE_TABLE,
 	     {"view_name varchar primary key, owner varchar not null, lease_until timestamp not null"}},
-	    {openivm::CONSTRAINTS_CACHE_TABLE,
-	     {"table_name VARCHAR, constraint_kind VARCHAR, columns_json VARCHAR, referenced_table VARCHAR, "
-	      "referenced_columns_json VARCHAR, is_trusted BOOLEAN DEFAULT true, child_generation VARCHAR, "
-	      "parent_generation VARCHAR",
-	      "PRIMARY KEY (table_name, constraint_kind, columns_json)"}},
 	};
 	return definitions;
 }
@@ -266,7 +261,6 @@ static void AppendMetadataSchemaDDL(ClientContext &context, const string &catalo
 		tables.push_back(openivm::REFRESH_LEASE_TABLE);
 	} else {
 		tables.push_back(openivm::MATCH_LOG_TABLE);
-		tables.push_back(openivm::CONSTRAINTS_CACHE_TABLE);
 	}
 	for (auto &table : tables) {
 		ddl.push_back(CreateMetadataTableSQL(table, "", remote));
@@ -354,14 +348,12 @@ void InitializeMVMetadata(ClientContext &context, Connection &con, const string 
 	    "SELECT v.view_sql_name, v.pending_after_hook, v.internal_schema, d.source_table_id, "
 	    "d.delta_schema, d.delta_table_name, h.mode, r.strategy, p.step_order, dep.edge_kind, "
 	    "cp.last_outcome, cs.sql" +
-	    string(remote ? ", v.refresh_epoch, l.owner" : ", m.query_hash, c.is_trusted") + " FROM " +
-	    table(openivm::VIEWS_TABLE) + " v, " + table(openivm::DELTA_TABLES_TABLE) + " d, " +
-	    table(openivm::REFRESH_HOOKS_TABLE) + " h, " + table(openivm::HISTORY_TABLE) + " r, " +
-	    table(openivm::PROFILE_TABLE) + " p, " + table(openivm::MV_DEPS_TABLE) + " dep, " +
-	    table(openivm::COMPILED_PROGRAMS_TABLE) + " cp, " + table(openivm::COMPILED_STATEMENTS_TABLE) + " cs, " +
-	    (remote ? table(openivm::REFRESH_LEASE_TABLE) + " l"
-	            : table(openivm::MATCH_LOG_TABLE) + " m, " + table(openivm::CONSTRAINTS_CACHE_TABLE) + " c") +
-	    " LIMIT 0";
+	    string(remote ? ", v.refresh_epoch, l.owner" : ", m.query_hash") + " FROM " + table(openivm::VIEWS_TABLE) +
+	    " v, " + table(openivm::DELTA_TABLES_TABLE) + " d, " + table(openivm::REFRESH_HOOKS_TABLE) + " h, " +
+	    table(openivm::HISTORY_TABLE) + " r, " + table(openivm::PROFILE_TABLE) + " p, " +
+	    table(openivm::MV_DEPS_TABLE) + " dep, " + table(openivm::COMPILED_PROGRAMS_TABLE) + " cp, " +
+	    table(openivm::COMPILED_STATEMENTS_TABLE) + " cs, " +
+	    (remote ? table(openivm::REFRESH_LEASE_TABLE) + " l" : table(openivm::MATCH_LOG_TABLE) + " m") + " LIMIT 0";
 	InitializeSharedDDL(
 	    context, con, probe,
 	    [&](vector<string> &ddl) { AppendMetadataSchemaDDL(*con.context, catalog, schema, ddl, remote); },

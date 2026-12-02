@@ -7,7 +7,6 @@
 #include "core/plan_rewrite_internal.hpp"
 #include "core/sql_utils.hpp"
 #include "upsert/refresh_index_regen.hpp"
-#include "match/constraint_cache.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/main/connection.hpp"
@@ -1150,8 +1149,7 @@ static bool AllFKColumnsJoined(const vector<vector<DeltaJoinKeyProbe>> &key_prob
 }
 
 static vector<FKRelation> DetectFKRelations(const vector<JoinLeafInfo> &leaves,
-                                            const vector<vector<DeltaJoinKeyProbe>> &key_probes,
-                                            const vector<openivm::CachedConstraint> &declarations) {
+                                            const vector<vector<DeltaJoinKeyProbe>> &key_probes) {
 	vector<FKRelation> relations;
 
 	// Build map: table_name -> leaf index (for matching FK targets to leaves)
@@ -1191,34 +1189,6 @@ static vector<FKRelation> DetectFKRelations(const vector<JoinLeafInfo> &leaves,
 			relations.push_back({i, pk_leaf});
 			OPENIVM_DEBUG_PRINT("[DeltaJoin] FK relation: leaf %zu (%s) -> leaf %zu (%s)\n", i,
 			                    table_ref.get()->name.c_str(), pk_leaf, fk.info.table.c_str());
-		}
-
-		// Also consult the openivm_constraints_cache for declared RELY_FK / FK
-		// relationships (populated via PRAGMA openivm_declare_rely_fk). These are
-		// explicit, trusted user declarations the catalog may not carry (e.g.
-		// Spark/Delta base tables have no enforced FK constraints).
-		for (auto &cached : declarations) {
-			if (!StringUtil::CIEquals(cached.table_name, SqlUtils::FullName(table_ref->catalog.GetName(),
-			                                                                table_ref->schema.name, table_ref->name))) {
-				continue;
-			}
-			if (!cached.is_trusted ||
-			    !(StringUtil::CIEquals(cached.kind, "FK") || StringUtil::CIEquals(cached.kind, "RELY_FK"))) {
-				continue;
-			}
-			size_t pk_leaf;
-			if (!TryFindLeaf(table_to_leaf, cached.referenced_table, pk_leaf)) {
-				continue;
-			}
-			if (cached.columns.empty() || cached.columns.size() != cached.referenced_columns.size()) {
-				continue;
-			}
-			if (!AllFKColumnsJoined(key_probes, i, cached.columns, pk_leaf, cached.referenced_columns)) {
-				continue;
-			}
-			relations.push_back({i, pk_leaf});
-			OPENIVM_DEBUG_PRINT("[DeltaJoin] RELY FK relation: leaf %zu (%s) -> leaf %zu (%s)\n", i,
-			                    table_ref.get()->name.c_str(), pk_leaf, cached.referenced_table.c_str());
 		}
 	}
 	return relations;
@@ -1608,17 +1578,9 @@ static bool WrapChangingInputsBesideUnchanged(const openivm::CompileFacts &facts
 
 static bool RegularNtermPreservesFKPruning(ClientContext &context, const openivm::CompileFacts &facts,
                                            const vector<JoinLeafInfo> &leaves,
-                                           const vector<vector<DeltaJoinKeyProbe>> &key_probes,
-                                           const vector<openivm::CachedConstraint> &declarations) {
+                                           const vector<vector<DeltaJoinKeyProbe>> &key_probes) {
 	if (!SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true)) {
 		return true;
-	}
-	if (facts.fk_relations.empty()) {
-		bool has_cache_fk = !declarations.empty();
-		if (has_cache_fk) {
-			OPENIVM_DEBUG_PRINT("[DeltaJoin] Keeping inclusion-exclusion for trusted cached FK pruning\n");
-		}
-		return !has_cache_fk;
 	}
 	auto fk_relations = DetectCompileFactsFKRelations(facts, leaves, key_probes);
 	if (fk_relations.empty()) {
@@ -1637,11 +1599,12 @@ static bool RegularNtermPreservesFKPruning(ClientContext &context, const openivm
 // ============================================================================
 // BuildInclusionExclusionTerms: create 2^N - 1 delta terms
 // ============================================================================
-static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
-    DeltaOperatorInput input, ClientContext &context, Binder &binder, const vector<JoinLeafInfo> &leaves,
-    bool has_left_join, const vector<ColumnBinding> &existing_multiplicity_bindings,
-    vector<TransitioningKeyCTEDefinition> &transition_ctes, const vector<openivm::CachedConstraint> &declarations,
-    const vector<vector<DeltaJoinKeyProbe>> &key_probes, DeltaSourceCache &source_cache) {
+static vector<unique_ptr<LogicalOperator>>
+BuildInclusionExclusionTerms(DeltaOperatorInput input, ClientContext &context, Binder &binder,
+                             const vector<JoinLeafInfo> &leaves, bool has_left_join,
+                             const vector<ColumnBinding> &existing_multiplicity_bindings,
+                             vector<TransitioningKeyCTEDefinition> &transition_ctes,
+                             const vector<vector<DeltaJoinKeyProbe>> &key_probes, DeltaSourceCache &source_cache) {
 	size_t N = leaves.size();
 	vector<unique_ptr<LogicalOperator>> terms;
 
@@ -1668,15 +1631,13 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	// in a small 2/3-way join, the remaining inclusion-exclusion space is tiny and
 	// the flag benchmark shows the inspection cost can dominate. Keep it for the
 	// main win case: one-sided PK/dimension changes, OR when an explicit FK is
-	// declared (compile facts, or a trusted RELY_FK in the constraints cache).
+	// supplied by the compiler caller.
 	bool has_compile_fk_facts = compile_only && !compile_facts.fk_relations.empty();
-	bool has_cache_fk = !declarations.empty();
 	// The one-leaf cutoff avoids catalog work; FK pruning remains semantically valid on either side of it.
-	bool fk_pruning_worthwhile =
-	    has_compile_fk_facts || has_cache_fk || non_empty_leaf_count == 1; // mull-ignore: cxx_eq_to_ne
+	bool fk_pruning_worthwhile = has_compile_fk_facts || non_empty_leaf_count == 1; // mull-ignore: cxx_eq_to_ne
 	if (fk_pruning_enabled && fk_pruning_worthwhile) {
 		auto fk_relations = has_compile_fk_facts ? DetectCompileFactsFKRelations(compile_facts, leaves, key_probes)
-		                                         : DetectFKRelations(leaves, key_probes, declarations);
+		                                         : DetectFKRelations(leaves, key_probes);
 		if (!fk_relations.empty()) {
 			uint64_t insert_only_mask = compile_only ? ComputeFactsInsertOnlyMask(compile_facts, leaves)
 			                                         : delta_status.insert_only_mask & delta_status.empty_mask;
@@ -1999,20 +1960,6 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	vector<size_t> join_path;
 	CollectJoinPlanFacts(input.plan.get(), join_path, true, collect_ducklake_leaves, join_facts);
 	auto compile_facts = openivm::CompileFactsContextSlot::Get(context);
-	bool fk_pruning_enabled = SqlUtils::GetBoolSetting(context, "openivm_fk_pruning", true);
-	auto leaf_sources = [](const vector<JoinLeafInfo> &leaves) {
-		case_insensitive_set_t sources;
-		for (auto &leaf : leaves) {
-			auto get = GetLeafScan(leaf);
-			if (get && get->GetTable()) {
-				auto &table = *get->GetTable();
-				sources.insert(SqlUtils::FullName(table.catalog.GetName(), table.schema.name, table.name));
-			}
-		}
-		return sources;
-	};
-	vector<openivm::CachedConstraint> declarations;
-	bool declarations_read = false;
 	// Spark cannot reuse a subplan across delta arms, so its programs share declared-UNCHANGED inputs. Only for inner
 	// joins over native scans without FK relations, which could prune terms across the shared input.
 	if (compile_facts.compile_only && compile_facts.target_dialect == SqlDialect::SPARK &&
@@ -2024,45 +1971,27 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		    auto *get = GetLeafScan(leaf);
 		    return get && get->function.GetName().GetIdentifierName() == "ducklake_scan";
 	    })) {
-		if (fk_pruning_enabled) {
-			auto sources = leaf_sources(join_facts.leaves);
-			auto &checked = input.context.source_sets_without_fk_declarations;
-			auto within_checked = std::any_of(checked.begin(), checked.end(), [&](const case_insensitive_set_t &set) {
-				return std::all_of(sources.begin(), sources.end(),
-				                   [&](const string &source) { return set.count(source) > 0; });
-			});
-			if (!within_checked) {
-				declarations = openivm::ReadConstraintDeclarations(context, sources);
-				if (declarations.empty()) {
-					checked.push_back(sources);
-				}
+		// Rotating the root may reorder its outputs: only under parents binding by identity (a filter's
+		// positional map is remapped to the old order, and CompileFilterDelta appends the multiplicity).
+		auto *parent = FindParent(*input.root, *input.plan);
+		bool parent_binds_by_identity = parent && (parent->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		                                           parent->type == LogicalOperatorType::LOGICAL_FILTER ||
+		                                           parent->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+		if (RotateUnchangedInputsUp(compile_facts, *input.plan, parent_binds_by_identity)) {
+			auto rotated_bindings = input.plan->GetColumnBindings();
+			if (parent_binds_by_identity && parent->type == LogicalOperatorType::LOGICAL_FILTER) {
+				auto &filter = parent->Cast<LogicalFilter>();
+				RemapProjectionMap(filter.projection_map, all_original_bindings, rotated_bindings);
 			}
-			declarations_read = true;
+			all_original_bindings = std::move(rotated_bindings);
 		}
-		if (declarations.empty()) {
-			// Rotating the root may reorder its outputs: only under parents binding by identity (a filter's
-			// positional map is remapped to the old order, and CompileFilterDelta appends the multiplicity).
-			auto *parent = FindParent(*input.root, *input.plan);
-			bool parent_binds_by_identity =
-			    parent && (parent->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-			               parent->type == LogicalOperatorType::LOGICAL_FILTER ||
-			               parent->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
-			if (RotateUnchangedInputsUp(compile_facts, *input.plan, parent_binds_by_identity)) {
-				auto rotated_bindings = input.plan->GetColumnBindings();
-				if (parent_binds_by_identity && parent->type == LogicalOperatorType::LOGICAL_FILTER) {
-					auto &filter = parent->Cast<LogicalFilter>();
-					RemapProjectionMap(filter.projection_map, all_original_bindings, rotated_bindings);
-				}
-				all_original_bindings = std::move(rotated_bindings);
-			}
-			bool nterm = input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
-			             SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
-			if (WrapChangingInputsBesideUnchanged(compile_facts, binder, input.plan, *input.plan, nterm, 0)) {
-				input.plan->ResolveOperatorTypes();
-			}
-			join_facts = JoinPlanFacts();
-			CollectJoinPlanFacts(input.plan.get(), join_path, true, collect_ducklake_leaves, join_facts);
+		bool nterm = input.context.model.type == RefreshType::SIMPLE_PROJECTION &&
+		             SqlUtils::GetBoolSetting(context, "openivm_regular_nterm", true);
+		if (WrapChangingInputsBesideUnchanged(compile_facts, binder, input.plan, *input.plan, nterm, 0)) {
+			input.plan->ResolveOperatorTypes();
 		}
+		join_facts = JoinPlanFacts();
+		CollectJoinPlanFacts(input.plan.get(), join_path, true, collect_ducklake_leaves, join_facts);
 	}
 	// Output bindings and types, without the multiplicity columns of wrapped deltas.
 	vector<ColumnBinding> original_bindings;
@@ -2119,9 +2048,6 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		throw NotImplementedException("IVM not supported for joins with more than 16 tables");
 	}
 	auto unchanged_mask = ComputeFactsUnchangedMask(compile_facts, leaves);
-	if (fk_pruning_enabled && compile_facts.fk_relations.empty() && !declarations_read) {
-		declarations = openivm::ReadConstraintDeclarations(context, leaf_sources(leaves));
-	}
 	// Equality probes between leaf columns, shared by FK detection and key-domain pruning. The DuckLake path only
 	// traces bare scan leaves.
 	auto key_probes = BuildJoinKeyProbes(input.plan.get(), leaves, !all_ducklake);
@@ -2138,7 +2064,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		                SqlUtils::GetBoolSetting(context, "openivm_regular_nterm_left", true);
 	} else {
 		regular_nterm = regular_nterm_base && join_facts.only_inner_joins &&
-		                RegularNtermPreservesFKPruning(context, compile_facts, leaves, key_probes, declarations);
+		                RegularNtermPreservesFKPruning(context, compile_facts, leaves, key_probes);
 	}
 	if (regular_nterm) {
 		for (auto &leaf : leaves) {
@@ -2182,8 +2108,8 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		                              join_facts.existing_multiplicity_bindings, source_cache);
 	} else {
 		terms = BuildInclusionExclusionTerms(input, context, binder, leaves, has_left_join,
-		                                     join_facts.existing_multiplicity_bindings, transition_ctes, declarations,
-		                                     key_probes, source_cache);
+		                                     join_facts.existing_multiplicity_bindings, transition_ctes, key_probes,
+		                                     source_cache);
 	}
 
 	// 4. UNION ALL

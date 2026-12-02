@@ -1,5 +1,4 @@
 #include "core/parser_create_mv_helpers.hpp"
-#include "match/constraint_cache.hpp"
 #define DUCKDB_EXTENSION_MAIN
 
 #include "core/openivm_extension.hpp"
@@ -292,8 +291,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Use the complete definitions at LOAD as well as CREATE MV. Creating history
 	// without strategy and then ALTERing it leaves a timestamp-default rebind in
 	// the WAL, which cannot run before DuckDB initializes its default database.
-	for (auto &table : {openivm::HISTORY_TABLE, openivm::PROFILE_TABLE, openivm::MATCH_LOG_TABLE,
-	                    openivm::MV_DEPS_TABLE, openivm::CONSTRAINTS_CACHE_TABLE}) {
+	for (auto &table :
+	     {openivm::HISTORY_TABLE, openivm::PROFILE_TABLE, openivm::MATCH_LOG_TABLE, openivm::MV_DEPS_TABLE}) {
 		con.Query(CreateMetadataTableSQL(table));
 	}
 	// Upgrade view and source metadata created by older releases; fresh databases have none yet, so these
@@ -352,17 +351,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(PragmaFunction::PragmaCall("refresh", TransactionalRefreshQuery, {LogicalType::VARCHAR}));
 	loader.RegisterFunction(PragmaFunction::PragmaCall("refresh_pipeline", RefreshPipelineQuery, {LogicalType::VARCHAR},
 	                                                   LogicalType::VARCHAR));
-	loader.RegisterFunction(openivm::DeclareRelyFKFunction());
-	loader.RegisterFunction(PragmaFunction::PragmaCall(
-	    "openivm_declare_rely_fk",
-	    [](ClientContext &, const FunctionParameters &parameters) {
-		    vector<string> arguments;
-		    for (auto &value : parameters.values) {
-			    arguments.push_back(value.ToSQLString());
-		    }
-		    return "SELECT * FROM openivm_register_rely_fk(" + StringUtil::Join(arguments, ",") + ")";
-	    },
-	    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}));
 	loader.RegisterFunction(PragmaFunction::PragmaCall("refresh_cost", RefreshCostQuery, {LogicalType::VARCHAR}));
 	loader.RegisterFunction(
 	    PragmaFunction::PragmaCall("refresh_history", RefreshCostHistoryQuery, {LogicalType::VARCHAR}));

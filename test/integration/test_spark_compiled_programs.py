@@ -65,11 +65,19 @@ def is_delta_statement(sql: str) -> bool:
 
 
 def compile_program(
-    binary: Path, database: Path, view: str, dialect: str, shapes: dict, force_view_delta_cascade: bool = False
+    binary: Path,
+    database: Path,
+    view: str,
+    dialect: str,
+    shapes: dict,
+    force_view_delta_cascade: bool = False,
+    fk_relations=(),
 ) -> list:
     facts = {"target_dialect": dialect, "compile_only": True}
     if shapes:
         facts["delta_shape"] = shapes
+    if fk_relations:
+        facts["fk_relations"] = fk_relations
     if force_view_delta_cascade:
         facts["force_view_delta_cascade"] = True
     facts_json = json.dumps(facts).replace("'", "''")
@@ -127,6 +135,7 @@ def run_scenario(
     extra_setup="",
     after_compile_sql=None,
     expected_view_type=None,
+    fk_relations=(),
 ):
     """Compile with the deltas of `changed_before_compile` pending, then add those of `changed_after_compile`.
 
@@ -147,8 +156,8 @@ def run_scenario(
         view_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';")
         if view_type != str(expected_view_type):
             raise AssertionError(f"{name}: expected view type {expected_view_type}, got {view_type}")
-    native = compile_program(binary, database, "mv", "duckdb", shapes)
-    spark = compile_program(binary, database, "mv", "spark", shapes)
+    native = compile_program(binary, database, "mv", "duckdb", shapes, fk_relations=fk_relations)
+    spark = compile_program(binary, database, "mv", "spark", shapes, fk_relations=fk_relations)
     spark_deltas = [sql for sql in spark if is_delta_statement(sql)]
     native_delta_positions = [i for i, sql in enumerate(native) if is_delta_statement(sql)]
     if not spark_deltas or len(spark_deltas) != len(native_delta_positions):
@@ -554,10 +563,25 @@ DELETE FROM t WHERE id = 2;
             "SELECT a.id, COUNT(*) AS n FROM a JOIN b ON CAST(a.k AS FLOAT) = CAST(b.id AS FLOAT) GROUP BY a.id",
             {"a": UNCHANGED, "b": "INSERT_ONLY"},
             plain_tables=True,
-            extra_setup="INSERT INTO b VALUES (16777216, 0, 0);\n"
-            "INSERT INTO a VALUES (500, 16777216, 1);\n"
-            "PRAGMA openivm_declare_rely_fk('a', 'k', 'b', 'id');",
+            extra_setup="INSERT INTO b VALUES (16777216, 0, 0);\nINSERT INTO a VALUES (500, 16777216, 1);",
             after_compile_sql="INSERT INTO b VALUES (16777217, 0, 0);",
+            fk_relations=[{"child_table": "a", "child_columns": ["k"], "parent_table": "b", "parent_columns": ["id"]}],
+        )
+        # Reciprocal FK facts still need a delta term for matches created by insertions on both sides.
+        run_scenario(
+            binary,
+            root,
+            "reciprocal_fk",
+            {"a": 10, "b": 10},
+            "SELECT a.id, a.v AS av, b.v AS bv FROM a JOIN b USING (id)",
+            {"a": "INSERT_ONLY", "b": "INSERT_ONLY"},
+            plain_tables=True,
+            after_compile_sql="INSERT INTO a VALUES (10, 0, 1), (11, 0, 2); INSERT INTO b VALUES (11, 0, 3), (10, 0, 4);",
+            expected_view_type=2,
+            fk_relations=[
+                {"child_table": child, "child_columns": ["id"], "parent_table": parent, "parent_columns": ["id"]}
+                for child, parent in [("a", "b"), ("b", "a")]
+            ],
         )
         run_distinct_repair(binary, root / "distinct_repair.db")
 
