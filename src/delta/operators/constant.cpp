@@ -2,10 +2,7 @@
 
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/operator/logical_empty_result.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
+#include "delta/delta_helpers.hpp"
 
 namespace duckdb {
 
@@ -26,22 +23,8 @@ DeltaPlanFragment CompileStaticConstantLeaf(DeltaOperatorInput input) {
 	if (bindings.size() != input.plan->types.size()) { // mull-ignore: cxx_ne_to_eq
 		throw InternalException("DeltaConstant: static leaf binding/type count mismatch");
 	}
-	vector<unique_ptr<Expression>> exprs;
-	// reserve only changes allocation capacity, never the resulting expressions.
-	exprs.reserve(bindings.size() + 1); // mull-ignore: cxx_add_to_sub
-	// The equality check above establishes a single exact bound; >= disables copying and <= indexes past both vectors.
-	for (idx_t i = 0; i < bindings.size(); // mull-ignore: cxx_lt_to_ge,cxx_lt_to_le
-	     i++) {                            // mull-ignore: cxx_post_inc_to_post_dec
-		exprs.push_back(make_uniq<BoundColumnRefExpression>(input.plan->types[i], bindings[i]));
-	}
-	auto mul_expr = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
-	mul_expr->SetAlias(Identifier(openivm::MULTIPLICITY_COL));
-	exprs.push_back(std::move(mul_expr));
-
-	auto projection =
-	    make_uniq<LogicalProjection>(input.context.input.optimizer.binder.GenerateTableIndex(), std::move(exprs));
-	projection->children.push_back(std::move(input.plan));
-	projection->ResolveOperatorTypes();
+	auto projection = AppendConstantMultiplicity(input.context.input.optimizer.binder, std::move(input.plan), 1);
+	projection->expressions.back()->SetAlias(Identifier(openivm::MULTIPLICITY_COL));
 	auto mul_binding = projection->GetColumnBindings().back();
 
 	OPENIVM_DEBUG_PRINT("[Delta Operator] %s constant leaf -- appended static multiplicity for copied subtree\n",

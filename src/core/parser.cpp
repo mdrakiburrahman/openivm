@@ -160,14 +160,8 @@ static bool CanOrderOriginalOutputs(const string &ordering, const vector<string>
 
 static bool RelationExists(ClientContext &context, const string &catalog_name, const string &schema_name,
                            const string &relation_name) {
-	QueryErrorContext error_context;
 	for (auto type : {CatalogType::TABLE_ENTRY, CatalogType::VIEW_ENTRY}) {
-		auto entry = Catalog::GetEntry(
-		    context,
-		    SqlUtils::QualifyLookup(EntryLookupInfo(type, QualifiedName(Identifier(relation_name)), error_context),
-		                            Identifier(catalog_name), Identifier(schema_name)),
-		    OnEntryNotFound::RETURN_NULL);
-		if (entry) {
+		if (SqlUtils::TryGetEntry(context, type, catalog_name, schema_name, relation_name)) {
 			return true;
 		}
 	}
@@ -826,13 +820,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		if (parts.size() != 3) {
 			return "";
 		}
-		QueryErrorContext error_context;
-		auto entry = Catalog::GetEntry(
-		    context,
-		    SqlUtils::QualifyLookup(
-		        EntryLookupInfo(CatalogType::VIEW_ENTRY, QualifiedName(Identifier(parts[2])), error_context),
-		        Identifier(parts[0]), Identifier(parts[1])),
-		    OnEntryNotFound::RETURN_NULL);
+		auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, parts[0], parts[1], parts[2]);
 		if (!entry || entry->type != CatalogType::VIEW_ENTRY) {
 			return "";
 		}
@@ -1051,17 +1039,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	}
 
 	if (analysis.found_distinct && !distinct_at_top && analysis.found_aggregation) {
-		// Inner DISTINCT under an aggregate. Two paths:
-		//   - `openivm_distinct_aux_state = true` AND single-source body → DISTINCT_INCREMENTAL.
-		//     Maintains per-DISTINCT-tuple count auxiliary state; on refresh emits ±1
-		//     only on count transitions across zero (DBSP distinct(R)=sgn(R[t])). Strictly
-		//     fewer rows reach the parent aggregate's MERGE than GROUP_RECOMPUTE.
-		//   - Otherwise → GROUP_RECOMPUTE: re-evaluate only the outer GROUP BY keys touched
-		//     by source deltas. Correctness-equivalent fallback; multi-source views stay
-		//     there until the aux-state path can substitute each source independently.
-		// Read the flag from the user's ClientContext (`context`), not the local
-		// `con` — the local connection is a fresh one and doesn't inherit the
-		// caller's session settings.
+		// Inner DISTINCT under an aggregate: with openivm_distinct_aux_state and a single source,
+		// DISTINCT_INCREMENTAL keeps per-tuple counts and emits ±1 only when a count crosses zero
+		// (DBSP distinct(R)=sgn(R[t])); otherwise GROUP_RECOMPUTE re-evaluates the touched groups.
+		// The flag is read from the caller's context: the fresh `con` has no session settings.
 		if (SqlUtils::GetBoolSetting(context, "openivm_distinct_aux_state", false) &&
 		    facts.source_table_info.size() == 1) {
 			if (!ExtractInnerDistinct(local_view_query, distinct_extracted_cols)) {
@@ -1394,32 +1375,38 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		replacement_parser.ParseQuery(view_query);
 		Planner replacement_planner(context);
 		replacement_planner.CreatePlan(std::move(replacement_parser.statements[0]));
-		vector<string> old_names, old_visible, new_visible;
-		vector<LogicalType> new_visible_types;
-		auto record_old_column = [&](const ColumnDefinition &column) {
-			old_names.push_back(column.Name().GetIdentifierName());
-			if (!IncrementalTableNames::IsInternalColumn(column.Name().GetIdentifierName())) {
-				old_visible.push_back(column.Name().GetIdentifierName());
+		// The column names of an internal table: `lake_table` in DuckLake, else `native_table`.
+		auto internal_columns = [&](const string &lake_table, const string &native_table, const string &missing) {
+			vector<string> names;
+			if (target_is_ducklake) {
+				// Do not open a lake read transaction on the caller before staged DDL
+				// commits through its helper (SQLite metadata would retain a read lock).
+				auto info = con.TableInfo(Identifier(internal_target_catalog), Identifier(internal_target_schema),
+				                          Identifier(lake_table));
+				if (!info) {
+					throw CatalogException(missing, view_name);
+				}
+				for (auto &column : info->columns) {
+					names.push_back(column.Name().GetIdentifierName());
+				}
+			} else {
+				auto &table = Catalog::GetEntry<TableCatalogEntry>(
+				    context, QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
+				                           Identifier(native_table)));
+				for (auto &column : table.GetColumns().Logical()) {
+					names.push_back(column.Name().GetIdentifierName());
+				}
 			}
+			return names;
 		};
-		if (target_is_ducklake) {
-			// Do not open a lake read transaction on the caller before staged DDL
-			// commits through its helper (SQLite metadata would retain a read lock).
-			auto old_data = con.TableInfo(Identifier(internal_target_catalog), Identifier(internal_target_schema),
-			                              Identifier(data_table));
-			if (!old_data) {
-				throw CatalogException("Missing maintenance table for materialized view '%s'", view_name);
-			}
-			for (auto &column : old_data->columns) {
-				record_old_column(column);
-			}
-		} else {
-			auto &old_data = Catalog::GetEntry<TableCatalogEntry>(
-			    context,
-			    QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
-			                  Identifier(replaced_shared_storage ? PublishedViewName(view_name) : data_table)));
-			for (auto &column : old_data.GetColumns().Logical()) {
-				record_old_column(column);
+		vector<string> old_visible, new_visible;
+		vector<LogicalType> new_visible_types;
+		auto old_names =
+		    internal_columns(data_table, replaced_shared_storage ? PublishedViewName(view_name) : data_table,
+		                     "Missing maintenance table for materialized view '%s'");
+		for (auto &name : old_names) {
+			if (!IncrementalTableNames::IsInternalColumn(name)) {
+				old_visible.push_back(name);
 			}
 		}
 		for (idx_t i = 0; i < replacement_planner.names.size(); i++) {
@@ -1464,26 +1451,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		if (new_visible != old_visible || old_public_names != old_visible) {
 			replacement_public_names = std::move(old_public_names);
-			auto record_publication = [&](const ColumnDefinition &column) {
-				retained_publication_columns.push_back(column.Name().GetIdentifierName());
-			};
-			if (target_is_ducklake) {
-				auto old_publication =
-				    con.TableInfo(Identifier(internal_target_catalog), Identifier(internal_target_schema),
-				                  Identifier(PublishedViewName(view_name)));
-				if (!old_publication) {
-					throw CatalogException("Missing publication table for materialized view '%s'", view_name);
-				}
-				for (auto &column : old_publication->columns) {
-					record_publication(column);
-				}
-			} else {
-				auto &old_publication = Catalog::GetEntry<TableCatalogEntry>(
-				    context, QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
-				                           Identifier(PublishedViewName(view_name))));
-				for (auto &column : old_publication.GetColumns().Logical()) {
-					record_publication(column);
-				}
+			for (auto &name : internal_columns(PublishedViewName(view_name), PublishedViewName(view_name),
+			                                   "Missing publication table for materialized view '%s'")) {
+				retained_publication_columns.push_back(name);
 			}
 		}
 	}
@@ -1757,12 +1727,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			// for other sources in this CREATE program, whose tables do not exist yet.
 			auto preferred = placement.table_name;
 			idx_t suffix = 0;
-			while (Catalog::GetEntry(
-			           context,
-			           SqlUtils::QualifyLookup(
-			               EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(placement.table_name))),
-			               Identifier(source.catalog_name), Identifier(placement.schema_name)),
-			           OnEntryNotFound::RETURN_NULL) ||
+			while (SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, source.catalog_name, placement.schema_name,
+			                             placement.table_name) ||
 			       allocated_source_deltas.count(StringUtil::Lower(
 			           SqlUtils::FullName(source.catalog_name, placement.schema_name, placement.table_name)))) {
 				placement.table_name = preferred + "__openivm_" + to_string(++suffix);
@@ -1863,15 +1829,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	const string files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	const bool has_files_path = !files_path.empty();
 	// --- Compiled DDL (MV creation, delta tables, delta view) ---
-	// Physical data table stores all columns (including openivm_* internal cols).
-	// DuckLake-targeted MVs store the data/delta tables in DuckLake and keep only
-	// OpenIVM metadata in the physical default catalog. CREATE/REFRESH split metadata
-	// writes from DuckLake data writes because DuckDB cannot commit one transaction
-	// across both catalogs.
-	// The view_query may contain unqualified base-table references (e.g. `FROM WAREHOUSE`
-	// when the user wrote the MV under `USE dl.main`). The DDL executor's fresh
-	// Connection starts in the physical-default catalog, so apply USE before CREATE
-	// TABLE AS so those unqualified names resolve in the MV's catalog.
+	// The data table stores all columns, including openivm_* ones. DuckLake MVs keep data/delta tables in
+	// DuckLake and metadata in the default catalog; CREATE/REFRESH split those writes because one transaction
+	// cannot commit across both. The DDL executor's fresh connection starts in the default catalog, so USE
+	// precedes CREATE TABLE AS for unqualified names (e.g. `FROM WAREHOUSE` under `USE dl.main`).
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
 	// A linear projection can publish its already-computed signed maintenance
@@ -2509,16 +2470,10 @@ static void AppendTrackedViewDropProgram(ClientContext &context, RefreshMetadata
                                          const RefreshMetadata::StoredViewLocation &location, string &program,
                                          vector<RefreshMetadata::DeltaSource> &sources, bool cascade,
                                          OnEntryNotFound if_not_found) {
-	QueryErrorContext error_context;
 	auto data_name = IncrementalTableNames::DataTableName(view_name);
 	string data_ref;
-	auto view_entry = Catalog::GetEntry(
-	    context,
-	    SqlUtils::QualifyLookup(EntryLookupInfo(CatalogType::VIEW_ENTRY,
-	                                            QualifiedName(Identifier(metadata.GetViewSQLName(view_name))),
-	                                            error_context),
-	                            Identifier(location.catalog_name), Identifier(location.schema_name)),
-	    OnEntryNotFound::RETURN_NULL);
+	auto view_entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, location.catalog_name,
+	                                        location.schema_name, metadata.GetViewSQLName(view_name));
 	if (view_entry) {
 		data_ref = SqlUtils::FindTableReference(view_entry->Cast<ViewCatalogEntry>().GetQuery().ToString(), data_name);
 	}
@@ -2779,16 +2734,10 @@ static string BuildSourceDropProgram(ClientContext &context, DropInfo &drop_info
 		}
 		drop_info.SetName(Identifier(schema->name));
 	} else {
-		QueryErrorContext error_context;
-		auto table_entry = Catalog::GetEntry(
-		    context,
-		    SqlUtils::QualifyLookup(
-		        EntryLookupInfo(CatalogType::TABLE_ENTRY,
-		                        QualifiedName(Identifier(drop_info.GetQualifiedName().Name().GetIdentifierName())),
-		                        error_context),
-		        Identifier(drop_info.GetQualifiedName().Catalog().GetIdentifierName()),
-		        Identifier(drop_info.GetQualifiedName().Schema().GetIdentifierName())),
-		    OnEntryNotFound::RETURN_NULL);
+		auto &qualified = drop_info.GetQualifiedName();
+		auto table_entry =
+		    SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, qualified.Catalog().GetIdentifierName(),
+		                          qualified.Schema().GetIdentifierName(), qualified.Name().GetIdentifierName());
 		if (!table_entry) {
 			// Resolve this DROP when the native driver reaches it; temporary objects
 			// may have been created by preceding statements in the same batch.
@@ -2946,15 +2895,8 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 
 	string catalog_name = drop_info.GetQualifiedName().Catalog().GetIdentifierName();
 	string schema_name = drop_info.GetQualifiedName().Schema().GetIdentifierName();
-	QueryErrorContext error_context;
-	auto view_entry = Catalog::GetEntry(
-	    context,
-	    SqlUtils::QualifyLookup(
-	        EntryLookupInfo(CatalogType::VIEW_ENTRY,
-	                        QualifiedName(Identifier(drop_info.GetQualifiedName().Name().GetIdentifierName())),
-	                        error_context),
-	        Identifier(catalog_name), Identifier(schema_name)),
-	    OnEntryNotFound::RETURN_NULL);
+	auto view_entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, catalog_name, schema_name,
+	                                        drop_info.GetQualifiedName().Name().GetIdentifierName());
 	if (view_entry) {
 		catalog_name = view_entry->ParentCatalog().GetName().GetIdentifierName();
 		schema_name = view_entry->ParentSchema().name.GetIdentifierName();

@@ -137,14 +137,10 @@ static void AddLeafBindingReplacements(const vector<ColumnBinding> &old_bindings
                                        const ColumnBinding &mul_binding) {
 	for (auto &old_binding : old_bindings) {
 		for (auto &new_binding : new_bindings) {
-			if (new_binding == mul_binding) {
-				continue;
+			if (new_binding != mul_binding && old_binding.column_index == new_binding.column_index) {
+				replacement_bindings.emplace_back(old_binding, new_binding);
+				break;
 			}
-			if (old_binding.column_index != new_binding.column_index) {
-				continue;
-			}
-			replacement_bindings.emplace_back(old_binding, new_binding);
-			break;
 		}
 	}
 }
@@ -202,10 +198,8 @@ static bool ReplaceDelimGets(ClientContext &context, unique_ptr<LogicalOperator>
 		return true;
 	}
 
-	LogicalComparisonJoin *next_delim = active_delim_join;
-	if (node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
-		next_delim = &node->Cast<LogicalComparisonJoin>();
-	}
+	auto *next_delim = node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN ? &node->Cast<LogicalComparisonJoin>()
+	                                                                         : active_delim_join;
 
 	bool replaced = false;
 	for (auto &child : node->children) {
@@ -214,14 +208,13 @@ static bool ReplaceDelimGets(ClientContext &context, unique_ptr<LogicalOperator>
 		}
 		replaced = ReplaceDelimGets(context, child, replacement_bindings, next_delim) || replaced;
 	}
-	// Rebinding is mandatory after replacement; negating this internal guard creates dangling DuckDB bindings.
-	if (node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN && // mull-ignore: cxx_eq_to_ne
-	    replaced && !replacement_bindings.empty()) {
-		ColumnBindingReplacer replacer;
-		replacer.replacement_bindings = replacement_bindings;
-		replacer.VisitOperator(*node);
-	}
-	if (node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+	if (node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) { // mull-ignore: cxx_eq_to_ne
+		// Rebinding is mandatory after replacement; skipping it creates dangling DuckDB bindings.
+		if (replaced && !replacement_bindings.empty()) {
+			ColumnBindingReplacer replacer;
+			replacer.replacement_bindings = replacement_bindings;
+			replacer.VisitOperator(*node);
+		}
 		node->Cast<LogicalComparisonJoin>().duplicate_eliminated_columns.clear();
 		node->type = LogicalOperatorType::LOGICAL_COMPARISON_JOIN;
 	}

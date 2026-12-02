@@ -57,12 +57,10 @@ public:
 // Refresh attempts per PRAGMA while DuckLake sources keep changing underneath them.
 static constexpr idx_t MAX_CONCURRENT_SOURCE_ATTEMPTS = 3;
 
-// The DuckLake snapshot of every attached DuckLake catalog, taken before a refresh attempt
-// compiles. Every DuckLake read of the attempt sees that snapshot or a later one. When no
-// source table changed after it, all those reads saw the pinned state, so the pinned
-// snapshot (or a later one with the same source state) is the watermark to store. Commits of
-// the refresh itself (MV data, its delta and aux tables) are excluded by checking source
-// tables only.
+// Every attached DuckLake catalog's snapshot, taken before a refresh attempt compiles. If no source table
+// changed after it, every DuckLake read of the attempt saw the pinned state, so the pin (or a later snapshot
+// with the same source state) is the watermark to store. Only source tables are checked, so the refresh's
+// own commits do not count.
 struct DuckLakeSourcePins {
 	struct Source {
 		DuckLakeSourceLocation loc;
@@ -107,11 +105,9 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 	return pins;
 }
 
-// Throws ConcurrentSourceChangeException unless every DuckLake source is unchanged since
-// its pinned snapshot. A source that cannot be verified counts as changed. Returns, per
-// source catalog, the snapshot through which the sources were checked: no source changed
-// between the pin and it, so it is as valid a watermark as the pin, and it skips the
-// refresh's own commits to its backing, delta and aux tables.
+// Throws ConcurrentSourceChangeException unless every DuckLake source is unchanged (and verifiable) since its
+// pin. Returns, per catalog, the snapshot through which sources were checked: as valid a watermark as the
+// pin, and past the refresh's own commits to its backing, delta and aux tables.
 static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &context, const DuckLakeSourcePins &pins,
                                                               const string &display_name) {
 	Connection con(*context.db.get());
@@ -253,11 +249,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// split protocol can retract its interruption marker.
 	bool data_may_be_committed = false;
 	bool archive_handled = false;
-	// Track whether we're inside an open exec_con transaction so any exception path can
-	// rollback cleanly. Without explicit rollback, a throw mid-transaction relies on the
-	// Connection destructor, which can leak uncommitted writes into the WAL under some
-	// failure modes (e.g. rebinding errors thrown by Query itself, not reported as
-	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
+	// Every exception path rolls back an open exec_con transaction explicitly: relying on the Connection
+	// destructor can leak uncommitted writes into the WAL (e.g. when Query itself throws, not via HasError()).
 	Connection exec_con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
 	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
@@ -372,18 +365,12 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		                 "sql_bytes=" + to_string(sql.size()) + ", meta_pre_bytes=" + to_string(meta_pre_sql.size()) +
 		                     ", meta_post_bytes=" + to_string(meta_post_sql.size()));
 
-		// IVM-generated SQL can nest deeply for multi-table joins + CTEs. Keep the
-		// established guard while rejecting unexpectedly recursive generated plans.
+		// Generated SQL nests deeply for multi-table joins and CTEs.
 		Settings::Set<MaxExpressionDepthSetting>(*exec_con.context, SetScope::SESSION, Value::UBIGINT(10000));
-		// The generated refresh SQL already contains an explicit decorrelated plan. DuckDB's
-		// deliminator can recurse through very deep stress-query CTE/subquery expansions and
-		// overflow in the optimizer before the refresh query runs.
-		// disabled_optimizers is a global option: scope it to this refresh instead of a SET, which
-		// would leave it disabled for every later query of the database.
+		// The SQL is already decorrelated; the deliminator can overflow on very deep expansions. The option is
+		// global, so it is scoped to this refresh rather than SET (which would affect every later query).
 		ScopedDisabledOptimizers disabled_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
-		// Refreshes update relational MV state; physical insertion order is not part of
-		// the contract. Let DuckDB avoid large order-preservation buffers for big
-		// INSERT/CREATE TABLE style refresh plans.
+		// Physical insertion order is not part of the MV contract; skip order-preservation buffers.
 		Settings::Set<PreserveInsertionOrderSetting>(*exec_con.context, SetScope::SESSION, Value::BOOLEAN(false));
 		// The archive lives in the metadata location exec_con selected (catalog and schema).
 		string archive_catalog;
@@ -616,13 +603,9 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				exec_con.Rollback();
 				tx_open = false;
 			}
-			// Use a regular Exception (not InternalException) — a failed refresh is
-			// recoverable (e.g. transaction-conflict on a shared delta table from two
-			// parallel refreshes). InternalException causes DuckDB to flag the whole
-			// database as invalidated, forcing a restart. We've already rolled back, so
-			// the DB is in a clean state; the next refresh attempt should succeed.
-			// Native query excerpts describe the generated program, not the user's SQL,
-			// and can truncate storage keys before SQL-name substitution is possible.
+			// Not an InternalException, which invalidates the database: the rolled-back refresh is recoverable
+			// (e.g. a conflict on a shared delta table). Query excerpts describe the generated program, not the
+			// user's SQL, and can truncate storage keys before SQL-name substitution is possible.
 			auto error = result->GetError();
 			auto excerpt = error.find("\n\nLINE ");
 			if (excerpt != string::npos) {
@@ -927,10 +910,6 @@ static void RefreshViewSerialized(ClientContext &context, const string &view_cat
 	}
 }
 
-static bool SkipEmptyDeltasEnabled(ClientContext &context) {
-	return SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true);
-}
-
 struct AuxCatalogTarget {
 	string catalog_name;
 	string schema_name;
@@ -965,7 +944,7 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
                                 const string &view_name, const string &attached_db_catalog_name,
                                 const string &attached_db_schema_name, DeltaActivityResult *active_activity) {
 	// An explicit recompute is also a repair path when no source deltas were captured.
-	if (!SkipEmptyDeltasEnabled(context) ||
+	if (!SqlUtils::GetBoolSetting(context, "openivm_skip_empty_deltas", true) ||
 	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
 		return false;
 	}
@@ -1090,15 +1069,24 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, view_catalog_name), view_name);
 	// Check for refresh hooks (custom SQL to run before/after/instead of IVM)
 	string hook_sql;
+	string hook_mode;
 	// Hooks are user SQL under the caller's collation, re-pinned for each so one hook's SET reaches no other.
+	// Returns whether the hook succeeded; a failure throws only under strict_hooks.
 	auto run_hook = [&]() {
 		Value collation(Settings::Get<DefaultCollationSetting>(context));
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
 		auto result = con.Query(hook_sql);
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
-		return result;
+		if (!result->HasError()) {
+			return true;
+		}
+		if (strict_hooks) {
+			throw InvalidInputException("refresh_pipeline: %s-hook for '%s' failed: %s", hook_mode, display_name(),
+			                            result->GetError());
+		}
+		Printer::Print("Warning: " + hook_mode + "-hook for '" + display_name() + "' failed: " + result->GetError());
+		return false;
 	};
-	string hook_mode;
 	ReadRefreshHook(con, view_name, hook_sql, hook_mode);
 	bool has_refresh_hook = !hook_sql.empty();
 
@@ -1134,14 +1122,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	                                             attached_db_catalog_name, attached_db_schema_name, nullptr);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
-			auto hr = run_hook();
-			if (hr->HasError()) {
-				if (strict_hooks) {
-					throw InvalidInputException("refresh_pipeline: before-hook for '%s' failed: %s", display_name(),
-					                            hr->GetError());
-				}
-				Printer::Print("Warning: before-hook for '" + display_name() + "' failed: " + hr->GetError());
-			}
+			run_hook();
 		}
 
 		if (staged_after_hook) {
@@ -1154,19 +1135,8 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 			                      !staged_after_hook && hook_mode == "after" ? hook_sql : "");
 		}
 
-		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace")) {
-			auto hr = run_hook();
-			if (hr->HasError()) {
-				if (strict_hooks) {
-					throw InvalidInputException("refresh_pipeline: %s-hook for '%s' failed: %s", hook_mode,
-					                            display_name(), hr->GetError());
-				}
-				Printer::Print("Warning: " + hook_mode + "-hook for '" + display_name() +
-				               "' failed: " + hr->GetError());
-			}
-			if (!hr->HasError() && staged_after_hook) {
-				mark_after_hook(false);
-			}
+		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace") && run_hook() && staged_after_hook) {
+			mark_after_hook(false);
 		}
 	} else {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Skipped refresh node '%s'; continuing cascade traversal\n", view_name.c_str());
@@ -1174,7 +1144,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 }
 
 static void RefreshViewsLocked(ClientContext &context, const FunctionParameters &parameters, bool pipeline) {
-	OPENIVM_DEBUG_PRINT("[UPSERT] UpsertDeltaQueriesLocked START\n");
+	OPENIVM_DEBUG_PRINT("[UPSERT] RefreshViewsLocked START\n");
 	Connection con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *con.context, "TimeZone");
 	SqlUtils::CopyDefaultCollation(context, *con.context);
@@ -1239,10 +1209,6 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 		                      target.attached_db_catalog_name, target.attached_db_schema_name,
 		                      /*skip_empty_refresh=*/true);
 	}
-}
-
-void UpsertDeltaQueriesLocked(ClientContext &context, const FunctionParameters &parameters) {
-	RefreshViewsLocked(context, parameters, false);
 }
 
 // The delta shape (UNCHANGED, INSERT_ONLY or MIXED) of a native source's rows at or after `watermark`, as the caller's
@@ -1387,7 +1353,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	// (compile_only). The program runs right away in the caller's transaction, so the delta shapes it sees now are
 	// exact facts for join pruning, except for sources written earlier in the program: materialized views, and all
 	// sources after a refresh hook. Only joins use shapes.
-	auto facts = openivm::CompileFacts::Default();
+	openivm::CompileFacts facts;
 	facts.compile_only = true;
 	if (shapes_are_exact && has_join) {
 		RefreshMetadata record_reader(metadata_con);
@@ -1521,15 +1487,11 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	}
 	if (context.transaction.IsAutoCommit()) {
 		MutationLockGuard mutation_guard(context);
-		// TODO: Replace query-pragma expansion with a native refresh operator/table
-		// function that owns compilation, execution, and lock lifetime in one caller
-		// transaction. Query pragmas are expanded through a preprocessing transaction;
-		// its transaction-end callback can release ClientContextState locks before the
-		// returned multi-statement program has fully completed. That boundary permits a
-		// concurrent parent/child refresh to enter early and produce an MVCC update
-		// conflict. Until refresh has a native execution boundary, retain the established
-		// locked helper executor for autocommit calls. Explicit caller transactions use
-		// the program below so their DML, MV changes, metadata, and rollback remain atomic.
+		// TODO: Replace query-pragma expansion with a native refresh operator owning compilation, execution and
+		// lock lifetime in one caller transaction. The expansion transaction can release ClientContextState locks
+		// before the returned program completes, letting a concurrent parent/child refresh cause an MVCC conflict,
+		// so autocommit calls keep the locked helper executor. Explicit caller transactions use the program below
+		// so their DML, MV changes, metadata, and rollback remain atomic.
 		RefreshViewsLocked(context, parameters, pipeline);
 		return "SELECT true AS Success";
 	}

@@ -1474,14 +1474,9 @@ static string BuildGuardedVarianceFormula(const string &sum_expr, const string &
 	       (needs_sqrt ? "sqrt(" + variance + ")" : variance) + " ELSE NULL END";
 }
 
-/// Detect AVG and STDDEV/VARIANCE decomposition columns from the column list.
-/// AVG(x) is stored as openivm_sum_<alias>, openivm_count_<alias>, and <alias>.
-/// STDDEV/VARIANCE(x) adds a sum-of-squares column with a prefix encoding the
-/// function type:
-///   openivm_sum_sq_  = stddev_samp (apply sqrt, denominator N-1)
-///   openivm_var_sq_  = var_samp    (no sqrt, denominator N-1)
-///   openivm_sum_sqp_ = stddev_pop  (apply sqrt, denominator N)
-///   openivm_var_sqp_ = var_pop     (no sqrt, denominator N)
+/// AVG(x) is stored as openivm_sum_<alias>, openivm_count_<alias> and <alias>. STDDEV/VARIANCE add a
+/// sum-of-squares column whose prefix encodes the function: openivm_sum_sq_ (stddev_samp),
+/// openivm_var_sq_ (var_samp), openivm_sum_sqp_ (stddev_pop), openivm_var_sqp_ (var_pop).
 struct DerivedAggDecomposition {
 	unordered_set<string> derived_cols;        // aliases to skip in MERGE
 	unordered_map<string, string> sum_cols;    // alias → openivm_sum_<alias>
@@ -1492,8 +1487,7 @@ struct DerivedAggDecomposition {
 	unordered_map<string, bool> is_population; // alias → true if population variant
 };
 
-/// Try to match a column against a prefix. Returns the alias suffix if matched,
-/// empty string otherwise.
+/// The alias suffix of a column with the prefix, or empty.
 static string MatchPrefix(const string &col, const string &prefix) {
 	if (col.size() > prefix.size() && col.substr(0, prefix.size()) == prefix) {
 		return col.substr(prefix.size());
@@ -1774,12 +1768,10 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		for (auto &entry : options.derived_output_expressions) {
 			quoted_derived_output_expressions[SqlUtils::QuoteIdentifier(entry.first)] = entry.second;
 		}
-		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] insert-only derived-output "
-		                    "MERGE for '%s' (%zu outputs)\n",
+		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] insert-only derived-output MERGE for '%s' (%zu outputs)\n",
 		                    view_name.c_str(), quoted_derived_output_expressions.size());
 	}
-	// Parallel: true if the matching aggregate column has a non-summable delta type
-	// (VARCHAR CASE output, 'GC' literal, UPPER(group_col), LIST(col), etc.).
+	// Aggregate columns with a non-summable delta type (VARCHAR CASE output, literal, UPPER(key), LIST(col)).
 	unordered_set<string> non_summable_columns;
 	for (size_t i = 0; i < column_names.size(); i++) {
 		const auto &column = column_names[i];
@@ -1793,16 +1785,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			}
 		}
 	}
-	// A non-summable non-key column can't be maintained by the delta-sum MERGE path.
-	// Fall back to group-recompute: delete affected groups, re-insert from view query.
-	// This is correct for VARCHAR literals, string functions of group keys, LIST
-	// aggregates, and CASE over aggregates alike. Slower than MERGE, faster than
-	// full recompute (only affected groups are re-evaluated).
+	// Shapes the delta-sum MERGE cannot maintain fall back to group-recompute: delete the affected
+	// groups and re-insert them from the view query.
 	bool needs_group_recompute = options.force_group_recompute;
 	if (insert_only && has_minmax && !options.derived_output_expressions_complete) {
 		needs_group_recompute = true;
-		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] incomplete derived-output metadata for '%s' "
-		                    "→ group-recompute\n",
+		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] incomplete derived-output metadata for '%s' → group-recompute\n",
 		                    view_name.c_str());
 	}
 	if (options.force_group_recompute) {
@@ -1812,91 +1800,38 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	auto decomp = DetectDerivedAggColumns(aggregates);
 	auto sum_null_count_cols = DetectIndexedStateColumns(column_names, openivm::SUM_COUNT_COL_PREFIX);
 
-	// Detect AVG/STDDEV-derived columns that can't be maintained incrementally.
-	//
-	// Case 1 — "orphan derived": hidden openivm_sum_<alias> + openivm_count_<alias> exist
-	// but no user-visible column has that alias. Happens when the user wraps
-	// AVG/STDDEV in a non-pass-through expression at the top SELECT so the
-	// top-level alias diverges from the CTE's alias (query_0540 shape:
-	// CTE `avg_bal` → top `ROUND(avg_bal, 2) AS avg`). The MERGE formula
-	// `avg = openivm_sum_avg / openivm_count_avg` can't reconstruct ROUND without
-	// re-deriving.
-	//
-	// Case 2 — "computed over derived": the view has derived aggregates AND a
-	// non-derived, non-hidden, non-key, non-multiplicity column with no matching
-	// aggregate_types entry. That column is a pure SELECT-list expression over
-	// the aggregates (query_1307 shape: `ROUND(avg_b / NULLIF(std_b, 0), 4) AS cv`).
-	// There is no aggregate function producing it, so summing deltas is wrong.
-	//
-	// Group-recompute (delete affected groups, re-insert via the full view query)
-	// is correct in both cases because it preserves the expression semantics.
+	// AVG/STDDEV-derived shapes that summing deltas cannot maintain; group-recompute preserves their
+	// expression semantics.
+	// Orphan derived: hidden openivm_sum_<alias>/openivm_count_<alias> exist but no visible column has
+	// that alias, e.g. CTE `avg_bal` wrapped as `ROUND(avg_bal, 2) AS avg` (query_0540).
 	unordered_set<string> aggregate_set(aggregates.begin(), aggregates.end());
 	bool has_orphan_derived = false;
 	for (auto &alias : decomp.derived_cols) {
 		if (!aggregate_set.count(SqlUtils::QuoteIdentifier(alias)) && !aggregate_set.count(alias)) {
 			has_orphan_derived = true;
-			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Orphan derived alias '%s' "
-			                    "→ group-recompute\n",
+			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Orphan derived alias '%s' → group-recompute\n",
 			                    alias.c_str());
 			break;
 		}
 	}
-	// Case 2 — "computed over aggregates": the plan has MORE aggregate expressions
-	// than the view has user-visible aggregate columns (excluding keys, hidden,
-	// derived, multiplicity). Happens when SELECT-list expressions *consume*
-	// aggregates without exposing them directly — e.g. query_1307
-	// (`ROUND(avg_b / NULLIF(std_b, 0), 4) AS cv` alongside avg_b and std_b) or
-	// query_1987 (`ROUND(SUM(C_BALANCE) / NULLIF(COUNT(C_ID), 0), 2) AS avg_bal`,
-	// one output column but two underlying aggregates).
-	//
-	// Detection: count non-key, non-hidden, non-derived columns vs. the number of
-	// aggregate_types entries that are NOT decomposed (AVG/STDDEV become hidden
-	// columns, so those entries do not correspond to user columns). If the type
-	// count exceeds the column count, at least one aggregate is consumed inside a
-	// computed expression — sum-of-deltas is wrong for that expression.
+	// Computed over aggregates: a SELECT-list expression consumes aggregates without exposing them,
+	// e.g. `ROUND(avg_b / NULLIF(std_b, 0), 4) AS cv` (query_1307) or
+	// `ROUND(SUM(x) / NULLIF(COUNT(y), 0), 2) AS avg_bal` (query_1987).
 	bool has_computed_over_derived = false;
 	if (!aggregate_types.empty()) {
-		// Pass 1 — "type excess": more non-decomposed aggregate types than
-		// aggregate columns (INCLUDING hidden helpers like openivm_match_count and
-		// openivm_*) means at least one aggregate is consumed inside a computed
-		// expression (query_1987 `ROUND(SUM(x) / COUNT(y), 2) AS avg_bal`, two
-		// underlying aggregates but one output column). Hidden helper columns get
-		// counted because they DO correspond to aggregate_types entries (e.g.
-		// RewriteLeftJoinMatchCount adds a real COUNT to the plan).
-		idx_t non_decomposed_type_count = 0;
-		for (auto &t : aggregate_types) {
-			if (!IsDecomposedAggregateType(t)) {
-				non_decomposed_type_count++;
-			}
-		}
+		// Type excess: more non-decomposed aggregate types than aggregate columns. Derived columns and
+		// decomposition helpers match the decomposed (avg, stddev) entries; SUM NULL-state counts and
+		// LEFT JOIN match counts are added after AnalyzePlan captures aggregate_types.
+		auto non_decomposed_type_count =
+		    static_cast<idx_t>(std::count_if(aggregate_types.begin(), aggregate_types.end(),
+		                                     [](const string &t) { return !IsDecomposedAggregateType(t); }));
 		idx_t total_agg_col_count = 0;
 		for (auto &column : aggregates) {
-			if (decomp.derived_cols.count(column)) {
-				// Derived user columns (avg_b, std_b) don't consume aggregate_types slots —
-				// their hidden openivm_sum_* / openivm_count_* companions do.
-				continue;
-			}
-			if (column.find(string(openivm::SUM_COL_PREFIX)) == 0 ||
-			    column.find(string(openivm::SUM_SQ_COL_PREFIX)) == 0 ||
-			    column.find(string(openivm::SUM_SQP_COL_PREFIX)) == 0) {
-				// Decomposed aggregate hidden columns are counted against the decomposed
-				// aggregate_types entries (avg, stddev) which we *did not* count above.
-				continue;
-			}
-			if (column.find(string(openivm::COUNT_COL_PREFIX)) == 0) {
-				// Same — the COUNT half of an AVG/STDDEV decomposition.
-				continue;
-			}
-			if (column.find(string(openivm::SUM_COUNT_COL_PREFIX)) == 0) {
-				// SUM NULL-state counts are injected after AnalyzePlan captures
-				// aggregate_types, so they do not consume a metadata slot.
-				continue;
-			}
-			// openivm_match_count / openivm_right_match_count are added by
-			// RewriteLeftJoinMatchCount *after* AnalyzePlan captures aggregate_types,
-			// so aggregate_types does NOT include them. Exclude them here for a
-			// like-with-like comparison.
-			if (column == SqlUtils::QuoteIdentifier(string(openivm::MATCH_COUNT_COL)) ||
+			// SUM_COL_PREFIX also covers the SUM_SQ/SUM_SQP sum-of-squares helpers.
+			if (decomp.derived_cols.count(column) || StringUtil::StartsWith(column, openivm::SUM_COL_PREFIX) ||
+			    StringUtil::StartsWith(column, openivm::COUNT_COL_PREFIX) ||
+			    StringUtil::StartsWith(column, openivm::SUM_COUNT_COL_PREFIX) ||
+			    column == SqlUtils::QuoteIdentifier(string(openivm::MATCH_COUNT_COL)) ||
 			    column == string(openivm::MATCH_COUNT_COL) ||
 			    column == SqlUtils::QuoteIdentifier(string(openivm::RIGHT_MATCH_COUNT_COL)) ||
 			    column == string(openivm::RIGHT_MATCH_COUNT_COL)) {
@@ -1906,15 +1841,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		}
 		if (non_decomposed_type_count > total_agg_col_count) {
 			has_computed_over_derived = true;
-			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] %llu non-decomposed "
-			                    "aggregate types > %llu agg columns "
+			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] %llu non-decomposed aggregate types > %llu agg columns "
 			                    "→ group-recompute\n",
 			                    (unsigned long long)non_decomposed_type_count, (unsigned long long)total_agg_col_count);
 		}
-		// Pass 2 — "column orphan": when derived aggregates exist, any non-derived,
-		// non-hidden column that has no aggregate_types entry to consume (after
-		// skipping decomposed ones) is a computed expression over the derived
-		// aggregates (query_1307 `ROUND(avg_b / NULLIF(std_b, 0), 4) AS cv`).
+		// Column orphan: with derived aggregates, a visible non-derived column left without an
+		// aggregate_types entry (after skipping decomposed ones) is an expression over them.
 		if (!has_computed_over_derived && !decomp.derived_cols.empty()) {
 			idx_t probe_idx = 0;
 			for (auto &column : aggregates) {
@@ -1927,8 +1859,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				}
 				if (probe_idx >= aggregate_types.size()) {
 					has_computed_over_derived = true;
-					OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Column orphan '%s' "
-					                    "over derived aggregates → group-recompute\n",
+					OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] Column orphan '%s' over derived aggregates "
+					                    "→ group-recompute\n",
 					                    column.c_str());
 					break;
 				}
@@ -1937,19 +1869,10 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		}
 	}
 
-	// The Larson & Zhou LEFT JOIN template below has its own column formulas.
-	// Until it reconstructs projected expressions and insert-only extrema from
-	// the same expression map, keep these shapes on the exact affected-group
-	// recompute path.
-	string match_count_col;
-	bool has_match_count = false;
-	for (auto &column : aggregates) {
-		if (column == SqlUtils::QuoteIdentifier(string(openivm::MATCH_COUNT_COL))) {
-			has_match_count = true;
-			match_count_col = column;
-			break;
-		}
-	}
+	// The Larson & Zhou LEFT JOIN template below has its own column formulas, which do not yet
+	// reconstruct projected expressions or insert-only extrema; keep those on group-recompute.
+	const string match_count_col = SqlUtils::QuoteIdentifier(string(openivm::MATCH_COUNT_COL));
+	const bool has_match_count = aggregate_set.count(match_count_col) > 0;
 	if (has_match_count && (use_derived_output_merge || (insert_only && has_minmax))) {
 		needs_group_recompute = true;
 		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] LEFT JOIN fast-path formula is not supported for '%s' "
@@ -1973,44 +1896,21 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		needs_group_recompute |= !all_outputs_bound;
 	}
 
-	// has_minmax=true is set by TWO unrelated conditions in the classifier:
-	//   (a) the view has an actual MIN/MAX/ARG_MIN/ARG_MAX aggregate — insert-only can use
-	//       GREATEST/LEAST in MERGE (fast path for MIN/MAX), mixed needs group-recompute.
-	//       For ARG_MIN/ARG_MAX the caller always passes insert_only=false via has_argminmax,
-	//       so (has_minmax && !insert_only) below handles group-recompute — this block
-	//       correctly stays quiet (has_real_minmax=true) to avoid double-triggering.
-	//   (b) the view has a LEFT/RIGHT/OUTER JOIN + a "computed" aggregate
-	//       argument (COALESCE/CASE/constant/non-BCR), which breaks the
-	//       Larson & Zhou MERGE template — group-recompute is REQUIRED for
-	//       every delta shape, including insert-only. See the classifier
-	//       comment in parser.cpp (`query_1502/1696/1746/1749`).
-	// Distinguish: case (a) has "min"/"max"/"arg_min"/"arg_max" in aggregate_types;
-	// case (b) does not. Force group-recompute for (b) since the MERGE path produces
-	// incorrect MV state when a new right-side row converts an existing
-	// NULL-padded LEFT JOIN row into a match.
-	{
-		bool has_real_minmax = false;
-		for (auto &t : aggregate_types) {
-			if (t == "min" || t == "max" || t == "arg_min" || t == "arg_max") {
-				has_real_minmax = true;
-				break;
-			}
-		}
-		if (has_minmax && !has_real_minmax) {
-			needs_group_recompute = true;
-			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] has_minmax=true with no "
-			                    "MIN/MAX in agg_types — LEFT JOIN + computed "
-			                    "aggregate case → group-recompute\n");
-		}
+	// The classifier sets has_minmax for (a) a real MIN/MAX/ARG_MIN/ARG_MAX aggregate (insert-only uses
+	// GREATEST/LEAST; mixed deltas and ARG_MIN/ARG_MAX recompute below) and for (b) an outer join with
+	// a computed aggregate argument (COALESCE/CASE/constant), whose Larson & Zhou MERGE is wrong when a
+	// new right row matches a NULL-padded row (query_1502/1696/1746/1749). Only (b) lacks a min/max
+	// aggregate type, and it needs group-recompute for every delta shape.
+	if (has_minmax && std::none_of(aggregate_types.begin(), aggregate_types.end(), [](const string &t) {
+		    return t == "min" || t == "max" || t == "arg_min" || t == "arg_max";
+	    })) {
+		needs_group_recompute = true;
+		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] has_minmax=true with no MIN/MAX in agg_types — LEFT JOIN + "
+		                    "computed aggregate case → group-recompute\n");
 	}
 
-	// Build per-column aggregate type map from metadata (for insert-only MIN/MAX).
-	// aggregate_types aligns with aggregate expressions in the rewritten plan:
-	// one entry per BoundAggregateExpression (excludes AVG/STDDEV-derived cols which are projections).
-	// Build per-column aggregate type map from aggregate_types metadata.
-	// aggregate_types has one entry per ORIGINAL aggregate expression (before plan rewrites).
-	// Decomposed aggregates (avg, stddev, variance) are replaced by hidden columns in the
-	// plan rewrite, so we skip their entries to keep the mapping aligned with user-visible columns.
+	// Per-column aggregate type. aggregate_types has one entry per original aggregate expression;
+	// decomposed ones (avg, stddev, variance) became hidden columns and are skipped to stay aligned.
 	unordered_map<string, string> col_agg_type;
 	if (options.derived_output_expressions_complete && !options.aggregate_inputs.empty()) {
 		for (auto &input : options.aggregate_inputs) {
@@ -2023,7 +1923,6 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			    (column.find("openivm_") != string::npos && column.find(openivm::SORT_VALUE_PREFIX) == string::npos)) {
 				continue;
 			}
-			// Skip decomposed aggregate_types entries (avg → SUM+COUNT hidden cols)
 			while (type_idx < aggregate_types.size() && IsDecomposedAggregateType(aggregate_types[type_idx])) {
 				type_idx++;
 			}
@@ -2031,21 +1930,21 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				col_agg_type[column] = aggregate_types[type_idx++];
 			}
 		}
-		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] agg_type map: %zu entries "
-		                    "from %zu types, %zu aggregates\n",
+		OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] agg_type map: %zu entries from %zu types, %zu aggregates\n",
 		                    col_agg_type.size(), aggregate_types.size(), aggregates.size());
 	}
-
-	// Non-numeric aggregates normally cannot use the delta-sum MERGE. A
-	// caller-proven insert-only MIN/MAX is different: its delta is consolidated
-	// with MIN/MAX and merged with LEAST/GREATEST, which is valid for ordered
-	// types such as TIMESTAMP as well as numeric types.
-	for (auto &column : non_summable_columns) {
-		string agg_type = col_agg_type.count(column) ? col_agg_type[column] : "";
-		if (!(insert_only && (agg_type == "min" || agg_type == "max"))) {
-			needs_group_recompute = true;
-			break;
-		}
+	auto agg_type_of = [&](const string &column) {
+		auto entry = col_agg_type.find(column);
+		return entry == col_agg_type.end() ? string() : entry->second;
+	};
+	// An insert-only MIN/MAX consolidates with MIN/MAX and merges with LEAST/GREATEST, valid for any
+	// ordered type such as TIMESTAMP; other non-numeric aggregates cannot use the delta-sum MERGE.
+	auto is_insert_only_extremum = [&](const string &column) {
+		auto agg_type = agg_type_of(column);
+		return insert_only && (agg_type == "min" || agg_type == "max");
+	};
+	if (!std::all_of(non_summable_columns.begin(), non_summable_columns.end(), is_insert_only_extremum)) {
+		needs_group_recompute = true;
 	}
 
 	string group_count_column;
@@ -2069,24 +1968,16 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	}
 
 	if (needs_group_recompute || (has_minmax && !insert_only)) {
-		// Tell the caller this call recomputes affected groups from the base tables rather than
-		// applying delta arithmetic. Callers that inject extra delta-table rows purely to correct the
-		// MERGE arithmetic (e.g. the LEFT JOIN pipeline secondary delta) should skip that injection
-		// here: group-recompute rebuilds each affected group from the base tables, so the correction
-		// is recomputed anyway and the extra rows only widen the affected-group set.
+		// Callers that inject delta rows only to correct the MERGE arithmetic (the LEFT JOIN secondary
+		// delta) skip them: the recompute rebuilds each affected group, and they only widen its set.
 		if (outcome) {
 			outcome->used_group_recompute = true;
 		}
-		// Cascade-delta dispatch: when the caller (refresh_sql.cpp) requested cascade-delta
-		// emission AND we have the inputs CompileGroupRecompute needs (non-empty group_columns,
-		// non-empty delta_specs), route through the snapshot+signed-multiset path so the
-		// downstream cascade-delta is built from real old/new view-query rows instead of the
-		// LPTS sum-delta + NULL companion pair (which is wrong for MIN/MAX and breaks
-		// SIMPLE_PROJECTION-with-JOIN downstreams).
+		// A requested cascade delta is built from real old/new view rows, not the LPTS sum-delta plus
+		// NULL companion pair, which is wrong for MIN/MAX and SIMPLE_PROJECTION-with-JOIN downstreams.
 		if (options.cascade_delta_specs && !options.cascade_delta_specs->empty() &&
 		    !options.group_column_names.empty()) {
-			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] cascade-delta requested + recompute branch "
-			                    "→ dispatching "
+			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] cascade-delta requested + recompute branch → dispatching "
 			                    "to CompileGroupRecompute(emit_cascade_delta=true)\n");
 			if (outcome) {
 				outcome->handled_cascade_delta = true;
@@ -2097,16 +1988,10 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			    *options.cascade_delta_specs, options.catalog_prefix,
 			    /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "", true, options.row_identity);
 		}
-		// Group-recompute strategy: delete affected groups, re-insert from original query.
-		// Always triggered by non-summable columns (LIST aggregates, VARCHAR literals,
-		// CASE results, etc.) — even in insert-only mode, the MERGE path emits
-		// `sum(case mult=false then -<col> else <col> end)` which fails type-checking
-		// for VARCHAR etc. regardless of whether the negative branch is reached.
-		// For MIN/MAX without non-summable cols, insert_only uses GREATEST/LEAST in
-		// the MERGE path below.
+		// Non-summable columns force this even for insert-only deltas: the MERGE's signed sum does not
+		// type-check for VARCHAR, LIST, etc.
 		if (options.use_current_diff_affected_keys && !options.view_query_sql.empty()) {
-			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] using current-diff "
-			                    "affected keys for '%s'\n",
+			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] using current-diff affected keys for '%s'\n",
 			                    view_name.c_str());
 			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, options.view_query_sql, keys,
 			                                         options.row_identity) +
@@ -2116,12 +2001,9 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		string match_insert = group_match("openivm_aff.", "openivm_recompute.");
 		string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 		string affected = "select distinct " + projected_keys + " from " + delta_view + delta_where;
-		// options.unique_index non-null means the DATA table carries the UNIQUE index that
-		// parser.cpp creates for AGGREGATE_GROUP / AGGREGATE_HAVING views. DuckDB's on-disk unique
-		// index keeps deleted keys for constraint checking within a transaction, so the plain
-		// DELETE-then-INSERT form raises a spurious duplicate-key error for every group that survives
-		// the recompute. Use the upsert form there. Without the index (DuckLake, options.group_column_names
-		// fallback) the keyed upsert is not usable, and plain DELETE+INSERT is already safe.
+		// DuckDB's unique index on the data table keeps deleted keys within a transaction, so
+		// DELETE-then-INSERT would raise a duplicate-key error for every surviving group; use the keyed
+		// upsert there. Without the index (DuckLake) plain DELETE+INSERT is safe.
 		vector<string> upsert_keys;
 		string recompute_temp;
 		if (options.unique_index) {
@@ -2143,13 +2025,9 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		if (quoted_derived_output_expressions.count(column)) {
 			continue;
 		}
-		string agg_type = col_agg_type.count(column) ? col_agg_type[column] : "";
-		if (insert_only && agg_type == "min") {
-			// Insert-only MIN: consolidate with MIN (new min can only be <= current)
-			cte_select_string += "\n\tmin(" + column + ") as " + column + ", ";
-		} else if (insert_only && agg_type == "max") {
-			// Insert-only MAX: consolidate with MAX (new max can only be >= current)
-			cte_select_string += "\n\tmax(" + column + ") as " + column + ", ";
+		if (is_insert_only_extremum(column)) {
+			// Insertions can only lower a MIN or raise a MAX.
+			cte_select_string += "\n\t" + agg_type_of(column) + "(" + column + ") as " + column + ", ";
 		} else {
 			// Z-set bag-aware sum: weight w∈ℤ scales the column value before SUM.
 			cte_select_string = cte_select_string + "\n\tsum(" + string(openivm::MULTIPLICITY_COL) + " * " + column +
@@ -2167,8 +2045,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 
 	string cte_body = cte_select_string + cte_from_string + cte_group_by_string;
 
-	// MERGE updates existing groups and inserts new groups.
-	// Uses IS NOT DISTINCT FROM for NULL-safe key matching.
+	// MERGE updates existing groups and inserts new ones, matching keys NULL-safely.
 	string on_clause = group_match("v.", "d.");
 
 	auto &derived_cols = decomp.derived_cols;
@@ -2210,7 +2087,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				inserted_column_expressions[raw_column] = BuildAvgFormula("d." + sum_col, "d." + count_col);
 			}
 		} else {
-			string agg_type = col_agg_type.count(column) ? col_agg_type[column] : "";
+			string agg_type = agg_type_of(column);
 			auto sum_count = sum_null_count_cols.find(column);
 			if (sum_count != sum_null_count_cols.end()) {
 				updated_column_expressions[raw_column] = BuildNullableSum(
@@ -2341,24 +2218,11 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	string insert_cols = SqlUtils::JoinQuotedColumns(keys) + ", " + StringUtil::Join(aggregates, ", ");
 
 	if (has_match_count) {
-		// Larson & Zhou LEFT JOIN MERGE: single WHEN MATCHED with CASE WHEN expressions.
-		//
-		// Column classification under LEFT JOIN:
-		//   (a) count_star — COUNT(*) counts every LEFT JOIN output row, including the
-		//       NULL-padded row emitted when a left-side row has no match. It is
-		//       left-side-driven: a matched→unmatched transition *does not zero* it;
-		//       instead, count_star = #left_rows_in_group (= #NULL-padded rows).
-		//       Always apply the normal aggregate update — no CASE gating.
-		//   (b) right-side aggregates — COUNT(right_col), SUM(right_col), AVG(right_col),
-		//       etc. When mc_new = 0, these must reset to 0/NULL because the NULL-padded
-		//       row contributes NULL for right_col. Use the CASE gating.
-		//   (c) left-side (preserved-side) aggregates — SUM(left_col), AVG(left_col), etc.
-		//       Identified by is_preserved_side() below and given the ungated update like
-		//       (a), since they don't change when mc_new transitions. Separately, the
-		//       classifier (OuterJoinAggregateNeedsRecompute in parser_plan_helpers.cpp)
-		//       sends computed aggregate children (e.g. SUM(COALESCE(r.x, 0))) and
-		//       non-pass-through projection wrappers over non-group bindings (e.g.
-		//       COALESCE(SUM(r.x), 0)) to GROUP_RECOMPUTE, so those never reach this code.
+		// Larson & Zhou LEFT JOIN MERGE: a single WHEN MATCHED with CASE expressions.
+		// COUNT(*) (it counts NULL-padded rows too) and preserved-side aggregates follow the left side
+		// and take the plain update. Right-side aggregates reset to 0/NULL once the group loses its
+		// last match. Computed children such as SUM(COALESCE(r.x, 0)) and wrappers such as
+		// COALESCE(SUM(r.x), 0) are sent to GROUP_RECOMPUTE by OuterJoinAggregateNeedsRecompute.
 		string mc_new = "(COALESCE(v." + match_count_col + ", 0) + d." + match_count_col + ")";
 		update_set.clear();
 		insert_vals.clear();
@@ -2372,39 +2236,22 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				insert_vals += "d." + col;
 				continue;
 			}
-			string agg_type = col_agg_type.count(col) ? col_agg_type.at(col) : "";
-			// Match the hidden openivm_count_star column by NAME as well: it has no col_agg_type entry,
-			// so the agg_type test alone never caught it and it fell through to the gated branch, which
-			// zeroes it on a >0 -> 0 match transition. It counts LEFT JOIN OUTPUT rows, so the
-			// NULL-padded row keeps it at 1 and it must follow the left side.
+			string agg_type = agg_type_of(col);
+			// The hidden openivm_count_star has no agg_type entry, so match it by name: it counts output
+			// rows, so a lost match must not zero it.
 			if (agg_type == "count_star" || col == string(openivm::COUNT_STAR_COL) || is_preserved_side(col)) {
-				// count_star and preserved/left-side COUNT columns are left-side-driven: a right-side
-				// match_count transition must NOT zero them. Always apply the normal aggregate update.
 				update_set += col + " = " + BuildUpdatedAggregateColumn(col);
 				insert_vals += "d." + col;
 				continue;
 			}
-			// Determine if this column should be 0 (count-like) or NULL (sum-like) when unmatched.
-			// Check both the aggregate_types metadata AND the hidden column prefix
-			// (hidden openivm_count_* columns from AVG/STDDEV decomposition don't have agg_type entries).
+			// Unmatched value: 0 for counts (hidden decomposition counts have no agg_type entry), else NULL.
 			bool is_count = (agg_type == "count" || col.find(string(openivm::COUNT_COL_PREFIX)) == 0 ||
 			                 col.find(string(openivm::SUM_COUNT_COL_PREFIX)) == 0);
 			string null_val = is_count ? "0" : "NULL";
-			// Three-way CASE:
-			//   mc_new > 0: group has matches (now or after delta). Normal aggregate update.
-			//   v.match_count = 0: group was unmatched and stays unmatched (mc_new implied 0).
-			//     Preserve v.col — the CREATE-time value already reflects the NULL-padded row
-			//     semantics for this column, including any projection-folded constants like
-			//     SUM(COALESCE(x, 0)) = 0 or COUNT(right_col) = 0. Resetting to null_val would
-			//     wipe legitimate folded values (a SUM(COALESCE(o.x, 0)) stored as 0 at CREATE
-			//     must not become NULL after a zero-net delta pass). Covered by the Fix E cases in
-			//     test/sql/left_join.test.
-			//   else: transition from matched to unmatched (v.mc > 0, d.mc = -v.mc). Right-side
-			//     data is gone; reset to null_val. Folded projections such as
-			//     SUM(COALESCE(r.x, 0)) or COALESCE(SUM(r.x), 0) would need 0 instead of NULL
-			//     here, but the classifier (OuterJoinAggregateNeedsRecompute) sends those
-			//     shapes to GROUP_RECOMPUTE, so this branch never sees them.
-			// New groups insert the delta value when matched and null_val otherwise.
+			// mc_new > 0: normal update. Unmatched before and after: keep v.col, whose CREATE-time value
+			// already holds folded NULL-padded results such as COUNT(r.x) = 0 (left_join.test, Fix E).
+			// Matched -> unmatched: the right-side data is gone, reset to null_val. New groups insert the
+			// delta value when matched and null_val otherwise.
 			string matched_update = BuildUpdatedAggregateColumn(col);
 			string matched_insert = "d." + col;
 			auto sum_count = sum_null_count_cols.find(col);
@@ -2418,30 +2265,14 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			    "CASE WHEN d." + match_count_col + " > 0 THEN " + matched_insert + " ELSE " + null_val + " END";
 		}
 	}
-	// Delete empty groups — a group is empty iff its row count is 0. We can only detect
-	// this when the MV has a COUNT-type aggregate (either an explicit COUNT(*) / COUNT(x),
-	// or a hidden count from AVG/STDDEV decomposition). For MVs with only SUM-style
-	// aggregates, `SUM=0` does NOT mean the group is empty — e.g.
-	//   SUM(CASE WHEN C_BALANCE < 0 THEN C_YTD_PAYMENT ELSE 0 END)
-	// legitimately returns 0 for every row when C_YTD_PAYMENT is always 0. Skip the
-	// cleanup in that case to avoid deleting valid rows.
-	// Also skip when insert_only (groups can't reach zero from inserts alone).
-	//
-	// LEFT JOIN views (openivm_match_count present): a preserved-side row with no match legitimately has
-	// inner-side COUNT = 0 and would look "empty", so inner-side counts alone cannot decide emptiness;
-	// skipping these views would leave genuinely emptied groups behind as zeroed rows. The discriminator
-	// is the OUTPUT-row count: a NULL-padded group still has count_star >= 1, whereas a group with no
-	// preserved-side rows left has count_star = 0. Since the predicate ANDs every count column, the
-	// NULL-padded case is preserved as long as count_star is among them -- so LEFT JOIN views are
-	// included when a count_star-type column anchors the predicate, and skipped otherwise.
-	// This relies on count_star actually counting NULL-padded output rows, which requires the
-	// secondary delta to emit the reappearance row at EVERY level including a single LEFT JOIN.
+	// Delete empty groups: those whose counts (COUNT(*), COUNT(x), or hidden AVG/STDDEV counts) are
+	// all 0. Without a count, SUM = 0 does not mean empty. Inserts alone never empty a group.
+	// In LEFT JOIN views an unmatched preserved row has inner counts of 0, so cleanup needs a
+	// count_star anchor: it counts NULL-padded output rows (the secondary delta re-emits them at
+	// every level), so it is 0 only when no preserved-side rows remain.
 	vector<string> count_cols;
 	string count_star_anchor;
 	if (!insert_only) {
-		// Find COUNT-type columns. aggregate_types is parallel to the user-facing aggregate
-		// list; col_agg_type maps column name -> aggregate function. Also consider hidden
-		// openivm_count_<N> columns from AVG/STDDEV decomposition.
 		for (auto &entry : col_agg_type) {
 			if (entry.second == "count" || entry.second == "count_star") {
 				count_cols.push_back(entry.first);
@@ -2529,10 +2360,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	}
 	upsert_query += repair;
 	if (insert_only && options.cascade_delta_specs && options.inline_cascade_delta) {
-		// The inline companion emitted by refresh_sql.cpp is a compact aggregate-delta
-		// encoding (-1 NULL marker + positive delta). That is enough for downstream SUM/COUNT,
-		// but not for arbitrary downstream consumers and MIN/MAX. Keep the fast MERGE for this
-		// MV, then replace the delta view with a true -old/+new affected-group multiset.
+		// The inline companion from refresh_sql.cpp (-1 NULL marker + positive delta) suits downstream
+		// SUM/COUNT only. Keep the fast MERGE, then publish a true -old/+new affected-group multiset.
 		string marker_predicate = string(openivm::MULTIPLICITY_COL) + " < 0";
 		for (auto &column : aggregates) {
 			marker_predicate += " AND " + column + " IS NULL";
@@ -2599,28 +2428,19 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 		}
 	}
 
-	// Any non-summable column (VARCHAR literal, CASE result, LIST) forces a full
-	// MV recompute — the `sum(case mult=false then -<col> else <col> end)` path
-	// can't type-check negation or list-zip element-wise for these types.
-	// SIMPLE_AGGREGATE has no GROUP BY, so recompute the whole MV.
+	// A non-summable column (VARCHAR literal, CASE result, LIST) cannot take signed delta sums; without
+	// GROUP BY, recompute the whole MV.
 	bool has_non_summable_col = false;
 	for (size_t i = 0; i < column_names.size() && i < column_types.size(); i++) {
-		if (column_names[i] == string(openivm::MULTIPLICITY_COL) || column_names[i] == string(openivm::TIMESTAMP_COL)) {
-			continue;
-		}
-		if (derived_columns.count(column_names[i])) {
-			continue;
-		}
-		if (!column_types[i].IsNumeric()) {
+		auto &name = column_names[i];
+		if (name != string(openivm::MULTIPLICITY_COL) && name != string(openivm::TIMESTAMP_COL) &&
+		    !derived_columns.count(name) && !column_types[i].IsNumeric()) {
 			has_non_summable_col = true;
 			break;
 		}
 	}
-
 	if (has_minmax || has_non_summable_col) {
-		string delete_query = "DELETE FROM " + data_table + ";\n";
-		string insert_query = "INSERT INTO " + data_table + " " + view_query_sql + ";\n";
-		return delete_query + insert_query;
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + " " + view_query_sql + ";\n";
 	}
 
 	string delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
@@ -2658,18 +2478,14 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 		first = false;
 		// Z-set bag-aware sum: weight w∈ℤ scales the column value before SUM.
 		cte += "SUM(" + mul + " * " + column + ") AS " + delta_column;
+		string updated = "COALESCE(" + column + ", 0) + COALESCE((SELECT " + delta_column + " FROM openivm_delta), 0)";
 		auto sum_count = sum_null_count_cols.find(column);
-		if (sum_count == sum_null_count_cols.end()) {
-			update_set += column + " = COALESCE(" + column + ", 0) + COALESCE((SELECT " + delta_column +
-			              " FROM openivm_delta), 0)";
-		} else {
-			string count_col = sum_count->second;
-			string updated_sum =
-			    "COALESCE(" + column + ", 0) + COALESCE((SELECT " + delta_column + " FROM openivm_delta), 0)";
-			string updated_count =
-			    "COALESCE(" + count_col + ", 0) + COALESCE((SELECT d_" + count_col + " FROM openivm_delta), 0)";
-			update_set += column + " = " + BuildNullableSum(updated_sum, updated_count);
+		if (sum_count != sum_null_count_cols.end()) {
+			auto &count_col = sum_count->second;
+			updated = BuildNullableSum(updated, "COALESCE(" + count_col + ", 0) + COALESCE((SELECT d_" + count_col +
+			                                        " FROM openivm_delta), 0)");
 		}
+		update_set += column + " = " + updated;
 	}
 	cte += "\n  FROM " + delta_view + ts_where + "\n)\n";
 
@@ -2700,19 +2516,15 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 			continue;
 		}
 		string count_col = d_count[alias];
-
+		string formula;
 		if (d_sum_sq.count(alias)) {
-			// STDDEV/VARIANCE: recompute from sum, sum_sq, count
-			string sum_sq_col = d_sum_sq.at(alias);
 			bool is_pop = decomp.is_population.count(alias) && decomp.is_population.at(alias);
 			bool do_sqrt = decomp.needs_sqrt.count(alias) && decomp.needs_sqrt.at(alias);
-			string formula = BuildGuardedVarianceFormula(sum_col, sum_sq_col, count_col, is_pop, do_sqrt);
-			result += "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias) + " = " + formula + ";\n";
+			formula = BuildGuardedVarianceFormula(sum_col, d_sum_sq.at(alias), count_col, is_pop, do_sqrt);
 		} else {
-			// AVG: recompute from sum/count
-			result += "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias) + " = " +
-			          BuildAvgFormula(sum_col, count_col) + ";\n";
+			formula = BuildAvgFormula(sum_col, count_col);
 		}
+		result += "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias) + " = " + formula + ";\n";
 	}
 	if (!derived_columns.empty()) {
 		vector<string> assignments;
@@ -2757,9 +2569,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	string delete_candidate_columns = SqlUtils::JoinQualifiedAliasedColumns(data_columns, "v");
 
 	if (insert_only) {
-		// Insert-only fast path: append projected delta rows directly. Do not run the signed net
-		// consolidation/delete path here; byte-identical duplicates are distinct bag entries and
-		// must be appended once per positive multiplicity.
+		// Append each delta row once per positive multiplicity; duplicates are distinct bag entries.
 		string mul_filter = delta_ts_filter.empty() ? "WHERE " + mul + " > 0" : ts_where + " AND " + mul + " > 0";
 		string rows = "SELECT " + select_columns + "\nFROM " + delta_view + "\nCROSS JOIN generate_series(1, " + mul +
 		              "::BIGINT)\n" + mul_filter;
@@ -2830,9 +2640,7 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 	                    "identity filters)\n",
 	                    data_table.c_str(), identity_filters.size());
 
-	// Consolidate deltas into net changes per distinct tuple (1 pass over delta_view).
-	// _net > 0 = net insertions, _net < 0 = net deletions. With integer weights this is
-	// just SUM(weight) — no CASE round-trip needed.
+	// Net change per distinct tuple in one pass: _net > 0 inserts, _net < 0 deletes.
 	string cte_body = "SELECT " + StringUtil::Join(net_columns, ", ") + ",\n    SUM(" + mul + ") AS _net\n  FROM " +
 	                  delta_view + ts_where + "\n  GROUP BY " + StringUtil::Join(group_keys, ", ") + "\n  HAVING SUM(" +
 	                  mul + ") != 0";
@@ -2843,9 +2651,8 @@ string CompileProjectionDelta(const string &data_table, const string &delta_view
 		cte_body = "SELECT * FROM " + net_table;
 	}
 
-	// DELETE: remove exactly |_net| copies per tuple using rowid + ROW_NUMBER. Join
-	// negative net tuples to the MV first so duplicate ranking only touches affected
-	// candidates, not the whole materialized view.
+	// DELETE exactly |_net| copies per tuple by rowid + ROW_NUMBER, ranking only the MV rows that
+	// match a negative net tuple.
 	string matches = "  SELECT v.rowid, " + delete_candidate_columns + ", d._net" + identity_columns + "\n  FROM " +
 	                 data_table + " v JOIN openivm_delete_net d ON " + StringUtil::Join(match_keys, " AND ");
 	string candidates = identity_filters.empty()
@@ -2898,18 +2705,16 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
 	string delta_table = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	string old_temp_table = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 	string new_temp_table = SqlUtils::QuoteIdentifier(string("openivm_new_") + view_name);
-
-	string sql;
-	sql += "CREATE OR REPLACE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
+	string sql =
+	    "CREATE OR REPLACE TEMP TABLE " + old_temp_table + " AS\nSELECT * FROM " + data_table + " openivm_old;\n\n";
 	sql += "CREATE OR REPLACE TEMP TABLE " + new_temp_table + " AS\nSELECT * FROM (" + view_query_sql +
 	       ") openivm_recompute;\n\n";
 	sql += SqlUtils::BuildFullRecomputeSQL(data_table, "SELECT * FROM " + new_temp_table, unique_keys, recompute_temp,
 	                                       columns, column_types);
 	sql += "\n" + BuildSignedMultisetDeltaInsertSQL(delta_table, old_temp_table, new_temp_table);
-	sql += "DROP TABLE IF EXISTS " + old_temp_table + ";\n";
-	sql += "DROP TABLE IF EXISTS " + new_temp_table + ";\n";
-	OPENIVM_DEBUG_PRINT("[CompileFullRecompute] unscopable recompute for '%s' — emitting signed "
-	                    "whole-view cascade delta\n",
+	sql += "DROP TABLE IF EXISTS " + old_temp_table + ";\nDROP TABLE IF EXISTS " + new_temp_table + ";\n";
+	OPENIVM_DEBUG_PRINT("[CompileFullRecompute] unscopable recompute for '%s' — emitting signed whole-view cascade "
+	                    "delta\n",
 	                    view_name.c_str());
 	return sql;
 }
@@ -2925,9 +2730,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	D_ASSERT(!output.render_query ||
 	         (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS && !emit_cascade_delta));
 
-	// No GROUP BY columns or no source deltas registered → can't scope; fall back to full.
-	// A cascade delta was still requested, so emit the whole-view signed delta rather than
-	// silently producing a program with no `openivm_delta_<view>` rows.
+	// Without GROUP BY columns or source deltas nothing scopes the recompute; a full recompute still
+	// emits any requested cascade delta.
 	if (group_columns.empty() || delta_table_specs.empty()) {
 		return CompileFullRecompute(view_name, view_query_sql, catalog_prefix, emit_cascade_delta);
 	}
@@ -2951,20 +2755,17 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	string recompute_query = view_query_sql;
 	if (affected_query_sql.empty() && affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	    ShouldUseCurrentDiffGroupRecompute(view_query_sql, delta_table_specs)) {
-		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected "
-		                    "keys for large affected query\n");
+		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys for large affected query\n");
 		return current_diff();
 	}
 	if (affected_mode == GroupRecomputeAffectedMode::CURRENT_DIFF) {
-		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected "
-		                    "keys from model metadata\n");
+		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys from model metadata\n");
 		return current_diff();
 	}
 	string affected_view_query_sql = affected_query_sql.empty() ? view_query_sql : affected_query_sql;
 	if (affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER &&
 	    !TryBuildGroupRecomputeAffectedQuery(view_query_sql, affected_view_query_sql)) {
-		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected "
-		                    "keys; aggregate filter relaxation "
+		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys; aggregate filter relaxation "
 		                    "was ambiguous\n");
 		return current_diff();
 	}
@@ -3149,11 +2950,8 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		}
 	}
 
-	// EXISTS-based, NULL-safe match (IS NOT DISTINCT FROM). The affected-keys subquery is shared by
-	// DELETE and INSERT, so materialize it once per refresh instead of recomputing the same delta-
-	// scoped view query twice.
-	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] %zu group cols, %zu source "
-	                    "deltas, cascade delta: %s\n",
+	// DELETE and INSERT share the affected keys, materialized once and matched NULL-safely.
+	OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] %zu group cols, %zu source deltas, cascade delta: %s\n",
 	                    group_columns.size(), delta_table_specs.size(), emit_cascade_delta ? "enabled" : "disabled");
 	if (!emit_cascade_delta) {
 		if (output.render_query) {
