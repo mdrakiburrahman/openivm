@@ -280,12 +280,15 @@ CREATE TABLE dl.window_compact_src (
 
 statement ok
 INSERT INTO dl.window_compact_src VALUES
+    (0, 'A', 1, 99, 99),
     (1, 'A', 10, 20, 100),
     (1, 'A', 9, 21, 101),
     (2, 'A', 8, 19, 102),
     (3, 'A', 11, 23, 103),
     (1, 'B', 30, 40, 200),
-    (2, 'B', 29, 39, 201);
+    (2, 'B', 29, 39, 201),
+    (1, 'C', 41, 46, 300),
+    (1, NULL, 11, 21, 400);
 
 statement ok
 CREATE MATERIALIZED VIEW dl.mv_window_compact AS
@@ -298,7 +301,8 @@ WITH cumulative AS (
         payload,
         min(low_value) OVER w AS running_low,
         max(high_value) OVER w AS running_high
-    FROM dl.window_compact_src
+    FROM dl.window_compact_src AS market
+    WHERE market.event_day > 0
     WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
 ), flagged AS (
     SELECT
@@ -339,7 +343,8 @@ DELETE FROM dl.window_compact_src WHERE symbol = 'A' AND event_day = 4;
 statement ok
 INSERT INTO dl.window_compact_src VALUES
     (4, 'A', 6, 26, 106),
-    (2, 'B', 28, 41, 202);
+    (2, 'B', 28, 41, 202),
+    (2, NULL, 10, 22, 401);
 
 statement ok
 UPDATE dl.window_compact_src SET low_value = 7, payload = 112
@@ -353,7 +358,8 @@ statement ok
 PRAGMA refresh('mv_window_compact');
 
 query I
-SELECT contains(content, 'openivm_window_changed___openivm_mv_646c_6d61696e_6d765f77696e646f775f636f6d70616374_')::INT
+SELECT (contains(content, 'openivm_window_changed___openivm_mv_646c_6d61696e_6d765f77696e646f775f636f6d70616374_')
+    AND contains(content, 'openivm_window_source_keys'))::INT
 FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f77696e646f775f636f6d70616374_.sql');
 ----
 1
@@ -365,6 +371,7 @@ WITH expected AS (
                min(low_value) OVER w AS running_low,
                max(high_value) OVER w AS running_high
         FROM dl.window_compact_src
+        WHERE event_day > 0
         WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
     ), flagged AS (
         SELECT *,
@@ -393,6 +400,7 @@ WITH expected AS (
                min(low_value) OVER w AS running_low,
                max(high_value) OVER w AS running_high
         FROM dl.window_compact_src
+        WHERE event_day > 0
         WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
     ), flagged AS (
         SELECT *,
@@ -439,6 +447,7 @@ WITH expected AS (
                min(low_value) OVER w AS running_low,
                max(high_value) OVER w AS running_high
         FROM dl.window_compact_src
+        WHERE event_day > 0
         WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
     ), flagged AS (
         SELECT *,
@@ -467,6 +476,7 @@ WITH expected AS (
                min(low_value) OVER w AS running_low,
                max(high_value) OVER w AS running_high
         FROM dl.window_compact_src
+        WHERE event_day > 0
         WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
     ), flagged AS (
         SELECT *,
