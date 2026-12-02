@@ -1,0 +1,248 @@
+# name: test/sql/issue_202_distinct_signed_zero.test
+# description: Issue #202 - SELECT DISTINCT over floating columns refreshes the stored sign of a zero key
+# group: [sql]
+
+# The stored sign changes once every row of the old sign is gone. EXCEPT ALL cannot see -0.0 vs +0.0, so every
+# refresh also compares signbit() per row against the base query. Each zero key holds a single sign before every
+# check, so the base query's representative is deterministic.
+
+require openivm
+
+statement ok
+SET openivm_disable_daemon=true;
+
+statement ok
+CREATE TABLE sz202(id INT, g INT, k DOUBLE);
+
+statement ok
+INSERT INTO sz202 VALUES (1,1,'-0.0'),(2,1,'-0.0'),(3,1,1.0),(4,2,0.0),(5,2,NULL),(6,3,'-0.0'),(7,4,2.5);
+
+statement ok
+CREATE MATERIALIZED VIEW sz202_double AS SELECT DISTINCT k FROM sz202 WHERE g IN (1, 4);
+
+statement ok
+CREATE VIEW sz202_double_expected AS SELECT DISTINCT k FROM sz202 WHERE g IN (1, 4);
+
+statement ok
+CREATE VIEW sz202_double_signs AS SELECT k, signbit(k) s FROM sz202_double;
+
+statement ok
+CREATE VIEW sz202_double_expected_signs AS SELECT k, signbit(k) s FROM sz202_double_expected;
+
+statement ok
+CREATE MATERIALIZED VIEW sz202_float AS SELECT DISTINCT g, k::FLOAT f FROM sz202;
+
+statement ok
+CREATE VIEW sz202_float_expected AS SELECT DISTINCT g, k::FLOAT f FROM sz202;
+
+statement ok
+CREATE VIEW sz202_float_signs AS SELECT g, f, signbit(f) s FROM sz202_float;
+
+statement ok
+CREATE VIEW sz202_float_expected_signs AS SELECT g, f, signbit(f) s FROM sz202_float_expected;
+
+statement ok
+CREATE MATERIALIZED VIEW sz202_multi AS SELECT DISTINCT g, k FROM sz202;
+
+statement ok
+CREATE VIEW sz202_multi_expected AS SELECT DISTINCT g, k FROM sz202;
+
+statement ok
+CREATE VIEW sz202_multi_signs AS SELECT g, k, signbit(k) s FROM sz202_multi;
+
+statement ok
+CREATE VIEW sz202_multi_expected_signs AS SELECT g, k, signbit(k) s FROM sz202_multi_expected;
+
+statement ok
+CREATE MATERIALIZED VIEW sz202_two AS SELECT DISTINCT k, k::FLOAT f, g FROM sz202 WHERE g <> 4;
+
+statement ok
+CREATE VIEW sz202_two_expected AS SELECT DISTINCT k, k::FLOAT f, g FROM sz202 WHERE g <> 4;
+
+statement ok
+CREATE VIEW sz202_two_signs AS SELECT k, f, g, signbit(k) s, signbit(f) t FROM sz202_two;
+
+statement ok
+CREATE VIEW sz202_two_expected_signs AS SELECT k, f, g, signbit(k) s, signbit(f) t FROM sz202_two_expected;
+
+foreach variant double float multi two
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='sz202_${variant}';
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant} EXCEPT ALL SELECT * FROM sz202_${variant}_expected) UNION ALL (SELECT * FROM sz202_${variant}_expected EXCEPT ALL SELECT * FROM sz202_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant}_signs EXCEPT ALL SELECT * FROM sz202_${variant}_expected_signs) UNION ALL (SELECT * FROM sz202_${variant}_expected_signs EXCEPT ALL SELECT * FROM sz202_${variant}_signs));
+----
+0
+
+endloop
+
+# Round 1 (the issue's repro plus batched conflicting DML): g=1 flips -0.0 -> +0.0, g=2 flips
+# +0.0 -> -0.0, a transient +0.0 row is inserted, updated and deleted, and a NULL becomes -0.0.
+statement ok
+DELETE FROM sz202 WHERE id IN (1, 2);
+
+statement ok
+INSERT INTO sz202 VALUES (8,1,0.0),(9,2,'-0.0'),(10,3,0.0);
+
+statement ok
+DELETE FROM sz202 WHERE id = 4;
+
+statement ok
+UPDATE sz202 SET g = 2 WHERE id = 10;
+
+statement ok
+DELETE FROM sz202 WHERE id = 10;
+
+statement ok
+UPDATE sz202 SET k = '-0.0' WHERE id = 5;
+
+statement ok
+INSERT INTO sz202 VALUES (11,4,NULL);
+
+foreach variant double float multi two
+
+statement ok
+PRAGMA refresh('sz202_${variant}');
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='sz202_${variant}';
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant} EXCEPT ALL SELECT * FROM sz202_${variant}_expected) UNION ALL (SELECT * FROM sz202_${variant}_expected EXCEPT ALL SELECT * FROM sz202_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant}_signs EXCEPT ALL SELECT * FROM sz202_${variant}_expected_signs) UNION ALL (SELECT * FROM sz202_${variant}_expected_signs EXCEPT ALL SELECT * FROM sz202_${variant}_signs));
+----
+0
+
+endloop
+
+query II
+SELECT g, signbit(k) FROM sz202_multi WHERE k = 0 ORDER BY g;
+----
+1	false
+2	true
+3	true
+
+# Round 2: flip every key back (g=1 -> -0.0, g=2 and g=3 -> +0.0), with an UPDATE moving a zero row
+# between keys and inserted rows deleted in the same batch.
+statement ok
+INSERT INTO sz202 VALUES (12,1,'-0.0'),(13,3,0.0),(14,3,0.0),(15,1,0.0);
+
+statement ok
+DELETE FROM sz202 WHERE id IN (8, 15);
+
+statement ok
+DELETE FROM sz202 WHERE id IN (5, 9);
+
+statement ok
+DELETE FROM sz202 WHERE id = 6;
+
+statement ok
+UPDATE sz202 SET g = 2 WHERE id = 13;
+
+statement ok
+UPDATE sz202 SET k = 3.5 WHERE id = 11;
+
+foreach variant double float multi two
+
+statement ok
+PRAGMA refresh('sz202_${variant}');
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='sz202_${variant}';
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant} EXCEPT ALL SELECT * FROM sz202_${variant}_expected) UNION ALL (SELECT * FROM sz202_${variant}_expected EXCEPT ALL SELECT * FROM sz202_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant}_signs EXCEPT ALL SELECT * FROM sz202_${variant}_expected_signs) UNION ALL (SELECT * FROM sz202_${variant}_expected_signs EXCEPT ALL SELECT * FROM sz202_${variant}_signs));
+----
+0
+
+endloop
+
+query II
+SELECT g, signbit(k) FROM sz202_multi WHERE k = 0 ORDER BY g;
+----
+1	true
+2	false
+3	false
+
+# Round 3: every zero row disappears and comes back with the opposite sign in one batch, alongside a
+# NULL key and a transient non-zero key.
+statement ok
+DELETE FROM sz202 WHERE k = 0;
+
+statement ok
+INSERT INTO sz202 VALUES (16,1,0.0),(17,2,'-0.0'),(18,3,'-0.0'),(19,2,NULL),(20,4,7.0);
+
+statement ok
+DELETE FROM sz202 WHERE id = 20;
+
+foreach variant double float multi two
+
+statement ok
+PRAGMA refresh('sz202_${variant}');
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='sz202_${variant}';
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant} EXCEPT ALL SELECT * FROM sz202_${variant}_expected) UNION ALL (SELECT * FROM sz202_${variant}_expected EXCEPT ALL SELECT * FROM sz202_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant}_signs EXCEPT ALL SELECT * FROM sz202_${variant}_expected_signs) UNION ALL (SELECT * FROM sz202_${variant}_expected_signs EXCEPT ALL SELECT * FROM sz202_${variant}_signs));
+----
+0
+
+endloop
+
+# Round 4: support for each stored sign is replaced row by row but never lost; the representatives stay.
+statement ok
+INSERT INTO sz202 VALUES (21,1,0.0),(22,2,'-0.0'),(23,3,'-0.0');
+
+statement ok
+DELETE FROM sz202 WHERE id IN (16, 17, 18);
+
+foreach variant double float multi two
+
+statement ok
+PRAGMA refresh('sz202_${variant}');
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name='sz202_${variant}';
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant} EXCEPT ALL SELECT * FROM sz202_${variant}_expected) UNION ALL (SELECT * FROM sz202_${variant}_expected EXCEPT ALL SELECT * FROM sz202_${variant}));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM sz202_${variant}_signs EXCEPT ALL SELECT * FROM sz202_${variant}_expected_signs) UNION ALL (SELECT * FROM sz202_${variant}_expected_signs EXCEPT ALL SELECT * FROM sz202_${variant}_signs));
+----
+0
+
+endloop

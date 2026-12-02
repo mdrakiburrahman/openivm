@@ -1954,9 +1954,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			break;
 		}
 	}
-	if (group_count_column.empty() &&
-	    std::find(column_names.begin(), column_names.end(), openivm::COUNT_STAR_COL) != column_names.end()) {
-		group_count_column = openivm::COUNT_STAR_COL;
+	// A rewritten DISTINCT anchors its rows with its own COUNT(*).
+	for (auto count_column : {openivm::COUNT_STAR_COL, openivm::DISTINCT_COUNT_COL}) {
+		if (group_count_column.empty() &&
+		    std::find(column_names.begin(), column_names.end(), count_column) != column_names.end()) {
+			group_count_column = count_column;
+		}
 	}
 	auto group_sign_counts = DetectIndexedStateColumns(column_names, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
 	// Insertions only add support, so an insert-only refresh never flips a stored zero key.
