@@ -56,6 +56,10 @@ Loading the extension still creates the legacy, empty history, profile and depen
 tables in `main` of the default database, before any setting can apply. With a selected
 location they stay empty, and the metadata is written only to that location.
 
+Databases created before the manual RELY foreign-key declaration was removed may still contain
+`openivm_constraints_cache` and `openivm_source_generations`. OpenIVM leaves those legacy
+tables in place and ignores them during refresh.
+
 A materialized view cannot be created inside a remote (PostgreSQL) metadata catalog:
 CREATE fails with `remote OpenIVM metadata catalog`. Such a view would share its database
 with the metadata and bypass the refresh protocol below, which is not validated.
