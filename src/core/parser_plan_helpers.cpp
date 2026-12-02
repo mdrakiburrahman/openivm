@@ -567,9 +567,59 @@ static unique_ptr<Expression> BindTopKOrderIdentity(ClientContext &context, Bind
 	return BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR);
 }
 
-bool HasObservableTopKOrder(ClientContext &context, Binder &binder, LogicalOperator &plan) {
+using TopKCTEDefinitions = unordered_map<TableIndex, const LogicalOperator *>;
+
+// Replaying the old bag cannot recover input order before the cutoff's own ORDER BY.
+static bool TopKInputObservesRowOrder(const LogicalOperator &node, bool reject_windows,
+                                      const TopKCTEDefinitions *ctes = nullptr) {
+	if (ctes && node.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		auto definition = ctes->find(node.Cast<LogicalCTERef>().cte_index);
+		return definition != ctes->end() && TopKInputObservesRowOrder(*definition->second, reject_windows, ctes);
+	}
+	if (node.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+	    std::any_of(node.expressions.begin(), node.expressions.end(), [](const unique_ptr<Expression> &expression) {
+		    return expression->Cast<BoundAggregateExpression>().Function().GetOrderDependent() ==
+		           AggregateOrderDependent::ORDER_DEPENDENT;
+	    })) {
+		return true;
+	}
+	if (node.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		if (reject_windows) {
+			return true;
+		}
+		for (auto &expression : node.expressions) {
+			auto &window = expression->Cast<BoundWindowExpression>();
+			if (window.OrderBy().empty() && window.ArgOrders().empty()) {
+				switch (window.GetExpressionType()) {
+				case ExpressionType::WINDOW_ROW_NUMBER:
+				case ExpressionType::WINDOW_NTILE:
+				case ExpressionType::WINDOW_FIRST_VALUE:
+				case ExpressionType::WINDOW_LAST_VALUE:
+				case ExpressionType::WINDOW_NTH_VALUE:
+				case ExpressionType::WINDOW_LEAD:
+				case ExpressionType::WINDOW_LAG:
+					return true;
+				default:
+					break;
+				}
+			}
+		}
+	}
+	return std::any_of(node.children.begin(), node.children.end(), [&](const unique_ptr<LogicalOperator> &child) {
+		return TopKInputObservesRowOrder(*child, reject_windows, ctes);
+	});
+}
+
+static bool HasObservableTopKOrder(ClientContext &context, Binder &binder, LogicalOperator &plan,
+                                   TopKCTEDefinitions &ctes) {
+	if (plan.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		ctes.emplace(plan.Cast<LogicalMaterializedCTE>().table_index, plan.children[0].get());
+	}
 	vector<BoundOrderByNode> *orders = nullptr;
 	if (auto *input = TopKOrderingInput(plan, orders)) {
+		if (TopKInputObservesRowOrder(*input, /*reject_windows=*/false, &ctes)) {
+			return false;
+		}
 		input->ResolveOperatorTypes();
 		auto bindings = input->GetColumnBindings();
 		auto collation = Settings::Get<DefaultCollationSetting>(context);
@@ -582,7 +632,12 @@ bool HasObservableTopKOrder(ClientContext &context, Binder &binder, LogicalOpera
 		}
 	}
 	return std::all_of(plan.children.begin(), plan.children.end(),
-	                   [&](auto &child) { return HasObservableTopKOrder(context, binder, *child); });
+	                   [&](auto &child) { return HasObservableTopKOrder(context, binder, *child, ctes); });
+}
+
+bool HasObservableTopKOrder(ClientContext &context, Binder &binder, LogicalOperator &plan) {
+	TopKCTEDefinitions ctes;
+	return HasObservableTopKOrder(context, binder, plan, ctes);
 }
 
 bool TotalizeTopKOrder(LogicalOperator &selection, ClientContext *context, Binder *binder) {
@@ -4873,14 +4928,6 @@ unique_ptr<Expression> ExpressOutputOverWindowInput(LogicalOperator &root, idx_t
 	return expr;
 }
 
-// Rebuilding a pre-delta bag does not reconstruct the source's row order. A window below the
-// cutoff can observe that order before the top-k's tie-breakers are applied.
-static bool ContainsWindowBeforeTopK(const LogicalOperator &node) {
-	return node.type == LogicalOperatorType::LOGICAL_WINDOW ||
-	       std::any_of(node.children.begin(), node.children.end(),
-	                   [](const unique_ptr<LogicalOperator> &child) { return ContainsWindowBeforeTopK(*child); });
-}
-
 // Projections, filters, UNION ALL and inner joins propagate exact row deltas down to a nested top-k, whose
 // maintained difference is an exact row delta whatever its own input computes.
 static bool IsRowDeltaWindowInput(const LogicalOperator &node, bool &found_top_k) {
@@ -4888,7 +4935,7 @@ static bool IsRowDeltaWindowInput(const LogicalOperator &node, bool &found_top_k
 	case LogicalOperatorType::LOGICAL_TOP_N:
 	case LogicalOperatorType::LOGICAL_LIMIT:
 		found_top_k = true;
-		return !ContainsWindowBeforeTopK(*node.children[0]);
+		return !TopKInputObservesRowOrder(*node.children[0], /*reject_windows=*/true);
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 	case LogicalOperatorType::LOGICAL_FILTER:
 		if (!AllRowLocalDeterministic(node.expressions)) {

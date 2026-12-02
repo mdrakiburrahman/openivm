@@ -760,7 +760,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (target_is_native && active_facts.target_dialect == SqlDialect::DUCKDB &&
 		    (needs_group_key_collation || view_query_type == RefreshType::WINDOW_PARTITION ||
 		     (view_query_type == RefreshType::SIMPLE_PROJECTION &&
-		      Settings::Get<DefaultCollationSetting>(context).empty()))) {
+		      !SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation)))) {
 			const auto &entry = Catalog::GetEntry<TableCatalogEntry>(
 			    planning_context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
 			                                    Identifier(data_table_bare)));
@@ -2240,6 +2240,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	} else {
 		auto compute_delta_plan_start = profile_now();
 		auto plan = plan_compute_delta("");
+		if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && inner_facts_slot.UsesStoredResultDelta()) {
+			// These are complete scalar result rows. Additive upsert can lose precision subtracting old state.
+			upsert_query = CompileProjectionDelta(data_table, delta_view_name, column_names, column_types,
+			                                      delta_ts_filter, false, nullptr, row_identity, true);
+		}
 		auto &con_ctx = planning_context;
 		add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
 		string raw_refresh_sql;
@@ -2529,7 +2534,24 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		string signed_publication_rows;
 		string signed_publication_filter;
 		if (!retained_publication_scope.signed_rows.empty() && !global_publication && !publication_has_filter) {
-			signed_publication_rows = std::move(retained_publication_scope.signed_rows);
+			vector<string> window_columns;
+			for (auto &column : column_names) {
+				if (!IncrementalTableNames::IsInternalColumn(column)) {
+					window_columns.push_back(column);
+				}
+			}
+			if (publication_columns.size() == window_columns.size() + 1 &&
+			    publication_columns.back() == openivm::PUBLISHED_ORDINAL_COL) {
+				signed_publication_rows = std::move(retained_publication_scope.signed_rows);
+				if (!std::equal(window_columns.begin(), window_columns.end(), publication_columns.begin())) {
+					// Replacement preserves publication columns positionally for existing consumers.
+					vector<string> aliases(publication_columns.begin(), publication_columns.end() - 1);
+					aliases.push_back(openivm::MULTIPLICITY_COL);
+					signed_publication_rows = "(SELECT * FROM " + signed_publication_rows + " openivm_window_signed(" +
+					                          SqlUtils::JoinQuotedColumns(aliases) + "))";
+					OPENIVM_DEBUG_PRINT("[PUBLISH] Mapping signed window rows to retained publication columns\n");
+				}
+			}
 		} else if (target_is_ducklake && active_facts.target_dialect == SqlDialect::DUCKDB && !global_publication &&
 		           dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && !source_has_left_join &&
 		           !source_has_full_outer && !refresh_plan.SkipsDeltaProduction() && !inline_mv_delta &&

@@ -1370,6 +1370,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	}
 	vector<string> replacement_delta_projection;
 	vector<string> retained_publication_columns;
+	vector<string> replacement_public_names;
 	string preserved_delta = SqlUtils::QuoteIdentifier("openivm_replace_delta_" + view_name);
 	string creation_timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
 	if (has_downstream_views) {
@@ -1446,6 +1447,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			    "Cannot change the visible schema of materialized view '%s' while dependent views exist", view_name);
 		}
 		if (new_visible != old_visible || old_public_names != old_visible) {
+			replacement_public_names = std::move(old_public_names);
 			auto record_publication = [&](const ColumnDefinition &column) {
 				retained_publication_columns.push_back(column.Name().GetIdentifierName());
 			};
@@ -2077,10 +2079,11 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// while refresh keeps reading the stored bytes directly.
 		auto restored_collations = target_is_ducklake ? DuckLakeCollatedOutputsSQL(visible_columns, visible_types) : "";
 		string public_aliases;
-		if (restore_public_window_names && !std::equal(original_output_names.begin(), original_output_names.end(),
-		                                               visible_columns.begin(), visible_columns.end() - 1)) {
-			// The stored LPTS keys use normalized names, while the public window exposes the original ones.
-			public_aliases = " (" + SqlUtils::JoinQuotedColumns(original_output_names) + ")";
+		const auto &public_names = restore_public_window_names ? original_output_names : replacement_public_names;
+		if (!public_names.empty() &&
+		    !std::equal(public_names.begin(), public_names.end(), visible_columns.begin(), visible_columns.end() - 1)) {
+			// Publication can retain normalized names when the replacement uses the original ones.
+			public_aliases = " (" + SqlUtils::JoinQuotedColumns(public_names) + ")";
 		}
 		ddl.push_back(string(staged_cross_catalog_replace ? "CREATE OR REPLACE VIEW " : "CREATE VIEW ") + qvn +
 		              public_aliases + " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ")" +

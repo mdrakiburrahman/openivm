@@ -2754,3 +2754,45 @@ SELECT (SELECT count(*) FROM (FROM "old_café" EXCEPT ALL FROM legacy_watermark_
 statement ok
 RESET default_collation;
 RESET openivm_cascade_refresh;
+
+# An explicit output collation survives when the view's creation default is
+# byte-wise and refresh runs from a NOCASE session.
+statement ok
+SET SESSION default_collation = '';
+CREATE TABLE projection_explicit_collation_src(id INT, s VARCHAR COLLATE NOCASE);
+INSERT INTO projection_explicit_collation_src VALUES (1, 'A'), (2, 'a'), (3, NULL);
+CREATE MATERIALIZED VIEW projection_explicit_collation_empty AS SELECT s FROM projection_explicit_collation_src;
+SET SESSION default_collation = 'binary';
+CREATE MATERIALIZED VIEW projection_explicit_collation_binary AS SELECT s FROM projection_explicit_collation_src;
+SET SESSION default_collation = 'nocase';
+DELETE FROM projection_explicit_collation_src WHERE id = 2;
+INSERT INTO projection_explicit_collation_src VALUES (4, 'x');
+UPDATE projection_explicit_collation_src SET s = 'y' WHERE id = 4;
+DELETE FROM projection_explicit_collation_src WHERE id = 4;
+
+foreach creation empty binary
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'projection_explicit_collation_{creation}';
+----
+2
+
+statement ok
+PRAGMA refresh('projection_explicit_collation_{creation}');
+
+query IIII
+SELECT (SELECT count(*) FROM (SELECT s FROM projection_explicit_collation_{creation}
+                              EXCEPT ALL SELECT s FROM projection_explicit_collation_src)),
+       (SELECT count(*) FROM (SELECT s FROM projection_explicit_collation_src
+                              EXCEPT ALL SELECT s FROM projection_explicit_collation_{creation})),
+       (SELECT count(*) FROM (SELECT hex(s) FROM projection_explicit_collation_{creation}
+                              EXCEPT ALL SELECT hex(s) FROM projection_explicit_collation_src)),
+       (SELECT count(*) FROM (SELECT hex(s) FROM projection_explicit_collation_src
+                              EXCEPT ALL SELECT hex(s) FROM projection_explicit_collation_{creation}));
+----
+0	0	0	0
+
+endloop
+
+statement ok
+RESET SESSION default_collation;

@@ -96,6 +96,7 @@ public:
 	explicit CompileFactsState(shared_ptr<CompileFacts> facts_p) : facts(std::move(facts_p)) {
 	}
 	shared_ptr<CompileFacts> facts;
+	bool uses_stored_result_delta = false;
 };
 
 } // namespace
@@ -127,6 +128,17 @@ CompileFacts CompileFactsContextSlot::Get(ClientContext &ctx) {
 		return CompileFacts::Default();
 	}
 	return *state->facts;
+}
+
+void CompileFactsContextSlot::MarkStoredResultDelta(ClientContext &ctx) {
+	if (auto state = ctx.registered_state->Get<CompileFactsState>(SLOT_KEY)) {
+		state->uses_stored_result_delta = true;
+	}
+}
+
+bool CompileFactsContextSlot::UsesStoredResultDelta() const {
+	auto state = ctx.registered_state->Get<CompileFactsState>(SLOT_KEY);
+	return state && state->uses_stored_result_delta;
 }
 
 //------------------------------------------------------------------------------

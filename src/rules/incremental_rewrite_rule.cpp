@@ -56,10 +56,9 @@ static void AddInsertNode(ClientContext &context, Binder &binder, unique_ptr<Log
 	plan = std::move(insert_node);
 }
 
-// An old selection without identity tie-breakers cannot reconstruct its previous winner
-// from the source bag. Its own backing rows still contain the exact previous result.
-static unique_ptr<LogicalOperator> DiffStoredProjection(ClientContext &context, Binder &binder, const string &query,
-                                                        const string &data_table) {
+// When the source bag cannot recover the old selection, use the actual previous result.
+static unique_ptr<LogicalOperator> DiffStoredResult(ClientContext &context, Binder &binder, const string &query,
+                                                    const string &data_table) {
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery("SELECT *, 1::INTEGER FROM (" + SqlUtils::StripTrailingSemicolon(query) +
 	                  ") openivm_topk_current UNION ALL SELECT *, -1::INTEGER FROM " + data_table);
@@ -158,13 +157,16 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	metadata.UseView(RefreshMetadata::PlanningView(input.context, view));
 	if (!window_partition_keys &&
 	    openivm::CompileFactsContextSlot::Get(input.context).target_dialect == SqlDialect::DUCKDB &&
-	    !HasObservableTopKOrder(input.context, *planner.binder, *planner.plan) &&
-	    metadata.GetViewType(view) == RefreshType::SIMPLE_PROJECTION) {
-		auto data_table = SqlUtils::FullName(view_catalog, view_schema, IncrementalTableNames::DataTableName(view));
-		plan = DiffStoredProjection(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
-		AddInsertNode(input.context, input.optimizer.binder, plan, view, view_catalog, view_schema);
-		OPENIVM_DEBUG_PRINT("[IVM Rewrite] Top-k without identity order uses signed result diff\n");
-		return;
+	    !HasObservableTopKOrder(input.context, *planner.binder, *planner.plan)) {
+		auto type = metadata.GetViewType(view);
+		if (type == RefreshType::SIMPLE_PROJECTION || type == RefreshType::SIMPLE_AGGREGATE) {
+			auto data_table = SqlUtils::FullName(view_catalog, view_schema, IncrementalTableNames::DataTableName(view));
+			plan = DiffStoredResult(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
+			AddInsertNode(input.context, input.optimizer.binder, plan, view, view_catalog, view_schema);
+			openivm::CompileFactsContextSlot::MarkStoredResultDelta(input.context);
+			OPENIVM_DEBUG_PRINT("[IVM Rewrite] Top-k input without a proven order uses a signed result diff\n");
+			return;
+		}
 	}
 	auto derived_outputs = metadata.GetDerivedAggregateOutputs(view);
 	if (derived_outputs.complete && !derived_outputs.outputs.empty()) {

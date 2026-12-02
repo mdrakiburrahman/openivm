@@ -1377,3 +1377,147 @@ WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_legacy_zero_mv');
 ----
 true
+
+# The limit's sort cannot restore row numbers assigned before the sort.
+statement ok
+SET threads = 1;
+CREATE TABLE topk_unordered_number_src(g INT);
+INSERT INTO topk_unordered_number_src VALUES (1), (2);
+CREATE VIEW topk_unordered_number_expected AS
+SELECT g FROM (SELECT g, row_number() OVER () AS rn FROM topk_unordered_number_src ORDER BY rn LIMIT 1) q
+WHERE g IS NOT NULL;
+CREATE MATERIALIZED VIEW topk_unordered_number_mv AS SELECT * FROM topk_unordered_number_expected;
+
+query II
+SELECT type, (SELECT g FROM topk_unordered_number_mv)
+FROM openivm_views WHERE view_sql_name = 'topk_unordered_number_mv';
+----
+2	1
+
+statement ok
+DELETE FROM topk_unordered_number_src WHERE g = 1;
+INSERT INTO topk_unordered_number_src VALUES (21), (NULL);
+UPDATE topk_unordered_number_src SET g = 22 WHERE g = 21;
+DELETE FROM topk_unordered_number_src WHERE g = 22;
+PRAGMA refresh('topk_unordered_number_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_unordered_number_mv EXCEPT ALL FROM topk_unordered_number_expected)),
+       (SELECT count(*) FROM (FROM topk_unordered_number_expected EXCEPT ALL FROM topk_unordered_number_mv));
+----
+0	0
+
+query I
+SELECT bool_or(contains(sql, 'topk_unordered_number_src') AND contains(sql, 'openivm_data_')
+               AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_unordered_number_src'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_unordered_number_mv');
+----
+true
+
+# ARG_MAX may choose a different tied row after reconstruction. Recheck a
+# persisted proof from before the pre-cutoff order check was added.
+statement ok
+CREATE TABLE topk_unordered_arg_src(g INT, v INT, score INT);
+INSERT INTO topk_unordered_arg_src VALUES (1, 1, 100), (1, 2, 100), (2, 9, 100);
+CREATE VIEW topk_unordered_arg_expected AS
+SELECT winner, row_number() OVER (PARTITION BY winner ORDER BY winner) AS rn
+FROM (SELECT arg_max(v, score) AS winner FROM topk_unordered_arg_src GROUP BY g ORDER BY g LIMIT 1) q;
+CREATE MATERIALIZED VIEW topk_unordered_arg_fresh AS SELECT * FROM topk_unordered_arg_expected;
+CREATE MATERIALIZED VIEW topk_unordered_arg_legacy AS SELECT * FROM topk_unordered_arg_expected;
+
+foreach setup fresh legacy
+
+query II
+SELECT type, (SELECT winner FROM topk_unordered_arg_{setup})
+FROM openivm_views WHERE view_sql_name = 'topk_unordered_arg_{setup}';
+----
+5	1
+
+endloop
+
+statement ok
+UPDATE openivm_views
+SET group_columns = 'winner=winner',
+    lineage_json = '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"delta","out":"winner","source":"","source_col":""}],"input_delta_proven":"true","proven_columns":["winner"]}]}'
+WHERE view_sql_name = 'topk_unordered_arg_legacy';
+DELETE FROM topk_unordered_arg_src WHERE g = 1 AND v = 1;
+INSERT INTO topk_unordered_arg_src VALUES (1, 10, 10), (NULL, NULL, 100);
+UPDATE topk_unordered_arg_src SET v = 11 WHERE g = 1 AND v = 10;
+DELETE FROM topk_unordered_arg_src WHERE g = 1 AND v = 11;
+
+foreach setup fresh legacy
+
+statement ok
+PRAGMA refresh('topk_unordered_arg_{setup}');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_unordered_arg_{setup} EXCEPT ALL FROM topk_unordered_arg_expected)),
+       (SELECT count(*) FROM (FROM topk_unordered_arg_expected EXCEPT ALL FROM topk_unordered_arg_{setup}));
+----
+0	0
+
+query II
+SELECT type, contains(lineage_json, '"all_partitions"')
+FROM openivm_views WHERE view_sql_name = 'topk_unordered_arg_{setup}';
+----
+5	true
+
+query I
+SELECT bool_or(sql LIKE 'CREATE TEMP TABLE %openivm_window_current_%')
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_unordered_arg_{setup}');
+----
+true
+
+endloop
+
+statement ok
+RESET threads;
+
+# A persisted scalar aggregate can retain a winner that old source rows cannot replay.
+statement ok
+CREATE TABLE topk_legacy_sum_src(v DOUBLE);
+INSERT INTO topk_legacy_sum_src VALUES ('-0.0'::DOUBLE), ('0.0'::DOUBLE);
+CREATE MATERIALIZED VIEW topk_legacy_sum_mv AS
+SELECT SUM(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS n
+FROM (SELECT v FROM topk_legacy_sum_src ORDER BY v, signbit(v) DESC LIMIT 1) q;
+CREATE VIEW topk_legacy_sum_expected AS
+SELECT SUM(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS n
+FROM (SELECT v FROM topk_legacy_sum_src ORDER BY v LIMIT 1) q;
+UPDATE openivm_views
+SET sql_string = 'SELECT SUM(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS n,
+COUNT(CASE WHEN signbit(v) THEN 1 ELSE 0 END) AS openivm_nonnull_sum_count_0
+FROM (SELECT v FROM topk_legacy_sum_src ORDER BY v LIMIT 1) q'
+WHERE view_sql_name = 'topk_legacy_sum_mv';
+
+query II
+SELECT type, (SELECT n FROM topk_legacy_sum_mv)
+FROM openivm_views WHERE view_sql_name = 'topk_legacy_sum_mv';
+----
+1	1
+
+statement ok
+DELETE FROM topk_legacy_sum_src WHERE signbit(v);
+INSERT INTO topk_legacy_sum_src VALUES (11), (NULL);
+UPDATE topk_legacy_sum_src SET v = 12 WHERE v = 11;
+DELETE FROM topk_legacy_sum_src WHERE v = 12;
+PRAGMA refresh('topk_legacy_sum_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_legacy_sum_mv EXCEPT ALL FROM topk_legacy_sum_expected)),
+       (SELECT count(*) FROM (FROM topk_legacy_sum_expected EXCEPT ALL FROM topk_legacy_sum_mv));
+----
+0	0
+
+query II
+SELECT bool_or(contains(sql, 'topk_legacy_sum_src') AND contains(sql, 'openivm_data_')
+               AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_legacy_sum_src')),
+       bool_or(contains(sql, 'openivm_delete_net'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_legacy_sum_mv');
+----
+true	true
