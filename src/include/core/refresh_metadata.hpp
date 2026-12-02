@@ -439,6 +439,7 @@ public:
 		vector<string> sign_columns;
 		vector<string> selected_identity_exprs;
 		bool representative_input = false;
+		bool repair_representative_collations = false;
 		string selected_view_sql;
 		// Evaluated on representative transitions, after DISTINCT and before aggregation.
 		string post_filter;

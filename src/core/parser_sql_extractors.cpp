@@ -2,6 +2,8 @@
 #include "core/sql_utils.hpp"
 #include "core/openivm_debug.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/collate_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
@@ -368,33 +370,28 @@ bool ExtractInnerDistinct(const string &sql, vector<string> &out_cols) {
 	return !out_cols.empty();
 }
 
-string UseDistinctRepresentatives(const string &sql, const RefreshMetadata::DistinctAuxMeta &meta,
-                                  const string &aux_table) {
-	const auto count_column = SqlUtils::QuoteIdentifier(meta.InternalColumn("_count"));
-	const auto &columns = meta.representative_input ? meta.selected_source_columns : meta.cols;
-	auto statement = SqlUtils::TryParseSelect(sql);
-	D_ASSERT(statement);
+static SelectNode *FindDistinctRepresentativeInput(QueryNode &query, idx_t columns) {
 	SelectNode *distinct = nullptr;
-	for (auto select : Selects(*statement->node)) {
+	for (auto select : Selects(query)) {
 		// Repeated DISTINCT expressions retain separate output positions, while
 		// the parser deduplicates GROUP BY keys. A hidden count_star may follow.
-		if (select->select_list.size() < columns.size()) {
+		if (select->select_list.size() < columns) {
 			continue;
 		}
 		bool groups_only = true;
-		for (idx_t i = 0; i < columns.size(); i++) {
+		for (idx_t i = 0; i < columns; i++) {
 			auto &expression = select->select_list[i];
 			groups_only &= std::any_of(select->groups.group_expressions.begin(), select->groups.group_expressions.end(),
 			                           [&](const auto &group) { return expression->Equals(*group); });
 		}
 		for (auto &group : select->groups.group_expressions) {
 			bool projected = false;
-			for (idx_t i = 0; i < columns.size(); i++) {
+			for (idx_t i = 0; i < columns; i++) {
 				projected |= select->select_list[i]->Equals(*group);
 			}
 			groups_only &= projected;
 		}
-		for (idx_t i = columns.size(); i < select->select_list.size(); i++) {
+		for (idx_t i = columns; i < select->select_list.size(); i++) {
 			auto count = MatchFunction(*select->select_list[i], "count_star");
 			groups_only &= count && count->GetArguments().empty() && !count->Filter();
 		}
@@ -406,6 +403,41 @@ string UseDistinctRepresentatives(const string &sql, const RefreshMetadata::Dist
 		}
 		distinct = select;
 	}
+	return distinct;
+}
+
+vector<string> ReadDistinctRepresentativeCollations(const string &sql, idx_t columns) {
+	if (sql.find("COLLATE") == string::npos && sql.find("collate") == string::npos) {
+		return {};
+	}
+	auto statement = SqlUtils::TryParseSelect(sql);
+	auto *distinct = statement ? FindDistinctRepresentativeInput(*statement->node, columns) : nullptr;
+	if (!distinct) {
+		return {};
+	}
+	vector<string> collations(columns);
+	bool found = false;
+	for (idx_t i = 0; i < columns; i++) {
+		auto *expression = distinct->select_list[i].get();
+		while (expression->GetExpressionClass() == ExpressionClass::CAST &&
+		       StringUtil::CIEquals(expression->Cast<CastExpression>().TargetType().ToString(), "VARCHAR")) {
+			expression = expression->Cast<CastExpression>().ChildMutable().get();
+		}
+		if (expression->GetExpressionClass() == ExpressionClass::COLLATE) {
+			collations[i] = expression->Cast<CollateExpression>().Collation();
+			found = true;
+		}
+	}
+	return found ? std::move(collations) : vector<string>();
+}
+
+string UseDistinctRepresentatives(const string &sql, const RefreshMetadata::DistinctAuxMeta &meta,
+                                  const string &aux_table) {
+	const auto count_column = SqlUtils::QuoteIdentifier(meta.InternalColumn("_count"));
+	const auto &columns = meta.representative_input ? meta.selected_source_columns : meta.cols;
+	auto statement = SqlUtils::TryParseSelect(sql);
+	D_ASSERT(statement);
+	auto *distinct = FindDistinctRepresentativeInput(*statement->node, columns.size());
 	if (!distinct) {
 		throw InternalException("Missing DISTINCT representative input");
 	}

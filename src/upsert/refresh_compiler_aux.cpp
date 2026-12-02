@@ -1031,14 +1031,17 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 			for (idx_t i = meta.selected_source_columns.size(); i < meta.cols.size(); i++) {
 				identity_columns.push_back(meta.cols[i]);
 			}
-			auto touched_match = meta.RepresentativeMatch("a", "i");
+			string touched;
+			if (!meta.repair_representative_collations) {
+				touched = " SEMI JOIN " + SqlUtils::QuoteIdentifier(dinput_table) + " i ON " +
+				          meta.RepresentativeMatch("a", "i");
+			}
 			// Retain a chosen tuple while it has support. Re-rank only delta-touched
-			// equivalence classes after count integration, including zero-net replacements.
+			// equivalence classes after count integration; an upgrade corrects all old classes once.
 			sql += "MERGE INTO " + aux_q + " a USING (SELECT a.*, ROW_NUMBER() OVER (PARTITION BY " +
 			       meta.RepresentativeKeys("a") + " ORDER BY a." + selected_column + " DESC NULLS LAST, " +
 			       SqlUtils::JoinQualifiedQuotedColumns(identity_columns, "a") + ") = 1 AS " + chosen_column +
-			       " FROM " + aux_q + " a SEMI JOIN " + SqlUtils::QuoteIdentifier(dinput_table) + " i ON " +
-			       touched_match + " WHERE a." + count_column + " > 0) r ON " +
+			       " FROM " + aux_q + " a" + touched + " WHERE a." + count_column + " > 0) r ON " +
 			       SqlUtils::BuildNullSafeMatch(meta.cols, "a", "r") + " WHEN MATCHED AND a." + selected_column +
 			       " IS DISTINCT FROM r." + chosen_column + " THEN UPDATE SET " + selected_column + " = r." +
 			       chosen_column + ";\n";

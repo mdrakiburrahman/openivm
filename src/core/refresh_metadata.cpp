@@ -4,6 +4,7 @@
 #include "core/openivm_debug.hpp"
 #include "core/parser_create_mv_helpers.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/parser_sql_extractors.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
 #include "core/published_view.hpp"
@@ -2468,7 +2469,7 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::Distinct
 	io.Str("selected_input_sql", m.selected_input_sql, Presence::OPTIONAL);
 	io.Arr("selected_input_columns", m.selected_input_columns, Presence::OPTIONAL);
 	io.Arr("selected_source_columns", m.selected_source_columns, Presence::OPTIONAL);
-	io.Arr("selected_group_collations", m.selected_group_collations, Presence::OMIT_EMPTY);
+	io.Arr("selected_group_collations", m.selected_group_collations, Presence::OPTIONAL);
 	io.Arr("sign_columns", m.sign_columns, Presence::OPTIONAL);
 	io.Arr("selected_identity_exprs", m.selected_identity_exprs, Presence::OPTIONAL);
 	io.Bool("representative_input", m.representative_input, Presence::OPTIONAL);
@@ -2702,6 +2703,14 @@ bool RefreshMetadata::GetDistinctAuxMeta(const string &view_name, DistinctAuxMet
 	if (!out.selected_group_collations.empty() &&
 	    out.selected_group_collations.size() != out.selected_source_columns.size()) {
 		return false;
+	}
+	if (out.representative_input && MetadataJson::FindValue(json, "selected_group_collations") == string::npos) {
+		out.selected_group_collations =
+		    ReadDistinctRepresentativeCollations(GetViewQuery(view_name), out.selected_source_columns.size());
+		if (!out.selected_group_collations.empty()) {
+			out.repair_representative_collations = true;
+			out.selected_input_sql = "SELECT " + out.RepresentativeKeys({}, true) + " FROM openivm_topk_candidates";
+		}
 	}
 	for (auto &object : MetadataJson::ExtractJsonObjectsFromArray(json, "group_inputs")) {
 		DerivedAggregateOutput input;
@@ -3074,7 +3083,8 @@ bool RefreshMetadata::AuxStateNeedsRepair(const string &view_name, const string 
                                           const string &schema_name) {
 	DistinctAuxMeta distinct;
 	if (GetDistinctAuxMeta(view_name, distinct)) {
-		if (!TableColumnsMatch(catalog_name, schema_name, distinct.aux_table, ExpectedDistinctAuxColumns(distinct)) ||
+		if (distinct.repair_representative_collations ||
+		    !TableColumnsMatch(catalog_name, schema_name, distinct.aux_table, ExpectedDistinctAuxColumns(distinct)) ||
 		    (!distinct.SelectionTable().empty() &&
 		     !TableColumnsMatch(catalog_name, schema_name, distinct.SelectionTable(),
 		                        distinct.selected_input_columns))) {

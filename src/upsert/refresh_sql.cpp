@@ -1435,6 +1435,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto agg_types = metadata.GetAggregateTypes(view_name);
 	auto derived_output_info = metadata.GetDerivedAggregateOutputs(view_name);
 	string scalar_outputs_metadata_sql;
+	string distinct_collations_metadata_sql;
 	if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && !has_minmax &&
 	    ScalarAggregateNeedsOutputBindings(column_names, derived_output_info)) {
 		auto columns = SqlUtils::WithoutMultiplicity(column_names);
@@ -1965,6 +1966,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		RefreshMetadata::DistinctAuxMeta aux_meta;
 		if (metadata.GetDistinctAuxMeta(view_name, aux_meta)) {
 			check_distinct_identity(aux_meta);
+			if (aux_meta.repair_representative_collations) {
+				OPENIVM_DEBUG_PRINT("[UPSERT] Repairing legacy DISTINCT representative collations for %s\n",
+				                    view_name.c_str());
+				distinct_collations_metadata_sql =
+				    "UPDATE " + views_metadata_table + " SET distinct_aux_meta_json = " +
+				    Value(RefreshMetadata::DistinctAuxMetaToJson(aux_meta)).ToSQLString() + " WHERE " +
+				    RefreshMetadata::ViewKeyPredicate(view_name) + ";\n";
+			}
 			ensure_aux_state(
 			    aux_meta.aux_table, RefreshMetadata::ExpectedDistinctAuxColumns(aux_meta), {aux_meta.source}, [&]() {
 				    // Counts can be reconstructed, but the previously chosen
@@ -1995,12 +2004,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			if (!aux_meta.selected_input_sql.empty()) {
 				input_columns = &aux_meta.selected_input_columns;
 				if (aux_meta.representative_input) {
+					string touched;
+					if (!aux_meta.repair_representative_collations) {
+						touched = " SEMI JOIN " + SqlUtils::QuoteIdentifier("openivm_dinput_" + view_name) + " i ON " +
+						          aux_meta.RepresentativeMatch("openivm_candidates", "i");
+					}
 					string candidate_bag =
 					    "(SELECT " +
 					    SqlUtils::JoinQualifiedQuotedColumns(aux_meta.selected_source_columns, "openivm_candidates") +
-					    " FROM " + aux_table_sql(aux_meta.aux_table) + " openivm_candidates SEMI JOIN " +
-					    SqlUtils::QuoteIdentifier("openivm_dinput_" + view_name) + " i ON " +
-					    aux_meta.RepresentativeMatch("openivm_candidates", "i") + " WHERE " +
+					    " FROM " + aux_table_sql(aux_meta.aux_table) + " openivm_candidates" + touched + " WHERE " +
 					    SqlUtils::QuoteIdentifier(aux_meta.InternalColumn("_count")) + " > 0 AND " +
 					    SqlUtils::QuoteIdentifier(aux_meta.InternalColumn("openivm_selected")) + ")";
 					aux_meta.selected_input_sql = SqlUtils::ReplaceTableReferences(
@@ -2733,7 +2745,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// remove only rows consumed by all views. Cross-catalog cleanup remains deferred
 	// until commit by BuildDeltaCleanupSQL.
 	string meta_post_sql = update_timestamp_query + snapshot_update_query + "\n" + delete_from_delta_table_query +
-	                       scalar_outputs_metadata_sql + (direct_native_refresh ? "" : in_progress_sql(false));
+	                       scalar_outputs_metadata_sql + distinct_collations_metadata_sql +
+	                       (direct_native_refresh ? "" : in_progress_sql(false));
 	OPENIVM_DEBUG_PRINT("[UPSERT] Source delta cleanup follows consumer watermark updates for '%s'\n",
 	                    view_name.c_str());
 	if (active_facts.target_dialect == SqlDialect::SPARK) {

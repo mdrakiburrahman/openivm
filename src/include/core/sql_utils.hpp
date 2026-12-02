@@ -91,7 +91,7 @@ public:
 	/// Run sql and throw EXCEPTION(format, args..., error) when it fails; format's last %s receives the error.
 	template <class EXCEPTION = CatalogException, class... ARGS>
 	static unique_ptr<QueryResult> QueryOrThrow(Connection &con, const string &sql, const string &format,
-	                                            ARGS... args) {
+	                                            const ARGS &...args) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			throw EXCEPTION(format, args..., result->GetError());
