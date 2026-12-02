@@ -1,9 +1,10 @@
 # name: test/sql/issue_202_distinct_signed_zero.test
-# description: Issue #202 - SELECT DISTINCT over floating columns refreshes the stored sign of a zero key once
-#              every row of the old sign is gone. EXCEPT ALL cannot see -0.0 vs +0.0, so every refresh also
-#              compares signbit() per row against the base query. Each zero key holds a single sign before
-#              every check, so the base query's representative is deterministic.
+# description: Issue #202 - SELECT DISTINCT over floating columns refreshes the stored sign of a zero key
 # group: [sql]
+
+# The stored sign changes once every row of the old sign is gone. EXCEPT ALL cannot see -0.0 vs +0.0, so every
+# refresh also compares signbit() per row against the base query. Each zero key holds a single sign before every
+# check, so the base query's representative is deterministic.
 
 require openivm
 
