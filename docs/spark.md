@@ -10,13 +10,19 @@ OpenIVM runs inside DuckDB. Spark support means three things: it can read Spark-
 
 With `spark`, the body is translated to DuckDB syntax (via LPTS `NormalizeInputSqlToDuckDB`) before parsing. This covers backtick identifiers and Spark time-travel clauses. See [parser](internals/parser.md#input-dialect).
 
+Create local stand-ins for the Spark sources, then define the view using Spark syntax.
+
 ```sql
-SET openivm_input_dialect='spark';
+CREATE TABLE sales (region VARCHAR, amount INT);
+CREATE TABLE regions (region VARCHAR);
+
+SET openivm_input_dialect = 'spark';
 
 CREATE MATERIALIZED VIEW sales_by_region AS
-    SELECT region, SUM(amount) AS total
-    FROM `sales` VERSION AS OF 366
-    GROUP BY region;
+    SELECT r.region, SUM(s.amount) AS total
+    FROM `sales` VERSION AS OF 366 AS s
+    JOIN `regions` AS r ON s.region = r.region
+    GROUP BY r.region;
 ```
 
 ### `VERSION AS OF` and `TIMESTAMP AS OF`
@@ -34,7 +40,7 @@ SELECT c_id, SUM(amount) FROM orders TIMESTAMP AS OF '2024-01-01 00:00:00' GROUP
 
 (Tested in `test/sql/time_travel.test`.) Behaviour and limits:
 
-- The pin is stored in the view SQL in DuckDB spelling (`orders AT (VERSION => 366)`), so it survives restarts. When output is compiled for Spark it is rendered back as `VERSION AS OF n`.
+- The pin is stored in the view SQL in DuckDB spelling (`orders AT (VERSION => 366)`), so it survives restarts. Spark output renders the pin back as `VERSION AS OF n` when the program reads that base table.
 - Under the default `duckdb` input dialect, `VERSION AS OF` is a syntax error. It is not reinterpreted.
 - A view that pins the same relation ambiguously is refused with `NotImplementedException` instead of guessing a snapshot. This covers the same relation at two different snapshots, and the same relation scanned both pinned and unpinned. Repeated scans that share one pin are fine.
 - If a pin cannot be attached to the same relation and alias after translation, creation fails rather than reading a different snapshot.
@@ -72,7 +78,6 @@ Facts JSON fields, as parsed in `src/compile_facts.cpp`:
 | Field | Meaning |
 |---|---|
 | `target_dialect` | **Required.** `spark`, `duckdb` or `ducklake`; anything else is an error. |
-| `schema_version` | Integer; the current version is 2. |
 | `compile_only` | Boolean, default `false`. |
 | `force_view_delta_cascade` | Boolean, default `false`. |
 | `assume_insert_only` | Boolean, default `false`. Set only if the caller has proven the batch is append-only. With `compile_only` it re-enables the insert-only fast paths. |
@@ -83,7 +88,12 @@ Facts JSON fields, as parsed in `src/compile_facts.cpp`:
 
 Unknown fields are ignored. The facts apply to that one call only.
 
-Spark output observed in `test/sql/compile_spark_dialect_hardening.test`: no DuckDB `::` casts (`CAST(...)` instead), `current_timestamp()`, `<=>` for null-safe equality, backtick-quoted identifiers, and `DECIMAL(38,0)` where a provably bounded `HUGEINT` appears. Those tests check particular view shapes. They are not a promise that every view or SQL construct compiles to Spark, and the compiled SQL is not executed against Spark by OpenIVM's tests.
+OpenIVM checks emitted Spark syntax for supported view shapes, including `CAST(...)`, `current_timestamp()`,
+`<=>` for null-safe equality, backtick-quoted identifiers, and `DECIMAL(38,0)` for bounded `HUGEINT` values.
+Its portable integration harness translates the Spark delta statements into DuckDB syntax and compares the
+refreshed view with the original query. The harness runs in DuckDB.
+[Syntax tests](../test/sql/compile_spark_dialect_hardening.test) and
+[portable integration tests](../test/integration/test_spark_compiled_programs.py).
 
 ## `openivm_emit_spark_hints`
 

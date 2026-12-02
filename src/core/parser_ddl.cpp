@@ -1476,13 +1476,6 @@ static void ExecuteDropView(ClientContext &context, TableFunctionInput &input, D
 			});
 		}
 	}
-	if (catalog.IsDuckCatalog() && (info.type == CatalogType::TABLE_ENTRY || info.type == CatalogType::SCHEMA_ENTRY)) {
-		RefreshMetadata::InvalidateSourceGeneration(
-		    context, catalog.GetName().GetIdentifierName(),
-		    info.type == CatalogType::SCHEMA_ENTRY ? info.GetQualifiedName().Name().GetIdentifierName()
-		                                           : info.GetQualifiedName().Schema().GetIdentifierName(),
-		    info.GetQualifiedName().Name().GetIdentifierName(), info.type == CatalogType::SCHEMA_ENTRY);
-	}
 	catalog.DropEntry(context, info);
 	if (catalog.IsDuckCatalog() && (info.type == CatalogType::TABLE_ENTRY || info.type == CatalogType::SCHEMA_ENTRY)) {
 		RefreshMetadata::RemoveSourceDeltaMapping(

@@ -5,7 +5,6 @@
 
 namespace duckdb {
 namespace openivm {
-constexpr const char *SOURCE_GENERATIONS_TABLE = "openivm_source_generations";
 static constexpr const char *SOURCE_DELTA_MAP_TABLE = "openivm_source_deltas";
 constexpr const char *RUNNING_INPUT_PREFIX = "openivm_running_";
 constexpr const char *ROWS_POSITION_PREFIX = "openivm_rows_position_";
@@ -32,7 +31,6 @@ constexpr const char *REFRESH_HOOKS_TABLE = "openivm_refresh_hooks";
 
 // View-matching system tables.
 constexpr const char *MV_DEPS_TABLE = "openivm_mv_dependencies";
-constexpr const char *CONSTRAINTS_CACHE_TABLE = "openivm_constraints_cache";
 constexpr const char *MATCH_LOG_TABLE = "openivm_match_log";
 
 // IVM metadata column names

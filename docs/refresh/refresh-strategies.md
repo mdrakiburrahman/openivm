@@ -133,7 +133,9 @@ CREATE MATERIALIZED VIEW sampled AS
 
 ### Unsupported operators
 
-Views that use operators not yet supported for IVM are classified as `FULL_REFRESH` with a warning printed at creation time. Unsupported constructs include window functions over joins, unsupported semi/anti shapes, and aggregate functions outside the supported set.
+Views that use operators outside the supported IVM shapes are classified as `FULL_REFRESH` with a warning at
+creation. Some semi/anti joins and aggregates require full refresh. Supported windows, including some windows
+over joins, use [partition recompute](../operators/window-functions.md).
 
 `INNER JOIN`, `CROSS JOIN`, arbitrary-predicate joins, `LEFT JOIN`, `RIGHT JOIN`, and `FULL OUTER JOIN` are supported for incremental maintenance. Supported `SEMI JOIN`, `ANTI JOIN`, `EXISTS`, and `NOT EXISTS` projection shapes use an aux-state path.
 

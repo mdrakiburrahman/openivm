@@ -147,16 +147,12 @@ SELECT (SELECT count(*) FROM (SELECT * FROM txn_agg EXCEPT ALL
 statement ok
 DELETE FROM openivm_refresh_hooks;
 
-# RELY FK pruning: tb only gains new parent keys inside the transaction (INSERT_ONLY), so the terms of its delta
-# cancel against the referencing ta rows and are pruned; the result stays exact.
+# A transaction adds new parent keys and inserts and deletes child rows under a catalog FK.
 statement ok
-CREATE TABLE fk_parent(id INT, v INT);
+CREATE TABLE fk_parent(id INT PRIMARY KEY, v INT);
 
 statement ok
-CREATE TABLE fk_child(id INT, p_id INT, w INT);
-
-statement ok
-PRAGMA openivm_declare_rely_fk('fk_child', 'p_id', 'fk_parent', 'id');
+CREATE TABLE fk_child(id INT, p_id INT REFERENCES fk_parent(id), w INT);
 
 statement ok
 INSERT INTO fk_parent SELECT i, i * 10 FROM range(10) r(i);

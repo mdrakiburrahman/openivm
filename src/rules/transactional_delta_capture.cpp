@@ -4,7 +4,6 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/refresh_locks.hpp"
-#include "core/refresh_metadata.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/execution/operator/schema/physical_create_table.hpp"
@@ -39,19 +38,9 @@ static void PrepareSourceLifecycle(ClientContext &context, const string &catalog
                                    const string &table, const string &planned_delta) {
 	auto &state = TransactionalMVLockState::Get(context);
 	state.MarkSourceWriteExecuted(catalog, schema, table, planned_delta);
-	if (planned_delta.empty() && RefreshMetadata::SourceGeneration(context, catalog, schema, table).empty()) {
-		Connection committed(*context.db);
-		string fresh;
-		committed.context->RunFunctionInTransaction(
-		    [&]() { fresh = RefreshMetadata::SourceGeneration(*committed.context, catalog, schema, table); });
-		if (!fresh.empty() && !state.HasInvalidatedSourceGeneration(catalog, schema, table)) {
-			throw TransactionException(
-			    "OpenIVM source incarnation changed after this transaction's snapshot; retry the replacement");
-		}
-		return;
+	if (!planned_delta.empty()) {
+		state.AcquireMutationLock();
 	}
-	state.AcquireMutationLock();
-	RefreshMetadata::InvalidateSourceGeneration(context, catalog, schema, table);
 }
 
 class PhysicalSourceWriteExecution : public PhysicalOperator {
