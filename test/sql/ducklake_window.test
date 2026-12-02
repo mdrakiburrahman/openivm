@@ -439,6 +439,12 @@ SELECT count(*) FROM (
 
 endloop
 
+statement ok
+CREATE TEMP TABLE compact_previous_snapshots AS
+SELECT view_name, last_snapshot_id
+FROM openivm_delta_tables JOIN openivm_views USING (view_name)
+WHERE starts_with(view_sql_name, 'mv_window_compact_');
+
 # A second mixed batch verifies that the compact physical layout remains valid
 # for the next refresh rather than deferring work into the following batch.
 statement ok
@@ -470,6 +476,19 @@ foreach source_schema main window_upstream
 
 statement ok
 PRAGMA refresh('dl.mv_window_compact_{source_schema}');
+
+# The change feed's bounds are inclusive. Exclude the last consumed snapshot
+# so an earlier large batch cannot inflate the current recompute scope.
+query I
+SELECT len(regexp_extract_all(s.sql, ', ' || (prev.last_snapshot_id + 1) || ', [0-9]+[)]'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+JOIN compact_previous_snapshots prev ON prev.view_name = v.view_name
+WHERE v.view_sql_name = 'mv_window_compact_{source_schema}' AND s.operation = 'refresh'
+  AND starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected_')
+  AND s.version = (SELECT max(p.version) FROM openivm_compiled_programs p
+                   WHERE p.view_name = v.view_name AND p.operation = 'refresh');
+----
+2
 
 query I
 SELECT count(*)

@@ -936,9 +936,14 @@ string SqlUtils::DuckLakeTableFunction(const string &function_name, const string
 
 string SqlUtils::DuckLakeChangesSQL(const string &select_list, const string &catalog, const string &schema,
                                     const string &table, int64_t last_snapshot_id, int64_t current_snapshot_id) {
+	// DuckLake's lower bound is inclusive and the watermark has already been consumed.
+	if (last_snapshot_id >= 0 && last_snapshot_id == current_snapshot_id) {
+		return "SELECT " + select_list + " FROM " + FullName(catalog, schema, table) + " WHERE false";
+	}
+	auto start_snapshot_id = last_snapshot_id < 0 ? last_snapshot_id : last_snapshot_id + 1;
 	auto rows = [&](const char *function_name) {
 		return "SELECT " + select_list + " FROM " +
-		       DuckLakeTableFunction(function_name, catalog, schema, table, last_snapshot_id, current_snapshot_id);
+		       DuckLakeTableFunction(function_name, catalog, schema, table, start_snapshot_id, current_snapshot_id);
 	};
 	return rows("ducklake_table_insertions") + " UNION ALL " + rows("ducklake_table_deletions");
 }
