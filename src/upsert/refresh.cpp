@@ -12,6 +12,7 @@
 #include "core/sql_utils.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "upsert/refresh_compiler.hpp"
 #include "upsert/refresh_cost_model.hpp"
 #include "upsert/refresh_internal.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
@@ -347,7 +348,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		                       cross_system ? &meta_post_sql : nullptr, profiler.Enabled() ? &compile_profile : nullptr,
 		                       precomputed_delta_activity, adaptive_refresh ? &cost_estimate : nullptr,
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
-		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record);
+		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
+		                       /*guard_nonfinite_repair=*/true);
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data
@@ -358,6 +360,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		// delete retry, the fallback that replaced the rolled-back attempt, and for
 		// DuckLake the snapshot publication between the data and watermark statements.
 		const string *executed_program = &sql;
+		const string *skipped_repair_program = nullptr;
 		string publish_sql;
 		auto set_archived_program = [&]() {
 			if (!archive_enabled) {
@@ -369,8 +372,11 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				parts = {&meta_pre_sql, executed_program, &publish_sql, &meta_post_sql};
 			}
 			for (auto part : parts) {
-				auto statements = SqlUtils::SplitSQLStatements(*part);
-				archived.statements.insert(archived.statements.end(), statements.begin(), statements.end());
+				for (auto &statement : SqlUtils::SplitSQLStatements(*part)) {
+					if (part != skipped_repair_program || !StringUtil::StartsWith(statement, NONFINITE_REPAIR_MARKER)) {
+						archived.statements.push_back(std::move(statement));
+					}
+				}
 			}
 		};
 		set_archived_program();
@@ -475,17 +481,71 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				}
 			}
 			bool fail_data_statement = !fail_data_point.empty();
+			bool guarded_repair = program.find(NONFINITE_REPAIR_MARKER) != string::npos;
 			bool split_program = profiler.Enabled() || (retry_plan && retry_plan->IsActive()) || lease.Active() ||
 			                     crash_after_view_delta || fail_data_statement;
-			if (!split_program) {
+			if (!split_program && !guarded_repair) {
 				executed_statement_count++;
 				return exec_con.Query(program);
 			}
 
 			auto statements = SqlUtils::SplitSQLStatements(program);
-			executed_statement_count += statements.size();
+			bool repair_needed = true;
+			auto read_repair_flag = [&](QueryResult &flag_result) {
+				if (!guarded_repair || flag_result.ColumnCount() != 1 ||
+				    flag_result.GetNames()[0] != NONFINITE_REPAIR_FLAG) {
+					return;
+				}
+				auto rows = flag_result.Collection().GetRows();
+				repair_needed = std::any_of(rows.begin(), rows.end(), [](const ColumnDataRow &row) {
+					auto flag = row.GetValue(0);
+					return !flag.IsNull() && flag.GetValue<bool>();
+				});
+				OPENIVM_DEBUG_PRINT("[REFRESH] %s non-finite aggregate repair\n", repair_needed ? "Run" : "Skip");
+			};
+			auto skip_repair = [&]() {
+				if (archive_enabled) {
+					skipped_repair_program = &program;
+					set_archived_program();
+				}
+			};
+			if (!split_program) {
+				// Use one query on each side of the repair decision. Both batches
+				// share the transaction and DuckDB retains the MERGE's flag result.
+				auto repair = std::find_if(statements.begin(), statements.end(), [](const string &statement) {
+					return StringUtil::StartsWith(statement, NONFINITE_REPAIR_MARKER);
+				});
+				auto execute_batch = [&](idx_t begin, idx_t end) {
+					string batch;
+					for (idx_t i = begin; i < end; i++) {
+						batch += statements[i] + "\n;\n";
+					}
+					executed_statement_count += end - begin;
+					return exec_con.Query(batch);
+				};
+				idx_t repair_index = repair - statements.begin();
+				auto prefix_result = execute_batch(0, repair_index);
+				if (prefix_result->HasError() || repair == statements.end()) {
+					return prefix_result;
+				}
+				for (auto *current = prefix_result.get(); current; current = current->next.get()) {
+					read_repair_flag(*current);
+				}
+				if (!repair_needed) {
+					skip_repair();
+					repair_index++;
+				}
+				return execute_batch(repair_index, statements.size());
+			}
+
 			unique_ptr<QueryResult> program_result;
 			for (idx_t stmt_idx = 0; stmt_idx < statements.size(); stmt_idx++) {
+				if (guarded_repair && !repair_needed &&
+				    StringUtil::StartsWith(statements[stmt_idx], NONFINITE_REPAIR_MARKER)) {
+					skip_repair();
+					continue;
+				}
+				executed_statement_count++;
 				if (lease.Active()) {
 					if (stmt_idx == 1 && MetadataLocator::TestPoint(context, "lease_lost_mid_data")) {
 						lease.SimulateTakeover(true);
@@ -494,13 +554,16 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				}
 				auto stmt_start = std::chrono::steady_clock::now();
 				program_result = exec_con.Query(statements[stmt_idx]);
-				profiler.AddStep("execute_refresh_sql_stmt", stmt_start,
-				                 "statement=" + to_string(stmt_idx + 1) + "/" + to_string(statements.size()) +
-				                     ", bytes=" + to_string(statements[stmt_idx].size()) +
-				                     ", sql=" + SqlUtils::SQLStatementPreview(statements[stmt_idx]));
+				if (profiler.Enabled()) {
+					profiler.AddStep("execute_refresh_sql_stmt", stmt_start,
+					                 "statement=" + to_string(stmt_idx + 1) + "/" + to_string(statements.size()) +
+					                     ", bytes=" + to_string(statements[stmt_idx].size()) +
+					                     ", sql=" + SqlUtils::SQLStatementPreview(statements[stmt_idx]));
+				}
 				if (program_result->HasError()) {
 					break;
 				}
+				read_repair_flag(*program_result);
 				if (crash_after_view_delta && WritesViewDelta(statements[stmt_idx], vn)) {
 					MetadataLocator::FailPoint(context, "after_view_delta");
 				}

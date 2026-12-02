@@ -2152,6 +2152,9 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 	const bool recoverable_sums = std::any_of(info.inputs.begin(), info.inputs.end(), [](const AggregateInput &input) {
 		return StringUtil::StartsWith(input.output_column, openivm::FINITE_SUM_COL_PREFIX);
 	});
+	// Scalar finals must keep their bound output names. A containing projection can rename the same
+	// decomposed aggregate several ways, while the helper columns retain only its inner alias.
+	const bool scalar_aggregate = facts.aggregates.front()->groups.empty();
 	OutputExpressionRenderer renderer(context, binding_to_column, projections);
 	for (idx_t i = 0; i < resolved_expressions.size(); i++) {
 		auto &expression = *resolved_expressions[i];
@@ -2159,8 +2162,8 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 		     binding_to_column.at(expression.Cast<BoundColumnRefExpression>().Binding()) == output_names[i]) ||
 		    (!recoverable_sums && ((IncrementalTableNames::IsInternalColumn(output_names[i]) &&
 		                            !StringUtil::StartsWith(output_names[i], openivm::SORT_VALUE_PREFIX)) ||
-		                           std::find(decomposed_outputs.begin(), decomposed_outputs.end(), output_names[i]) !=
-		                               decomposed_outputs.end()))) {
+		                           (!scalar_aggregate && std::find(decomposed_outputs.begin(), decomposed_outputs.end(),
+		                                                           output_names[i]) != decomposed_outputs.end())))) {
 			continue;
 		}
 		string expression_sql;
