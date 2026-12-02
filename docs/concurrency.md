@@ -25,11 +25,11 @@ A table is *tracked* when at least one materialized view reads from it.
 
 ## Known issues
 
-- **Queries running during a refresh can crash the process.** A refresh temporarily changes DuckDB's database-wide
-  `disabled_optimizers` setting without synchronization, and concurrent queries can read it mid-change. The refresh
-  also leaves the setting overwritten afterwards ([#89](https://github.com/ila/openivm/issues/89)). Until this is
-  fixed, avoid running heavy concurrent queries against a database while it refreshes.
-- **A long transaction blocks everything tracked** ([#90](https://github.com/ila/openivm/issues/90)); see below.
+- **Concurrent queries can use a different optimizer plan during a refresh.** Refresh planning temporarily disables
+  some optimizers at database scope. Avoid changing `disabled_optimizers` while a refresh or compilation is running
+  ([#89](https://github.com/openivm/openivm/issues/89)).
+- **A long transaction blocks other tracked writes and refreshes.** See [the mutation gate](#one-gate-per-database)
+  for how to interrupt a wait ([#90](https://github.com/openivm/openivm/issues/90)).
 
 ## One gate per database
 
@@ -40,10 +40,9 @@ Two consequences matter in practice:
 
 - **Tracked writers serialize with each other**, not only with refreshes. Two sessions inserting into two different
   tracked tables take turns. For write-heavy workloads, batch changes into fewer, larger transactions.
-- **The wait has no timeout.** An explicit transaction holds the gate from its first write to a tracked table until
-  it commits or rolls back. A transaction left open (for example an idle `BEGIN` in a notebook) blocks every other
-  tracked write, every refresh and the refresh daemon on that database until it ends, and nothing reports who holds
-  the gate ([#90](https://github.com/ila/openivm/issues/90)).
+- **An open transaction can hold the gate indefinitely.** An explicit transaction holds the gate from its first
+  write to a tracked table until commit or rollback. The wait honors query cancellation and DuckDB's
+  `max_execution_time` setting. Release the holder by committing or rolling back its transaction.
 
 Keep transactions that touch tracked tables short, and commit before doing slow work in the same session.
 
@@ -99,9 +98,6 @@ committed changes. Commit source writes before refreshing those views.
 
 OpenIVM respects the caller's `preserve_insertion_order` setting and DuckDB's database default. Internal helper
 connections use unordered execution for materialization and refresh without changing the caller's setting.
-
-- **`disabled_optimizers` is overwritten by refresh** ([#89](https://github.com/ila/openivm/issues/89)). If you set it
-  yourself, set it again after refreshing.
 
 ## Refresh hooks run arbitrary SQL
 

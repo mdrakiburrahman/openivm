@@ -140,7 +140,7 @@ DELETE FROM sales_summary WHERE COALESCE(cnt, 0) = 0;
 | `ARG_MIN`, `ARG_MAX` | Group recompute | The winning value may change when the current extremum is deleted. |
 | `COUNT(DISTINCT x)` | Group recompute | Or per-(group, x) aux state with `openivm_stateful_auxstate=true` (default `false`). |
 | `LIST` | Group recompute | Every `LIST` aggregate, including `LIST(...) FILTER`, uses affected-group recompute. See [list-valued aggregates](list-aggregates.md). |
-| `HAVING` | Incremental (MERGE) | With `openivm_having_merge=true` (default) the data table stores all groups and the user-facing view applies the HAVING predicate. With the setting off, affected groups are recomputed; MIN/MAX and ARG_MIN/ARG_MAX follow their own rows above. |
+| `HAVING` | Incremental (MERGE) for supported shapes | With `openivm_having_merge=true` (default), the backing table stores all groups and OpenIVM applies the predicate when publishing the visible result. Other shapes and refreshes with the setting off use affected-group recompute. |
 | `STRING_AGG`, `LISTAGG`, `MEDIAN`, quantiles | Full refresh | Automatically detected; view uses full recompute. |
 
 ## FILTER (WHERE predicate)
