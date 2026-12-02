@@ -12,6 +12,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
@@ -655,6 +656,7 @@ void TransactionalMVLockState::TransactionCommit(MetaTransaction &transaction, C
 		allocated_source_deltas.clear();
 	}
 	CleanupUnusedSourceDeltas(context, source_cleanup, std::move(cleanup));
+	RestorePendingCollation();
 	Release();
 }
 
@@ -757,7 +759,15 @@ void TransactionalMVLockState::TransactionRollback(MetaTransaction &transaction,
 	// Existing deltas scheduled for final-consumer cleanup belong to the restored
 	// owners after rollback. Only newly helper-committed allocations need checking.
 	CleanupUnusedSourceDeltas(context, allocations, {});
+	RestorePendingCollation();
 	Release();
+}
+
+void TransactionalMVLockState::QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) {
+	if (error) {
+		// A binding error can end the refresh while leaving its caller's transaction usable.
+		RestorePendingCollation();
+	}
 }
 
 RebindQueryInfo TransactionalMVLockState::OnRebindPreparedStatement(ClientContext &context,
@@ -774,6 +784,45 @@ void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context) 
 	lock_guard<mutex> guard(state_lock);
 	// Replace a held scope rather than keep it: a new scope re-adds overrides a user SET removed.
 	refresh_optimizers = make_uniq<ScopedDisabledOptimizers>(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+}
+
+idx_t TransactionalMVLockState::AddCollationSwitch(string collation) {
+	lock_guard<mutex> guard(state_lock);
+	collation_switches.push_back({next_collation_switch, std::move(collation)});
+	return next_collation_switch++;
+}
+
+bool TransactionalMVLockState::ToggleCollation(idx_t id) {
+	lock_guard<mutex> guard(state_lock);
+	for (auto it = collation_switches.begin(); it != collation_switches.end(); ++it) {
+		if (it->id != id) {
+			continue;
+		}
+		if (!it->switched) {
+			it->caller = SessionCollation::Capture(owner);
+			Settings::Set<DefaultCollationSetting>(owner, SetScope::SESSION, Value(it->collation));
+			it->switched = true;
+			OPENIVM_DEBUG_PRINT("[COLLATION] Refresh program switched to '%s'\n", it->collation.c_str());
+		} else {
+			it->caller.Restore(owner);
+			collation_switches.erase(it);
+		}
+		return true;
+	}
+	return false;
+}
+
+void TransactionalMVLockState::RestorePendingCollation() {
+	lock_guard<mutex> guard(state_lock);
+	// A program stops at most once, in the only switch still open.
+	for (auto &entry : collation_switches) {
+		if (entry.switched) {
+			OPENIVM_DEBUG_PRINT("[COLLATION] Restoring the caller's default_collation after an interrupted refresh\n");
+			entry.caller.Restore(owner);
+			break;
+		}
+	}
+	collation_switches.clear();
 }
 
 void TransactionalMVLockState::Release() {

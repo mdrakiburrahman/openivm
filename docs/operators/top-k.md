@@ -51,6 +51,14 @@ OpenIVM handles this with the same DBSP-style split used for aggregate top-k: th
 - Same tie-breaking caveat as aggregate top-k.
 - `OFFSET` is supported; `LIMIT WITH TIES` is not.
 
+## Windows and nested top-k
+
+A window over a stored top-k refreshes the partitions of rows that enter or leave
+the selection. If a stored LIMIT selects across window partitions and the compiler
+cannot scope the refresh, OpenIVM recomputes all partitions. Recreate older window
+views with stale top-k partition lineage using `CREATE OR REPLACE MATERIALIZED VIEW`
+before refreshing them again.
+
 ## Implementation notes
 
 - DuckDB's `top_n` optimizer normally fuses `ORDER BY + LIMIT` into a single `LOGICAL_TOP_N` node, but LPTS disables `top_n`, so the planner emits separate `LOGICAL_LIMIT → LOGICAL_ORDER_BY` nodes. The checker handles both shapes transparently.

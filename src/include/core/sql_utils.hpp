@@ -7,6 +7,7 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "lpts_pipeline.hpp"
 
+#include <functional>
 #include <string>
 #include <unordered_set>
 
@@ -33,11 +34,11 @@ public:
 	static string NegativeZeroSQL(const string &value, SqlDialect dialect);
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
-	// Whether SQL comparison can equate different string bytes, including nested strings.
-	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
 	// Encode floating values for Spark set operations, or restore their original types.
 	static string SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode = false);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
+	// Whether `type` holds strings, at any nesting depth, that a collation compares (explicit or the default).
+	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
 	// Like ValueIdentitySQL, for values that are only compared or grouped, never stored.
 	static string ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
 	                                    const string &default_collation);
@@ -52,6 +53,11 @@ public:
 	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback);
 	static void RewriteSourceReferences(SQLStatement &statement,
 	                                    const std::function<void(unique_ptr<TableRef> &)> &callback);
+	// Add a proven predicate at the base scan of a linear SELECT/CTE chain.
+	// Return no SQL when the scoped source or query shape is ambiguous.
+	static optional<string> TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+	                                                 const optional<QualifiedName> &public_source,
+	                                                 const std::function<string(const string &)> &predicate);
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
 	static bool HasRowLimit(const string &query_sql);
 	static void WriteFile(const string &filename, bool append, const string &compiled_query);
@@ -90,7 +96,7 @@ public:
 	/// Run sql and throw EXCEPTION(format, args..., error) when it fails; format's last %s receives the error.
 	template <class EXCEPTION = CatalogException, class... ARGS>
 	static unique_ptr<QueryResult> QueryOrThrow(Connection &con, const string &sql, const string &format,
-	                                            ARGS... args) {
+	                                            const ARGS &...args) {
 		auto result = con.Query(sql);
 		if (result->HasError()) {
 			throw EXCEPTION(format, args..., result->GetError());
@@ -210,6 +216,8 @@ struct RowIdentity {
 	vector<LogicalType> types;
 	// The byte-wise key of `value`; empty when equality already compares bytes, as in every other dialect.
 	string KeySQL(const string &value, const LogicalType &type) const;
+	// Use the bound key's collation even when a staging table stores a bare VARCHAR.
+	string CollatedKeySQL(const string &value, const LogicalType &type) const;
 	vector<LogicalType> TypesOf(const vector<string> &names) const;
 	// The GROUP BY / PARTITION BY / row-tuple list of `names`, a collated column replaced by its key.
 	string KeyList(const vector<string> &names, const vector<LogicalType> &name_types, const string &prefix = "",
@@ -220,12 +228,40 @@ struct RowIdentity {
 	// The null-safe equality of `names` between `left` and `right`, a collated column compared by its key.
 	string Match(const vector<string> &names, const vector<LogicalType> &name_types, const string &left,
 	             const string &right) const;
+	// ", key AS openivm_identity_<i>" per stored column that needs one, for whole-row EXCEPT ALL diffs.
+	string SelectKeys() const;
+	// "SELECT *" for a diff finding changed `keys`: other collated columns become keys; key columns get one appended.
+	string DiffSelect(const vector<string> &keys) const;
 
 private:
 	// The non-empty `term(index, quoted name, key)` of each column but the multiplicity, joined by `separator`.
 	string Join(const vector<string> &names, const vector<LogicalType> &name_types, const string &separator,
 	            const std::function<string(idx_t, const string &, const string &)> &term,
 	            const Quote &quote = nullptr) const;
+};
+
+// A context's own default_collation: a session value, or none (it then follows the database default).
+struct SessionCollation {
+	bool is_set = false;
+	string value;
+	static SessionCollation Capture(ClientContext &context);
+	void Restore(ClientContext &context) const;
+};
+
+// Pins a view's `collation` at session scope, even when already effective, so neither a SET nor a concurrent SET
+// GLOBAL changes its maintenance. NULL pins nothing. The context's own value returns unless changed meanwhile.
+class ScopedDefaultCollation {
+public:
+	ScopedDefaultCollation(ClientContext &context, const Value &collation);
+	~ScopedDefaultCollation();
+	ScopedDefaultCollation(const ScopedDefaultCollation &) = delete;
+	ScopedDefaultCollation &operator=(const ScopedDefaultCollation &) = delete;
+
+private:
+	ClientContext &context;
+	bool applied = false;
+	string collation;
+	SessionCollation previous;
 };
 
 } // namespace duckdb

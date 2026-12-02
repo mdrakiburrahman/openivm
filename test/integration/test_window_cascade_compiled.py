@@ -3,11 +3,11 @@
 
 openivm_compile_with_facts with force_view_delta_cascade asks a WINDOW_PARTITION refresh to
 write its own signed row changes into openivm_delta_<view>. This runs the compiled programs
-of the three DuckLake window paths (single-source change feed, joined lineage change feed,
-result diff under a nested LIMIT) after a batch of conflicting DML. It then checks that:
+of DuckLake's change-feed, nested top-k and current-result discovery paths after a batch
+of conflicting DML. It then checks that:
 
-- each view matches its query (EXCEPT ALL in both directions), and
-- the emitted delta, as a Z-set, equals the new rows minus the old rows.
+- the visible backing rows match the view query (EXCEPT ALL in both directions), and
+- the emitted delta, as a Z-set, equals the physical new rows minus the old rows.
 
 The trailing consumer cleanup is not run: no downstream view is registered, so it would
 clear the delta that is being checked.
@@ -31,12 +31,18 @@ VIEWS = {
     "FROM dl.cwd_src s JOIN dl.cwd_dim d ON s.grp = d.grp",
     "cwd_limit": "SELECT id, grp, val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val, id) AS rn "
     "FROM (SELECT * FROM dl.cwd_src ORDER BY id LIMIT 4) t",
+    "cwd_outer_bound": "SELECT id, grp, val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val, id) AS rn "
+    "FROM dl.cwd_src ORDER BY id LIMIT 4",
+    "cwd_limit_left": "SELECT s.id, s.grp, s.val, d.w, ROW_NUMBER() OVER (PARTITION BY s.grp ORDER BY s.val, s.id) AS rn "
+    "FROM (SELECT * FROM dl.cwd_src ORDER BY id LIMIT 4) s LEFT JOIN dl.cwd_dim d ON s.grp = d.grp",
 }
 # A marker of the path each view must compile to.
 PATH_MARKERS = {
     "cwd_single": "ducklake_table_insertions('dl', 'main', 'cwd_src'",
     "cwd_join": "ducklake_table_insertions('dl', 'main', 'cwd_dim'",
-    "cwd_limit": "openivm_window_current_",
+    "cwd_limit": "dl.main.cwd_src AT (VERSION =>",
+    "cwd_outer_bound": "openivm_window_current_",
+    "cwd_limit_left": "openivm_window_current_",
 }
 FACTS = '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}'
 
@@ -98,11 +104,14 @@ UPDATE dl.cwd_dim SET w = 7 WHERE grp = 'a';
         run_duckdb(binary, database, setup)
 
         for view, query in VIEWS.items():
-            names = run_duckdb(
+            names_and_type = run_duckdb(
                 binary,
                 database,
-                f"SELECT view_name FROM openivm_views WHERE view_sql_name = {sql_literal(view)};",
+                f"SELECT view_name, type FROM openivm_views WHERE view_sql_name = {sql_literal(view)};",
             )
+            names, refresh_type = names_and_type.split(",")
+            if refresh_type != "5":
+                raise AssertionError(f"{view}: expected WINDOW_PARTITION, got type {refresh_type}")
             data_table = f"dl.main.openivm_data_{names}"
             delta_table = f"dl.main.openivm_delta_{names}"
             old_rows = root / f"{view}_old.parquet"
@@ -117,6 +126,11 @@ UPDATE dl.cwd_dim SET w = 7 WHERE grp = 'a';
             statements = [row[0] for row in csv.reader(io.StringIO(program)) if row]
             if not any(PATH_MARKERS[view] in statement for statement in statements):
                 raise AssertionError(f"{view}: expected the path marked by {PATH_MARKERS[view]!r}")
+            if view in ("cwd_outer_bound", "cwd_limit_left") and not any(
+                statement.startswith(f"DELETE FROM {data_table} ") and "WHERE EXISTS" in statement
+                for statement in statements
+            ):
+                raise AssertionError(f"{view}: expected key-scoped writes after current-result discovery")
             if not any(statement.startswith(f"INSERT INTO {delta_table}") for statement in statements):
                 raise AssertionError(f"{view}: the forced cascade program writes no view delta")
             body = [
@@ -132,13 +146,15 @@ UPDATE dl.cwd_dim SET w = 7 WHERE grp = 'a';
                 preamble
                 + f"""
 CREATE TEMP VIEW expected AS {query};
+CREATE TEMP VIEW visible_rows AS
+    SELECT COLUMNS(lambda col: NOT starts_with(col, 'openivm_')) FROM {data_table};
 SELECT
-    (SELECT count(*) FROM ((FROM {data_table} EXCEPT ALL FROM expected)
-                           UNION ALL (FROM expected EXCEPT ALL FROM {data_table}))),
+    (SELECT count(*) FROM ((FROM visible_rows EXCEPT ALL FROM expected)
+                           UNION ALL (FROM expected EXCEPT ALL FROM visible_rows))),
     (SELECT count(*) FROM (
         SELECT * EXCLUDE (m), sum(m) FROM (
             SELECT * EXCLUDE (openivm_multiplicity, openivm_timestamp), openivm_multiplicity AS m FROM {delta_table}
-            UNION ALL BY NAME SELECT *, -1 AS m FROM expected
+            UNION ALL BY NAME SELECT *, -1 AS m FROM {data_table}
             UNION ALL BY NAME SELECT *, 1 AS m FROM read_parquet({sql_literal(str(old_rows))})
         ) GROUP BY ALL HAVING sum(m) <> 0)),
     (SELECT count(*) FROM {delta_table});

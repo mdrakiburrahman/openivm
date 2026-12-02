@@ -346,6 +346,20 @@ bool MetadataLocator::TestPoint(ClientContext &context, const string &point) {
 	return StringUtil::CIEquals(SqlUtils::GetStringSetting(context, openivm::TEST_FAIL_POINT_SETTING), point);
 }
 
+void MetadataLocator::ConcurrentCommit(ClientContext &context, const string &point) {
+	if (!TestPoint(context, point)) {
+		return;
+	}
+	Value sql;
+	if (!context.TryGetCurrentSetting(Identifier(openivm::TEST_CONCURRENT_SQL_SETTING), sql) || sql.IsNull() ||
+	    sql.ToString().empty()) {
+		throw InvalidInputException("openivm_test_fail_point '%s' requires openivm_test_concurrent_sql", point);
+	}
+	Connection writer(*context.db.get());
+	TransactionalMVLockState::ShareMutationOwner(context, *writer.context);
+	SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
+}
+
 void MetadataLocator::FailPoint(ClientContext &context, const string &point) {
 	if (TestPoint(context, point)) {
 		OPENIVM_DEBUG_PRINT("[METADATA] Fail point %s reached\n", point.c_str());

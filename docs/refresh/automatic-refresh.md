@@ -56,9 +56,13 @@ Returns a single row:
 | `refresh_interval` | BIGINT | Configured interval in seconds (NULL if manual) |
 | `last_refresh` | TIMESTAMP | Earliest source watermark, `MIN(last_update)` in `openivm_delta_tables` |
 | `next_refresh` | TIMESTAMP | Estimated next refresh (last_refresh + interval) |
-| `status` | VARCHAR | `idle`, or `refreshing` while the daemon is refreshing this view |
+| `status` | VARCHAR | `idle`, `refreshing` while the daemon runs this view, or `failed` after a scheduled attempt fails |
 | `effective_interval` | BIGINT | Current interval after backoff (same as configured if no backoff) |
 | `refresh_strategy` | VARCHAR | Stored refresh type, such as `aggregate_group`, `window_partition`, or `full_refresh` |
+| `last_error` | VARCHAR | Most recent scheduled refresh error for this view, or NULL |
+
+The daemon keeps errors in memory. An error is visible during retries and clears after a successful
+scheduled refresh, a later refresh that advances the view's watermark, or a daemon restart.
 
 ## Adaptive backoff
 

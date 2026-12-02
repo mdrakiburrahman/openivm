@@ -1389,18 +1389,18 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 
 static string BuildCurrentDiffGroupRecomputeSQL(const string &view_name, const string &data_table,
                                                 const string &view_query_sql, const vector<string> &group_columns,
-                                                const string &catalog_prefix = "", bool emit_cascade_delta = false,
-                                                const string &witnesses = "",
-                                                const GroupRecomputeOutputOptions &output = {},
-                                                SqlDialect dialect = SqlDialect::DUCKDB) {
+                                                const RowIdentity &identity, const string &catalog_prefix = "",
+                                                bool emit_cascade_delta = false, const string &witnesses = "",
+                                                const GroupRecomputeOutputOptions &output = {}) {
+	auto dialect = identity.dialect;
 	string current_temp = SqlUtils::QuoteIdentifier("openivm_current_" + view_name);
 	current_temp = QualifySparkRefreshStage(current_temp, data_table, dialect);
 	string affected_temp = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
-	string current = "SELECT *" + witnesses + " FROM " + current_temp;
-	string stored = "SELECT *" + witnesses + " FROM " + data_table;
-	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) + "\nFROM (\n  (" +
-	                        current + " EXCEPT ALL " + stored + ")\n  UNION ALL\n  (" + stored + " EXCEPT ALL " +
-	                        current + ")\n) openivm_changed";
+	// A group whose stored row differs only by case under the view's collation has still changed.
+	string rows = identity.DiffSelect(group_columns) + witnesses + " FROM ";
+	string changed_groups = "SELECT DISTINCT " + SqlUtils::JoinQuotedColumns(group_columns) + "\nFROM (\n  (" + rows +
+	                        current_temp + " EXCEPT ALL " + rows + data_table + ")\n  UNION ALL\n  (" + rows +
+	                        data_table + " EXCEPT ALL " + rows + current_temp + ")\n) openivm_changed";
 	string current_rows = "SELECT * FROM " + current_temp;
 	string sql = BuildRefreshStageSQL(current_temp, view_query_sql, dialect);
 	if (emit_cascade_delta) {
@@ -1731,6 +1731,38 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		// No index (e.g. DuckLake) — use group column names from metadata
 		keys = options.group_column_names;
 	}
+
+	vector<pair<string, LogicalType>> collated_keys;
+	if (SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, options.row_identity.collation)) {
+		auto types = options.row_identity.TypesOf(keys);
+		for (idx_t i = 0; i < keys.size(); i++) {
+			if (SqlUtils::IsCollatedString(types[i], "")) {
+				collated_keys.emplace_back(keys[i], types[i]);
+			}
+		}
+	}
+	auto group_key = [&](const string &column, const string &prefix) {
+		auto value = prefix + SqlUtils::QuoteIdentifier(column);
+		auto bound = std::find_if(collated_keys.begin(), collated_keys.end(),
+		                          [&](const auto &entry) { return StringUtil::CIEquals(column, entry.first); });
+		return bound == collated_keys.end() ? value : options.row_identity.CollatedKeySQL(value, bound->second);
+	};
+	auto group_match = [&](const string &left, const string &right) {
+		if (collated_keys.empty()) {
+			return SqlUtils::BuildNullSafeKeyPredicate(keys, left, right);
+		}
+		return StringUtil::Join(keys, keys.size(), " AND ", [&](const string &column) {
+			return group_key(column, left) + " IS NOT DISTINCT FROM " + group_key(column, right);
+		});
+	};
+	const auto group_keys =
+	    StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) { return group_key(column, ""); });
+	const auto projected_keys =
+	    collated_keys.empty() ? group_keys : StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) {
+		    auto quoted = SqlUtils::QuoteIdentifier(column);
+		    auto key = group_key(column, "");
+		    return key == quoted ? quoted : key + " AS " + quoted;
+	    });
 
 	unordered_set<std::string> keys_set(keys.begin(), keys.end());
 	vector<string> aggregates;
@@ -2066,7 +2098,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			return CompileGroupRecompute(
 			    *options.cascade_context, view_name, options.view_query_sql, options.group_column_names,
 			    *options.cascade_delta_specs, options.catalog_prefix,
-			    /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "", true, options.dialect);
+			    /*emit_cascade_delta=*/true, GroupRecomputeAffectedMode::SOURCE_DELTA, "", true, options.row_identity);
 		}
 		// Group-recompute strategy: delete affected groups, re-insert from original query.
 		// Always triggered by non-summable columns (LIST aggregates, VARCHAR literals,
@@ -2079,13 +2111,14 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			OPENIVM_DEBUG_PRINT("[CompileAggregateGroups] using current-diff "
 			                    "affected keys for '%s'\n",
 			                    view_name.c_str());
-			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, options.view_query_sql, keys) + sign_fixup;
+			return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, options.view_query_sql, keys,
+			                                         options.row_identity) +
+			       sign_fixup;
 		}
-		string keys_tuple = SqlUtils::JoinQuotedColumns(keys);
-		string match_delete = SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_tgt.");
-		string match_insert = SqlUtils::BuildNullSafeKeyPredicate(keys, "openivm_aff.", "openivm_recompute.");
+		string match_delete = group_match("openivm_aff.", "openivm_tgt.");
+		string match_insert = group_match("openivm_aff.", "openivm_recompute.");
 		string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
-		string affected = "select distinct " + keys_tuple + " from " + delta_view + delta_where;
+		string affected = "select distinct " + projected_keys + " from " + delta_view + delta_where;
 		// options.unique_index non-null means the DATA table carries the UNIQUE index that
 		// parser.cpp creates for AGGREGATE_GROUP / AGGREGATE_HAVING views. DuckDB's on-disk unique
 		// index keeps deleted keys for constraint checking within a transaction, so the plain
@@ -2108,7 +2141,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 
 	// CTE: consolidate deltas per group
 	string cte_select_string = "select ";
-	cte_select_string += SqlUtils::JoinQuotedColumns(keys) + ", ";
+	cte_select_string += projected_keys + ", ";
 	for (auto &column : aggregates) {
 		if (quoted_derived_output_expressions.count(column)) {
 			continue;
@@ -2133,13 +2166,13 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		cte_from_string += " WHERE " + delta_ts_filter;
 	}
 	cte_from_string += "\n";
-	string cte_group_by_string = "group by " + SqlUtils::JoinQuotedColumns(keys);
+	string cte_group_by_string = "group by " + group_keys;
 
 	string cte_body = cte_select_string + cte_from_string + cte_group_by_string;
 
 	// MERGE updates existing groups and inserts new groups.
 	// Uses IS NOT DISTINCT FROM for NULL-safe key matching.
-	string on_clause = SqlUtils::BuildNullSafeKeyPredicate(keys, "v.", "d.");
+	string on_clause = group_match("v.", "d.");
 
 	auto &derived_cols = decomp.derived_cols;
 	auto &d_sum_cols = decomp.sum_cols;
@@ -2699,20 +2732,20 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	return result;
 }
 
-string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, const string &view_name,
-                                 const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                 const string &delta_ts_filter, const string &catalog_prefix, bool insert_only,
-                                 string *appended_rows) {
+string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
+                                 const vector<LogicalType> &column_types, const string &delta_ts_filter,
+                                 const string &catalog_prefix, bool insert_only, string *appended_rows,
+                                 const RowIdentity &identity) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 	string delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
-	return CompileProjectionDelta(context, dialect, data_table, delta_view, column_names, column_types, delta_ts_filter,
-	                              insert_only, appended_rows);
+	return CompileProjectionDelta(data_table, delta_view, column_names, column_types, delta_ts_filter, insert_only,
+	                              appended_rows, identity);
 }
 
-string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
-                              const string &delta_view, const vector<string> &column_names,
+string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter, bool insert_only,
-                              string *appended_rows, bool name_insert_columns, const string &net_table) {
+                              string *appended_rows, const RowIdentity &identity, bool name_insert_columns,
+                              const string &net_table) {
 	string mul = string(openivm::MULTIPLICITY_COL);
 	string ts_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 
@@ -2743,8 +2776,7 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 	// merges values that projections can still tell apart: collated strings, signed zeros,
 	// interval components and such values nested in composite types.
 	D_ASSERT(column_names.size() == column_types.size());
-	const bool native = dialect == SqlDialect::DUCKDB;
-	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
+	const bool native = identity.dialect == SqlDialect::DUCKDB;
 	vector<string> net_columns, group_keys, row_keys, match_keys, identity_filters;
 	string identity_columns;
 	idx_t next_identity_index = 0;
@@ -2754,7 +2786,8 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		}
 		auto column = SqlUtils::QuoteIdentifier(column_names[index]);
 		const auto &type = column_types[index];
-		if (native && SqlUtils::IsCollatedString(type, default_collation)) {
+		if (native && type.id() == LogicalTypeId::VARCHAR &&
+		    SqlUtils::ContainsCollatedString(type, identity.collation)) {
 			// Group, match and rank collated strings by their bytes alone. This keeps distinct spellings apart
 			// and avoids applying the collation to every row of the view while joining it.
 			auto binary = [](const string &value) {
@@ -2770,17 +2803,17 @@ string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const 
 		group_keys.push_back(column);
 		row_keys.push_back(column);
 		match_keys.push_back("v." + column + " IS NOT DISTINCT FROM d." + column);
-		auto identity = [&](const string &value) {
-			return SqlUtils::ComparisonIdentitySQL(value, type, dialect, default_collation);
+		auto comparison_key = [&](const string &value) {
+			return SqlUtils::ComparisonIdentitySQL(value, type, identity.dialect, identity.collation);
 		};
-		auto unqualified = identity(column);
+		auto unqualified = comparison_key(column);
 		if (unqualified.empty()) {
 			continue;
 		}
 		group_keys.push_back(unqualified);
 		if (!native) {
-			match_keys.push_back("(" + identity("v." + column) + ") IS NOT DISTINCT FROM (" + identity("d." + column) +
-			                     ")");
+			match_keys.push_back("(" + comparison_key("v." + column) + ") IS NOT DISTINCT FROM (" +
+			                     comparison_key("d." + column) + ")");
 			row_keys.push_back(unqualified);
 			continue;
 		}
@@ -2888,8 +2921,9 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const vector<string> &group_columns,
                              const vector<GroupRecomputeDeltaSpec> &delta_table_specs, const string &catalog_prefix,
                              bool emit_cascade_delta, GroupRecomputeAffectedMode affected_mode,
-                             const string &affected_query_sql, bool has_source_deletes, SqlDialect dialect,
+                             const string &affected_query_sql, bool has_source_deletes, const RowIdentity &identity,
                              const GroupRecomputeOutputOptions &output) {
+	auto dialect = identity.dialect;
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 	D_ASSERT(!output.render_query ||
 	         (affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS && !emit_cascade_delta));
@@ -2907,9 +2941,9 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 		const auto &query = output.render_query ? (rendered = output.render_query(view_query_sql, output.data_columns))
 		                                        : view_query_sql;
 		const auto &identity_source = output.identity_source.empty() ? data_table : output.identity_source;
-		return BuildCurrentDiffGroupRecomputeSQL(
-		    view_name, data_table, query, group_columns, catalog_prefix, emit_cascade_delta,
-		    RepresentationWitnesses(context, identity_source, dialect), output, dialect);
+		return BuildCurrentDiffGroupRecomputeSQL(view_name, data_table, query, group_columns, identity, catalog_prefix,
+		                                         emit_cascade_delta,
+		                                         RepresentationWitnesses(context, identity_source, dialect), output);
 	};
 
 	string affected_temp_table = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);

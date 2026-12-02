@@ -201,6 +201,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Native programs retain this gate until commit/rollback; the staged executor acquires
 	// its re-entrant guard before suspending the caller transaction.
 	TransactionalMVLockState::Get(context).AcquireMutationLock();
+	// Captured once for planning, the metadata row and the program's executors (OPENIVM_DDL_COLLATION_PREFIX).
+	const auto creation_collation = Settings::Get<DefaultCollationSetting>(context);
+	ScopedDefaultCollation planning_collation(context, Value(creation_collation));
 	auto &parse_data_ref = dynamic_cast<MaterializedViewParseData &>(*parse_data);
 	auto statement = dynamic_cast<SQLStatement *>(parse_data_ref.statement.get());
 
@@ -490,6 +493,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	string having_predicate;             // HAVING predicate as SQL (for VIEW WHERE clause, empty if no HAVING)
 	bool lpts_fallback = false;          // set when LPTS can't serialize the plan and we fall back to SQL
 	bool stored_query_has_top_k = false; // a TOP_N/LIMIT remains below the published ORDER BY/LIMIT
+	bool window_reads_top_k = false;     // a window reads a nested top-k; its partitions come from the stored plan
+	vector<string> topk_window_partitions;
 	bool stored_query_has_aggregate_filter = false;
 	bool pre_rewrite_has_aggregate_filter = false;
 	bool has_hidden_minmax_having = false;
@@ -526,13 +531,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// Hidden sort outputs need the same aggregate state as visible outputs.
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		StripPublicationModifiers(context, select_plan, output_names, top_k_suffix, top_k_order_suffix);
-		if (target_is_ducklake || !top_k_order_suffix.empty()) {
-			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
-			original_output_names = IdentifiersToStrings(
-			    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
-			original_output_types = select_planner.types;
-		}
-		stored_query_has_top_k = TotalizeTopKOrders(*select_plan);
+		stored_query_has_top_k = TotalizeTopKOrders(context, *select_planner.binder, *select_plan);
 		RewriteNonFiniteSumInputs(context, *select_planner.binder, select_plan);
 		// HAVING must reuse these state bindings without replacing their semantic aliases.
 		InjectDerivedAggregateInputs(select_plan);
@@ -543,12 +542,24 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// Expose SUM's non-NULL counts after HAVING and hidden ordering outputs.
 		InjectSumNonNullCounts(context, select_plan);
 		InjectGroupSignCounts(context, *select_planner.binder, select_plan);
+		InjectHiddenWindowPartitionKeys(*select_plan);
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		ValidateMaterializedViewOutputNames(select_output_names, output_names, visible_output_count);
 
 		select_plan->ResolveOperatorTypes();
 		output_types = select_plan->types;
 		auto post_rewrite_facts = BuildCreateMVPlanFacts(select_plan.get(), current_catalog);
+		window_reads_top_k = !post_rewrite_facts.windows.empty() && WindowNeedsTopKScope(*select_plan);
+		if (target_is_ducklake || !top_k_order_suffix.empty() ||
+		    (window_reads_top_k && !post_rewrite_facts.ducklake_table_info.empty())) {
+			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
+			original_output_names = IdentifiersToStrings(
+			    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
+			original_output_types = select_planner.types;
+		}
+		if (window_reads_top_k) {
+			topk_window_partitions = TopKWindowPartitionColumns(*select_plan, output_names);
+		}
 		if (select_rewrite_needs.distinct && !post_rewrite_facts.aggregates.empty()) {
 			auto &aggregate = *post_rewrite_facts.aggregates.front();
 			for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
@@ -1177,16 +1188,17 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 	}
 	auto lineage_start = create_profile_now();
-	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source);
-	idx_t lineage_entry_count = 0;
-	string lineage_json = BuildDeltaViewModelLineageJson(view_model, lineage_entry_count);
-	int64_t lineage_duration_ms =
-	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lineage_start).count();
-	string model_profile_detail =
-	    create_profile_enabled ? BuildDeltaViewModelProfileDetail(view_model, lineage_entry_count) : string();
+	if (lpts_fallback) {
+		// The original SQL lacks the totalized top-k order and hidden keys used by the partition proof.
+		topk_window_partitions.clear();
+	}
+	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source, window_reads_top_k,
+	                              topk_window_partitions);
 	RefreshType refresh_type = view_model.type;
-	const bool ducklake_window_partition =
+	// A window over a nested top-k keeps the LPTS SQL with its totalized order and hidden keys.
+	const bool ducklake_backed_window =
 	    refresh_type == RefreshType::WINDOW_PARTITION && (target_is_ducklake || !facts.ducklake_table_info.empty());
+	const bool ducklake_window_partition = ducklake_backed_window && !window_reads_top_k;
 	if (ducklake_window_partition && !lpts_fallback) {
 		view_query = original_view_query;
 		lpts_fallback = true;
@@ -1196,12 +1208,26 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	const bool ducklake_outer_bound = ducklake_window_partition && top_k_suffix.size() > top_k_order_suffix.size();
 	const bool stored_window_order = ducklake_window_partition && !top_k_order_suffix.empty() &&
 	                                 !CanOrderOriginalOutputs(top_k_order_suffix, output_names, original_output_names);
-	if (ducklake_outer_bound || stored_window_order) {
-		// A refill or a shift in ordinal can affect a partition absent from the source delta.
+	stored_query_retains_top_k |= ducklake_outer_bound;
+	if (refresh_type == RefreshType::WINDOW_PARTITION && stored_query_retains_top_k &&
+	    top_k_suffix.size() > top_k_order_suffix.size()) {
+		// A stored outer bound can refill from a partition absent from the source delta.
 		view_model.window_requires_result_diff = true;
-		stored_query_retains_top_k |= ducklake_outer_bound;
-		OPENIVM_DEBUG_PRINT("[CREATE MV] Diffing DuckLake window results for a stored bound or order\n");
+		view_model.window_lineage.ops.clear();
+		view_model.window_lineage.ops.emplace_back();
+		view_model.window_lineage.ops.back().kind = WindowLineageKind::ALL_PARTITIONS;
+		OPENIVM_DEBUG_PRINT("[CREATE MV] Diffing window results for a stored outer selection\n");
 	}
+	if (stored_window_order) {
+		// A shift in ordinal can affect a partition absent from the source delta.
+		view_model.window_requires_result_diff = true;
+	}
+	idx_t lineage_entry_count = 0;
+	string lineage_json = BuildDeltaViewModelLineageJson(view_model, lineage_entry_count);
+	int64_t lineage_duration_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lineage_start).count();
+	string model_profile_detail =
+	    create_profile_enabled ? BuildDeltaViewModelProfileDetail(view_model, lineage_entry_count) : string();
 	// An ordered stored query may use sort expressions unavailable from its output.
 	// Rank the ordered result before materializing it so publication can preserve
 	// the final order without rebinding those expressions against the data table.
@@ -1240,6 +1266,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
 	const auto &physical_output_names = use_original_output_layout ? original_output_names : output_names;
 	const auto &physical_output_types = use_original_output_layout ? original_output_types : output_types;
+	const bool restore_public_window_names = ducklake_backed_window && window_reads_top_k && !lpts_fallback;
 	add_create_profile_step("create_compile_classification", classification_start, model_profile_detail);
 
 	DebugPrintDeltaViewModel(view_model, analysis, aggregate_columns.size());
@@ -1358,6 +1385,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    !target_is_ducklake && dependency_metadata.HasDownstreamViews(view_name, false, transaction_state);
 	}
 	vector<string> replacement_delta_projection;
+	vector<string> retained_publication_columns;
+	vector<string> replacement_public_names;
 	string preserved_delta = SqlUtils::QuoteIdentifier("openivm_replace_delta_" + view_name);
 	string creation_timestamp = Value::TIMESTAMP(Timestamp::GetCurrentTimestamp()).ToSQLString() + "::TIMESTAMP";
 	if (has_downstream_views) {
@@ -1366,12 +1395,11 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		Planner replacement_planner(context);
 		replacement_planner.CreatePlan(std::move(replacement_parser.statements[0]));
 		vector<string> old_names, old_visible, new_visible;
-		vector<LogicalType> old_visible_types, new_visible_types;
+		vector<LogicalType> new_visible_types;
 		auto record_old_column = [&](const ColumnDefinition &column) {
 			old_names.push_back(column.Name().GetIdentifierName());
 			if (!IncrementalTableNames::IsInternalColumn(column.Name().GetIdentifierName())) {
 				old_visible.push_back(column.Name().GetIdentifierName());
-				old_visible_types.push_back(column.Type());
 			}
 		};
 		if (target_is_ducklake) {
@@ -1396,17 +1424,67 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		for (idx_t i = 0; i < replacement_planner.names.size(); i++) {
 			auto &name = replacement_planner.names[i].GetIdentifierName();
+			auto old_name = name;
 			if (!IncrementalTableNames::IsInternalColumn(name)) {
+				if (restore_public_window_names && new_visible.size() < old_visible.size()) {
+					old_name = old_visible[new_visible.size()];
+				}
 				new_visible.push_back(name);
 				new_visible_types.push_back(replacement_planner.types[i]);
 			}
 			auto column = SqlUtils::QuoteIdentifier(name);
-			replacement_delta_projection.push_back(
-			    std::find(old_names.begin(), old_names.end(), name) != old_names.end() ? column : "NULL AS " + column);
+			if (std::find(old_names.begin(), old_names.end(), old_name) == old_names.end()) {
+				replacement_delta_projection.push_back("NULL AS " + column);
+			} else {
+				replacement_delta_projection.push_back(
+				    old_name == name ? column : SqlUtils::QuoteIdentifier(old_name) + " AS " + column);
+			}
 		}
-		if (old_visible != new_visible || old_visible_types != new_visible_types) {
+		vector<string> old_public_names;
+		vector<LogicalType> old_public_types;
+		if (target_is_ducklake) {
+			auto old_public = SqlUtils::QueryOrThrow(con, "SELECT * FROM " + qvn + " LIMIT 0",
+			                                         "Could not read the public schema of '%s': %s", view_name);
+			old_public_names = IdentifiersToStrings(old_public->GetNames());
+			old_public_types = old_public->GetTypes();
+		} else {
+			auto &old_public = Catalog::GetEntry<ViewCatalogEntry>(
+			    context, QualifiedName(Identifier(view_target_catalog), Identifier(view_target_schema),
+			                           Identifier(sql_view_name)));
+			old_public.BindView(context);
+			auto columns = old_public.GetColumnInfo();
+			old_public_names = IdentifiersToStrings(columns->names);
+			old_public_types = columns->types;
+		}
+		const auto &public_names = restore_public_window_names ? original_output_names : new_visible;
+		const auto &public_types = restore_public_window_names ? original_output_types : new_visible_types;
+		if (old_public_names != public_names || old_public_types != public_types) {
 			throw BinderException(
 			    "Cannot change the visible schema of materialized view '%s' while dependent views exist", view_name);
+		}
+		if (new_visible != old_visible || old_public_names != old_visible) {
+			replacement_public_names = std::move(old_public_names);
+			auto record_publication = [&](const ColumnDefinition &column) {
+				retained_publication_columns.push_back(column.Name().GetIdentifierName());
+			};
+			if (target_is_ducklake) {
+				auto old_publication =
+				    con.TableInfo(Identifier(internal_target_catalog), Identifier(internal_target_schema),
+				                  Identifier(PublishedViewName(view_name)));
+				if (!old_publication) {
+					throw CatalogException("Missing publication table for materialized view '%s'", view_name);
+				}
+				for (auto &column : old_publication->columns) {
+					record_publication(column);
+				}
+			} else {
+				auto &old_publication = Catalog::GetEntry<TableCatalogEntry>(
+				    context, QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
+				                           Identifier(PublishedViewName(view_name))));
+				for (auto &column : old_publication.GetColumns().Logical()) {
+					record_publication(column);
+				}
+			}
 		}
 	}
 	if (preserve_consumer_deltas) {
@@ -1456,9 +1534,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	string group_cols_val = ViewListSqlLiteralOrNull(cols_to_store, analysis.found_window, window_requires_result_diff);
 	if (ducklake_window_partition) {
 		// The stored original SQL binds partition equality under the creation collation.
-		auto creation_collation = Value(Settings::Get<DefaultCollationSetting>(context));
 		group_cols_val = Value(RefreshMetadata::SerializeWindowColumns(cols_to_store, window_requires_result_diff,
-		                                                               false, creation_collation))
+		                                                               false, Value(creation_collation)))
 		                     .ToSQLString();
 	}
 	string window_order_cols_val = ViewListSqlLiteralOrNull(window_order_columns, true);
@@ -1488,7 +1565,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	    "refresh_interval, refresh_in_progress, group_columns, window_order_columns, aggregate_types, "
 	    "having_predicate, group_recompute_affected_mode, "
 	    "group_recompute_source_occurrences_json, has_full_outer, "
-	    "full_outer_join_cols, internal_schema) values ('" +
+	    "full_outer_join_cols, internal_schema, default_collation) values ('" +
 	    SqlUtils::EscapeSingleQuotes(view_name) + "', '" + SqlUtils::EscapeSingleQuotes(sql_view_name) + "', '" +
 	    SqlUtils::EscapeSingleQuotes(view_target_catalog) + "', '" + SqlUtils::EscapeSingleQuotes(view_target_schema) +
 	    "', '" + SqlUtils::EscapeSingleQuotes(view_query) + "', " + to_string((int)refresh_type) + ", " +
@@ -1497,7 +1574,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	    ", false, " + group_cols_val + ", " + window_order_cols_val + ", " + agg_types_val + ", " + having_val + ", " +
 	    group_recompute_mode_val + ", " + group_recompute_source_occurrences_val + ", " +
 	    (analysis.found_full_outer ? "true" : "false") + ", " + full_outer_join_cols_val + ", " +
-	    (internal_schema.empty() ? string("null") : Value(internal_schema).ToSQLString()) + ")";
+	    (internal_schema.empty() ? string("null") : Value(internal_schema).ToSQLString()) + ", " +
+	    Value(creation_collation).ToSQLString() + ")";
 	for (auto &statement : MetadataLocator::ReplaceRowsSQL(
 	         metadata_location, view_row_sql, "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'")) {
 		metadata_ddl.push_back(statement);
@@ -1591,11 +1669,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		emit_aux("create_mv_semi_anti_aux", meta.aux_table, "semi_anti_aux_meta_json", RefreshMetadata::ToJson(meta),
 		         [&](const string &aux_target) {
 			         auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, qualify_source);
-			         RowIdentity identity;
-			         if (meta.derived_left) {
-				         identity = BindRefreshRowIdentity(context, SqlDialect::DUCKDB, left_source, meta.left_alias,
-				                                           meta.left_cols, meta.left_exprs);
-			         }
+			         auto identity = BindRefreshRowIdentity(context, SqlDialect::DUCKDB, left_source, meta.left_alias,
+			                                                meta.left_cols, meta.left_exprs);
 			         return BuildSemiAntiAuxStateCreateSQL(
 			             aux_target, left_source, meta.left_alias,
 			             SemiAntiInputRelation(meta.right_table, meta.derived_right, qualify_source), meta.right_alias,
@@ -1760,16 +1835,29 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		    SqlUtils::EscapeSingleQuotes(source_schema_val) + "', " + source_table_id_val + ", " + delta_schema_val +
 		    ", " + delta_table_name_val + ")");
 	}
+	const bool collated_identifiers = SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, creation_collation);
 	vector<string> source_metadata_ddl;
 	if (!source_metadata_values.empty()) {
-		source_metadata_ddl = MetadataLocator::ReplaceRowsSQL(
-		    metadata_location,
-		    "insert or replace into " + string(openivm::DELTA_TABLES_TABLE) +
-		        " (view_name, table_name, last_update, catalog_type, last_snapshot_id, "
-		        "last_refresh_ts, source_catalog, source_schema, source_table_id, delta_schema, delta_table_name) "
-		        "values " +
-		        StringUtil::Join(source_metadata_values, ", "),
-		    "view_name = '" + SqlUtils::EscapeSingleQuotes(view_name) + "'");
+		auto insert =
+		    "into " + string(openivm::DELTA_TABLES_TABLE) +
+		    " (view_name, table_name, last_update, catalog_type, last_snapshot_id, "
+		    "last_refresh_ts, source_catalog, source_schema, source_table_id, delta_schema, delta_table_name) "
+		    "values " +
+		    StringUtil::Join(source_metadata_values, ", ");
+		auto view_key_filter = "view_name = " + Value(view_name).ToSQLString();
+		if (collated_identifiers) {
+			// INSERT OR REPLACE uses the session collation for its conflict keys. CREATE OR REPLACE
+			// already removed the old rows. A retry of an interrupted CREATE may also need cleanup.
+			if (!parse_data_ref.is_replace) {
+				source_metadata_ddl.push_back(
+				    "DELETE FROM " + string(openivm::DELTA_TABLES_TABLE) +
+				    " WHERE view_name COLLATE \"binary\" = " + Value(view_name).ToSQLString());
+			}
+			source_metadata_ddl.push_back("insert " + insert);
+		} else {
+			source_metadata_ddl =
+			    MetadataLocator::ReplaceRowsSQL(metadata_location, "insert or replace " + insert, view_key_filter);
+		}
 	}
 
 	const string files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
@@ -1947,6 +2035,24 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		visible_columns.push_back(openivm::PUBLISHED_ORDINAL_COL);
 		visible_types.push_back(LogicalType::BIGINT);
+		if (!retained_publication_columns.empty() && retained_publication_columns != visible_columns) {
+			// A consumer still binds the publication's physical schema, even when the new
+			// maintenance query uses normalized names for the same public columns.
+			if (retained_publication_columns.size() != visible_columns.size()) {
+				throw CatalogException("Invalid retained publication schema for materialized view '%s'", view_name);
+			}
+			vector<string> projection;
+			for (idx_t i = 0; i < visible_columns.size(); i++) {
+				projection.push_back(SqlUtils::QuoteIdentifier(visible_columns[i]) + " AS " +
+				                     SqlUtils::QuoteIdentifier(retained_publication_columns[i]));
+			}
+			published_query = "SELECT " + StringUtil::Join(projection, ", ") + " FROM (" + published_query +
+			                  ") openivm_replacement_publication";
+			if (!top_k_view_suffix.empty()) {
+				published_query += ordinal_order;
+			}
+			visible_columns = std::move(retained_publication_columns);
+		}
 		if (parse_data_ref.is_replace && !has_downstream_views && !target_is_ducklake) {
 			ddl.push_back("DROP TABLE IF EXISTS " + published);
 			ddl.push_back("DROP TABLE IF EXISTS " + published_delta);
@@ -1980,18 +2086,25 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		if (parse_data_ref.is_replace) {
 			ddl.push_back(BuildPublishViewSQL(
-			    context, view_name, internal_catalog_prefix, published_query, visible_columns, visible_types,
-			    target_is_ducklake, SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {},
-			    creation_timestamp, SqlDialect::DUCKDB, "", "",
-			    RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)));
+			    view_name, internal_catalog_prefix, published_query, visible_columns, visible_types, target_is_ducklake,
+			    SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {}, creation_timestamp,
+			    SqlDialect::DUCKDB, "", "", RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE), false,
+			    false, RowIdentity {creation_collation, SqlDialect::DUCKDB}));
 		}
 		aux_metadata_ddl.push_back(BuildUpdateViewJsonSQL("published_query", published_query, view_name));
 		// DuckLake stores uncollated columns. The user-facing view applies the output collations again,
 		// while refresh keeps reading the stored bytes directly.
 		auto restored_collations = target_is_ducklake ? DuckLakeCollatedOutputsSQL(visible_columns, visible_types) : "";
+		string public_aliases;
+		const auto &public_names = restore_public_window_names ? original_output_names : replacement_public_names;
+		if (!public_names.empty() &&
+		    !std::equal(public_names.begin(), public_names.end(), visible_columns.begin(), visible_columns.end() - 1)) {
+			// Publication can retain normalized names when the replacement uses the original ones.
+			public_aliases = " (" + SqlUtils::JoinQuotedColumns(public_names) + ")";
+		}
 		ddl.push_back(string(staged_cross_catalog_replace ? "CREATE OR REPLACE VIEW " : "CREATE VIEW ") + qvn +
-		              " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ")" + restored_collations +
-		              " FROM " + published + (top_k_order_suffix.empty() ? "" : ordinal_order));
+		              public_aliases + " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ")" +
+		              restored_collations + " FROM " + published + (top_k_order_suffix.empty() ? "" : ordinal_order));
 		add_cleanup(string(snapshot_publication ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + published);
 		add_cleanup("DROP TABLE IF EXISTS " + published_delta);
 	}
@@ -2050,18 +2163,20 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		bool local_source = Catalog::GetCatalog(context, Identifier(source.catalog_name)).IsDuckCatalog() &&
 		                    !IncrementalTableNames::IsMaintenanceTable(table_name);
 		if (local_source) {
-			create_delta +=
-			    ";\n" + RefreshMetadata::SourceDeltaMappingDDL(source.catalog_name, source.schema_name, table_name,
-			                                                   placement.schema_name, placement.table_name);
+			create_delta += ";\n" + RefreshMetadata::SourceDeltaMappingDDL(source.catalog_name, source.schema_name,
+			                                                               table_name, placement.schema_name,
+			                                                               placement.table_name, collated_identifiers);
 		}
 		auto mapping_probe =
 		    local_source
 		        ? "SELECT CASE WHEN EXISTS (SELECT 1 FROM " +
 		              SqlUtils::FullName(source.catalog_name, DEFAULT_SCHEMA, openivm::SOURCE_DELTA_MAP_TABLE) +
-		              " WHERE source_schema = " + Value(StringUtil::Lower(source.schema_name)).ToSQLString() +
-		              " AND table_name = " + Value(StringUtil::Lower(SqlUtils::DeltaName(table_name))).ToSQLString() +
-		              " AND delta_schema = " + Value(placement.schema_name).ToSQLString() +
-		              " AND delta_table_name = " + Value(placement.table_name).ToSQLString() +
+		              " WHERE source_schema COLLATE \"binary\" = " +
+		              Value(StringUtil::Lower(source.schema_name)).ToSQLString() +
+		              " AND table_name COLLATE \"binary\" = " +
+		              Value(StringUtil::Lower(SqlUtils::DeltaName(table_name))).ToSQLString() +
+		              " AND delta_schema COLLATE \"binary\" = " + Value(placement.schema_name).ToSQLString() +
+		              " AND delta_table_name COLLATE \"binary\" = " + Value(placement.table_name).ToSQLString() +
 		              ") THEN true ELSE error('Source delta mapping is not initialized') END"
 		        : string();
 		auto allocated = InitializeSourceDelta(context, con, source_delta, create_delta, mapping_probe);
@@ -2160,7 +2275,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		string snapshot_catalog = SqlUtils::QuoteIdentifier(entry.first);
 		ddl.push_back("UPDATE " + string(openivm::DELTA_TABLES_TABLE) + " SET last_snapshot_id = (SELECT id FROM " +
 		              snapshot_catalog + ".current_snapshot()) WHERE view_name = '" +
-		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name IN (" +
+		              SqlUtils::EscapeSingleQuotes(view_name) + "' AND table_name COLLATE \"binary\" IN (" +
 		              StringUtil::Join(table_literals, ", ") + ")");
 	}
 
@@ -2321,6 +2436,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// This replaces the fragile thread-local pending-DDL mechanism.
 	result.parameters.push_back(Value(string(OPENIVM_DDL_PROFILE_TABLE_PREFIX) +
 	                                  SqlUtils::FullName(default_db, default_schema, openivm::PROFILE_TABLE)));
+	result.parameters.push_back(Value(string(OPENIVM_DDL_COLLATION_PREFIX) + creation_collation));
 	for (auto &q : ddl) {
 		result.parameters.push_back(Value(q));
 	}
@@ -2952,7 +3068,8 @@ void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement 
 			    .Register(input.context, get.parameters, info.view_key, info.metadata_catalog, info.metadata_schema);
 			auto program =
 			    RenderTransactionalDDL(input.context, get.parameters, info.metadata_catalog, info.metadata_schema);
-			statement.plan = BindLifecycleProgram(input.context, input.binder, program);
+			statement.plan =
+			    BindLifecycleProgram(input.context, input.binder, program, ProgramCreationCollation(get.parameters));
 			return;
 		}
 	}

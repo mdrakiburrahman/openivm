@@ -35,7 +35,11 @@ namespace duckdb {
 
 static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context, TableFunctionBindInput &input,
                                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
-	// ComputeDelta(view_catalog_name, view_schema_name, view_name)
+	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
+	if (input.inputs.size() == 4 && (input.inputs[3].IsNull() || StringValue::Get(input.inputs[3]) !=
+	                                                                 openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS)) {
+		throw BinderException("Unknown ComputeDelta mode: %s", input.inputs[3].ToSQLString());
+	}
 	string view_catalog_name = StringValue::Get(input.inputs[0]);
 	string view_name = StringValue::Get(input.inputs[2]);
 	OPENIVM_DEBUG_PRINT("View to be incrementally maintained: %s \n", view_name.c_str());
@@ -103,8 +107,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	     "testing only: simulate a crash at a refresh protocol step (after_intent, after_view_delta, "
 	     "before_data_commit, after_data_commit), a failing data statement (data_statement_error), a lease takeover "
 	     "(lease_lost_before_data, lease_lost_mid_data, lease_lost_before_watermark) or a concurrent commit "
-	     "(concurrent_commit_before_data, concurrent_commit_after_data, or concurrent_commit_then_data_error after the "
-	     "interruption marker, followed by a failing data statement)",
+	     "(concurrent_commit_before_data, concurrent_commit_after_data, concurrent_commit_then_data_error after the "
+	     "interruption marker, followed by a failing data statement, or concurrent_commit_before_create between "
+	     "planning and running a CREATE MATERIALIZED VIEW program)",
 	     LogicalType::VARCHAR, Value("")},
 	    {openivm::TEST_CONCURRENT_SQL_SETTING,
 	     "testing only: SQL that a concurrent_commit_* fail point commits from another connection during the first "
@@ -208,8 +213,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    }
 		    auto seconds = parameter.IsNull() ? RefreshDaemon::DEFAULT_WAKE_SECONDS : parameter.GetValue<int64_t>();
 		    if (seconds < 1 || seconds > RefreshDaemon::MAX_WAKE_SECONDS) {
-			    throw InvalidInputException("%s must be between 1 and %lld", RefreshDaemon::WAKE_SECONDS_SETTING,
-			                                static_cast<long long>(RefreshDaemon::MAX_WAKE_SECONDS));
+			    throw InvalidInputException("%s must be between 1 and %s", RefreshDaemon::WAKE_SECONDS_SETTING,
+			                                to_string(RefreshDaemon::MAX_WAKE_SECONDS));
 		    }
 		    parameter = Value::BIGINT(seconds);
 		    auto daemon = RefreshDaemon::Get(*context.db);
@@ -267,6 +272,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	db_config.AddExtensionOption("openivm_match_log_retention", "max rows per query_hash retained in openivm_match_log",
 	                             LogicalType::BIGINT, Value::BIGINT(50));
+	{
+		// Internal: hidden like debug options, session-only; the callback rejects unregistered ids.
+		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
+		                                  "default_collation and back",
+		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
+		                                  /*is_debug_p=*/true, /*is_deprecated_p=*/false);
+		refresh_collation.supports_global = false;
+		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
+	}
 	Connection con(instance);
 	// Upgrade existing metadata in the schema that already holds it.
 	try {
@@ -311,9 +325,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(DropEntryFunction(CatalogType::TABLE_ENTRY));
 	loader.RegisterFunction(DropEntryFunction(CatalogType::SCHEMA_ENTRY));
 
-	loader.RegisterFunction(TableFunction("ComputeDelta",
-	                                      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                                      ComputeDeltaFunction, ComputeDeltaBind));
+	// ComputeDelta(view_catalog_name, view_schema_name, view_name[, mode])
+	TableFunctionSet compute_delta(Identifier("ComputeDelta"));
+	vector<LogicalType> arguments(3, LogicalType::VARCHAR);
+	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
+	arguments.push_back(LogicalType::VARCHAR);
+	compute_delta.AddFunction(TableFunction(arguments, ComputeDeltaFunction, ComputeDeltaBind));
+	loader.RegisterFunction(compute_delta);
 
 	// openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR)
 	//   → (refresh_type INTEGER, refresh_type_name VARCHAR, stmt_order INTEGER,
@@ -407,11 +425,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    // Get the earliest last_update across all delta tables for this view
 		    auto last_update_result = con.Query("SELECT MIN(last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
 		                                        " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'");
+		    Value watermark;
+		    if (!last_update_result->HasError() && last_update_result->RowCount() > 0) {
+			    watermark = last_update_result->Collection().GetValue(0, 0);
+		    }
 		    string last_refresh = "NULL";
 		    string next_refresh = "NULL";
-		    if (!last_update_result->HasError() && last_update_result->RowCount() > 0 &&
-		        !last_update_result->Collection().GetValue(0, 0).IsNull()) {
-			    last_refresh = "'" + last_update_result->Collection().GetValue(0, 0).ToString() + "'";
+		    if (!watermark.IsNull()) {
+			    last_refresh = "'" + watermark.ToString() + "'";
 			    if (interval > 0) {
 				    next_refresh = last_refresh + "::TIMESTAMP + INTERVAL '" + to_string(interval) + " seconds'";
 			    }
@@ -422,14 +443,19 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    // Check daemon status
 		    string status = "'idle'";
 		    string effective_interval = interval_str;
+		    string last_error = "NULL::VARCHAR";
 		    auto daemon = RefreshDaemon::Get(*context.db);
-		    if (daemon) {
-			    if (daemon->IsRefreshing(view_key)) {
+		    if (daemon && interval > 0) {
+			    auto scheduled = daemon->GetViewStatus(view_key, watermark);
+			    if (!scheduled.last_error.empty()) {
+				    last_error = Value(scheduled.last_error).ToSQLString();
+				    status = "'failed'";
+			    }
+			    if (scheduled.refreshing) {
 				    status = "'refreshing'";
 			    }
-			    auto eff = daemon->GetEffectiveInterval(view_key);
-			    if (eff > 0) {
-				    effective_interval = to_string(eff);
+			    if (scheduled.effective_interval > 0) {
+				    effective_interval = to_string(scheduled.effective_interval);
 			    }
 		    }
 
@@ -443,7 +469,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    return "SELECT " + parameters.values[0].ToSQLString() + " AS view_name, " + interval_str +
 		           " AS refresh_interval, " + last_refresh + " AS last_refresh, " + next_refresh +
 		           " AS next_refresh, " + status + " AS status, " + effective_interval + " AS effective_interval, " +
-		           strategy_str + " AS refresh_strategy;";
+		           strategy_str + " AS refresh_strategy, " + last_error + " AS last_error;";
 	    },
 	    {LogicalType::VARCHAR}));
 

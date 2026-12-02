@@ -8,7 +8,6 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -135,12 +134,12 @@ bool PublishedDeltaHasConsumers(Connection &con, const string &view_name, const 
 	return probe->Collection().GetValue(0, 0).GetValue<bool>();
 }
 
-string BuildPublishViewSQL(ClientContext &context, const string &view_name, const string &prefix, const string &query,
+string BuildPublishViewSQL(const string &view_name, const string &prefix, const string &query,
                            const vector<string> &columns, const vector<LogicalType> &column_types, bool ducklake,
                            const string &metadata_table, const vector<string> &scope_columns,
                            const string &timestamp_sql, SqlDialect dialect, const string &appended_rows,
                            const string &scope_rows, const vector<string> &delta_metadata_tables, bool consumers_absent,
-                           bool private_connection, const string &previous_rows) {
+                           bool private_connection, const RowIdentity &identity, const string &previous_rows) {
 	auto quote = [&](const string &name) {
 		return DialectQuoteIdent(name, dialect);
 	};
@@ -233,7 +232,7 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 	vector<string> encoded_keys;
 	vector<string> decoded_columns;
 	string witnesses;
-	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
+	idx_t representation_keys = 0;
 	for (idx_t index = 0; index < columns.size(); index++) {
 		const auto &column = quoted_columns[index];
 		const auto &type = column_types[index];
@@ -249,15 +248,24 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 				decoded_columns[index] = SqlUtils::SparkFloatingValueSQL(column, type, true) + " AS " + column;
 			}
 		}
-		auto identity = SqlUtils::ComparisonIdentitySQL(column, type, dialect, default_collation);
-		if (!identity.empty()) {
-			witnesses += ", " + identity;
+		if (identity.KeySQL(column, type).empty()) {
+			auto key = SqlUtils::ComparisonIdentitySQL(column, type, dialect, identity.collation);
+			if (!key.empty()) {
+				witnesses += ", " + key;
+				representation_keys++;
+			}
 		}
 	}
+	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu representation grouping keys (collation '%s') for %s\n",
+	                    representation_keys, identity.collation.c_str(), view_name.c_str());
 	const bool encode = !encoded_columns.empty();
-	auto group_list = (encode ? StringUtil::Join(encoded_keys, ", ") : column_list) + witnesses;
-	auto grouped = "SELECT " + (encode ? StringUtil::Join(encoded_columns, ", ") : column_list) + ", SUM(" + weight +
-	               ") AS " + weight + " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
+	auto group_list =
+	    (encode ? StringUtil::Join(encoded_keys, ", ") : identity.KeyList(columns, column_types, "", quote)) +
+	    witnesses;
+	auto group_columns =
+	    encode ? StringUtil::Join(encoded_columns, ", ") : identity.GroupedSelect(columns, column_types, "", quote);
+	auto grouped = "SELECT " + group_columns + ", SUM(" + weight + ") AS " + weight +
+	               " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
 	               ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " +
 	               group_list + " HAVING SUM(" + weight + ") <> 0";
 	if (encode) {

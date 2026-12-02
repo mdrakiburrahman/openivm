@@ -1085,12 +1085,50 @@ static void TestFailedCreateSourceDelta(bool dedicated_schema, bool peer_view, b
 	            allocations);
 }
 
+static void TestForcedFullRefresh(const string &path) {
+	std::cerr << "CASE forced refresh repairs out-of-band writes with empty deltas" << std::endl;
+	{
+		DuckDB db(path);
+		Connection con(db);
+		Execute(con, "LOAD openivm; SET openivm_disable_daemon=true; "
+		             "CREATE TABLE src(id INT, v INT); INSERT INTO src VALUES (1, 10), (2, 20); "
+		             "CREATE MATERIALIZED VIEW mv AS SELECT * FROM src; "
+		             "CREATE MATERIALIZED VIEW hooked AS SELECT * FROM src; "
+		             "CREATE TABLE hook_log(n INT); "
+		             "INSERT INTO openivm_refresh_hooks "
+		             "SELECT view_name, 'INSERT INTO hook_log VALUES (1)', 'after' "
+		             "FROM openivm_views WHERE view_sql_name='hooked';");
+	}
+	{
+		DBConfig config;
+		config.options.load_extensions = false;
+		DuckDB db(path, &config);
+		Connection stock(db);
+		Execute(stock, "INSERT INTO src VALUES (3, 30), (NULL, 40), (4, 50); "
+		               "UPDATE src SET v=11 WHERE id=1; UPDATE src SET v=51 WHERE id=4; "
+		               "DELETE FROM src WHERE id IN (2, 4);");
+	}
+	DuckDB db(path);
+	Connection con(db);
+	Execute(con, "LOAD openivm; SET openivm_disable_daemon=true; "
+	             "SELECT CASE WHEN (SELECT count(*) FROM openivm_views WHERE type=2)=2 "
+	             "AND NOT EXISTS (SELECT * FROM openivm_delta_src) "
+	             "THEN true ELSE error('Expected incremental views with no captured changes') END; "
+	             "SET openivm_refresh_mode='full';");
+	RefreshAndCheckBag(con, "mv", "SELECT * FROM src");
+	Execute(con, "PRAGMA refresh_pipeline('hooked');");
+	CheckBag(con, "SELECT * FROM hooked", "SELECT * FROM src", "Forced pipeline refresh skipped the hooked view");
+	Execute(con, "SELECT CASE WHEN (SELECT count(*) FROM hook_log)=1 "
+	             "THEN true ELSE error('Forced refresh skipped the after-hook') END;");
+}
+
 int main(int argc, char **argv) {
 	if (argc != 2) {
 		std::cerr << "Usage: source_delta_publication_test <fresh-database-path>" << std::endl;
 		return 2;
 	}
 	try {
+		TestForcedFullRefresh(string(argv[1]) + ".forced-refresh");
 		TestInternalSchemaReopen(argv[1]);
 		TestSharedMetadataUpgrade(false, true);
 		TestSharedMetadataUpgrade(true, true);
