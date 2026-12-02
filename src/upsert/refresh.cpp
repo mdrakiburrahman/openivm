@@ -964,7 +964,9 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
                                 const string &view_catalog_name, const string &view_schema_name,
                                 const string &view_name, const string &attached_db_catalog_name,
                                 const string &attached_db_schema_name, DeltaActivityResult *active_activity) {
-	if (!SkipEmptyDeltasEnabled(context)) {
+	// An explicit recompute is also a repair path when no source deltas were captured.
+	if (!SkipEmptyDeltasEnabled(context) ||
+	    StringUtil::CIEquals(SqlUtils::GetStringSetting(context, "openivm_refresh_mode"), "full")) {
 		return false;
 	}
 	if (metadata.GetViewType(view_name) == RefreshType::FULL_REFRESH) {
