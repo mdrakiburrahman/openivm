@@ -290,15 +290,9 @@ static bool IsConstantLeafSubtree(LogicalOperator *node) {
 	    node->type == LogicalOperatorType::LOGICAL_UNNEST) {
 		return true;
 	}
-	if (node->children.empty()) {
-		return false;
-	}
-	for (auto &child : node->children) {
-		if (!IsConstantLeafSubtree(child.get())) {
-			return false;
-		}
-	}
-	return true;
+	return !node->children.empty() &&
+	       std::all_of(node->children.begin(), node->children.end(),
+	                   [](const unique_ptr<LogicalOperator> &child) { return IsConstantLeafSubtree(child.get()); });
 }
 
 unique_ptr<LogicalOperator> &GetNodeAtPath(unique_ptr<LogicalOperator> &root, const vector<size_t> &path) {
@@ -1127,13 +1121,11 @@ static bool HasJoinEquality(const vector<vector<DeltaJoinKeyProbe>> &key_probes,
 	if (child_leaf >= key_probes.size()) { // mull-ignore: cxx_ge_to_gt
 		return false;
 	}
-	for (auto &probe : key_probes[child_leaf]) {
-		if (probe.other_leaf == parent_leaf && StringUtil::CIEquals(probe.delta_column, child_column) &&
-		    StringUtil::CIEquals(probe.other_column, parent_column)) {
-			return true;
-		}
-	}
-	return false;
+	auto &probes = key_probes[child_leaf];
+	return std::any_of(probes.begin(), probes.end(), [&](const DeltaJoinKeyProbe &probe) {
+		return probe.other_leaf == parent_leaf && StringUtil::CIEquals(probe.delta_column, child_column) &&
+		       StringUtil::CIEquals(probe.other_column, parent_column);
+	});
 }
 
 // Whether every FK column equals its referenced column in an INNER-join key. A missing match only disables pruning;

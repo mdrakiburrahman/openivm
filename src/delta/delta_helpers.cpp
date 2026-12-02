@@ -293,14 +293,12 @@ int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, Table
 // DuckLake delta scan: direct plan construction using native catalog types
 // ============================================================================
 
-/// Build a DuckLake delta scan by directly constructing LogicalGet nodes
-/// with SCAN_INSERTIONS / SCAN_DELETIONS, avoiding SQL string round-trips.
+/// A DuckLake delta scan built from SCAN_INSERTIONS / SCAN_DELETIONS LogicalGets, without SQL round-trips.
 static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connection &con, Binder &binder,
                                                  LogicalGet *old_get, const string &view_name, DeltaSourceState &state,
                                                  bool honor_source_projection) {
-	// Copied DuckDB 2.0 scans can expose their projected bindings before their
-	// cached type vector has been resolved. The no-snapshot-change fast path must
-	// have the same visible layout as a real change scan, including multiplicity.
+	// Copied DuckDB 2.0 scans can expose projected bindings before their types are resolved. The no-snapshot-change
+	// fast path must have the same visible layout as a real change scan, including multiplicity.
 	old_get->ResolveOperatorTypes();
 	auto source_bindings = old_get->GetColumnBindings();
 	if (old_get->types.size() != source_bindings.size()) {
@@ -334,16 +332,13 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 		return EmptyDeltaResult(binder, empty_types);
 	}
 
-	// DuckLake's table_insertions/deletions functions treat the start snapshot as
-	// inclusive, so the next refresh starts at last_snapshot_id + 1.
-	// Only snapshot_id is used by DuckLake's file selection logic.
+	// The start snapshot is inclusive, so the next refresh starts at last_snapshot_id + 1. Only snapshot_id is used
+	// by DuckLake's file selection logic.
 	DuckLakeSnapshot start_snapshot(static_cast<idx_t>(start_snap), DConstants::INVALID_INDEX,
 	                                DConstants::INVALID_INDEX, DConstants::INVALID_INDEX);
 
-	// Keep the source scan's physical layout intact. In particular, DuckDB can retain a
-	// filter-only column in column_ids while hiding it through projection_ids. Parent
-	// join projection maps index the projected layout, so exposing every physical column
-	// here would shift those maps onto the wrong values.
+	// Keep the source scan's physical layout: DuckDB can keep a filter-only column in column_ids hidden through
+	// projection_ids, and parent join projection maps index the projected layout.
 	vector<ColumnIndex> delta_col_ids;
 	ColumnIndex virtual_fallback(0);
 	for (auto &id : old_get->GetColumnIds()) {
@@ -353,13 +348,11 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 		}
 	}
 	for (auto &id : old_get->GetColumnIds()) {
-		// DuckLake change scans do not expose virtual ROWID columns. A physical
-		// placeholder preserves binding positions for operators such as COUNT(*) that
-		// only need a non-NULL row token; explicit ROWID queries are not incrementalized.
+		// Change scans expose no virtual ROWID. A physical placeholder keeps binding positions for operators such as
+		// COUNT(*) that only need a non-NULL row token; explicit ROWID queries are not incrementalized.
 		delta_col_ids.push_back(id.IsVirtualColumn() ? virtual_fallback : id);
 	}
 
-	// Helper: create a LogicalGet configured as a DuckLake change scan.
 	auto make_change_scan = [&](DuckLakeScanType scan_type, TableIndex table_idx) -> unique_ptr<LogicalGet> {
 		unique_ptr<FunctionData> bind_data;
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name)), QueryErrorContext());
@@ -391,27 +384,9 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 	auto ins_get = make_change_scan(DuckLakeScanType::SCAN_INSERTIONS, binder.GenerateTableIndex());
 	auto del_get = make_change_scan(DuckLakeScanType::SCAN_DELETIONS, binder.GenerateTableIndex());
 
-	// Helper: wrap a scan in a projection that appends a constant multiplicity column.
-	// mul_value is the signed Z-set weight: +1 for inserts, -1 for deletes.
-	auto add_mul_projection = [&](unique_ptr<LogicalOperator> scan,
-	                              int32_t mul_value) -> unique_ptr<LogicalProjection> {
-		auto bindings = scan->GetColumnBindings();
-		auto types = scan->types;
-
-		vector<unique_ptr<Expression>> exprs;
-		for (idx_t i = 0; i < bindings.size(); i++) {
-			exprs.push_back(make_uniq<BoundColumnRefExpression>(types[i], bindings[i]));
-		}
-		exprs.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(mul_value)));
-
-		auto proj = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(exprs));
-		proj->children.push_back(std::move(scan));
-		proj->ResolveOperatorTypes();
-		return proj;
-	};
-
-	auto ins_proj = add_mul_projection(std::move(ins_get), 1);
-	auto del_proj = add_mul_projection(std::move(del_get), -1);
+	// Signed Z-set weights: +1 for inserts, -1 for deletes.
+	auto ins_proj = AppendConstantMultiplicity(binder, std::move(ins_get), 1);
+	auto del_proj = AppendConstantMultiplicity(binder, std::move(del_get), -1);
 
 	// UNION ALL the insertions and deletions.
 	auto union_types = ins_proj->types;
@@ -435,8 +410,22 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 }
 
 // ============================================================================
-// Standard DuckDB delta scan (existing logic)
+// Standard DuckDB delta scan
 // ============================================================================
+
+unique_ptr<LogicalOperator> AppendConstantMultiplicity(Binder &binder, unique_ptr<LogicalOperator> input,
+                                                       int32_t weight) {
+	auto bindings = input->GetColumnBindings();
+	vector<unique_ptr<Expression>> exprs;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		exprs.push_back(make_uniq<BoundColumnRefExpression>(input->types[i], bindings[i]));
+	}
+	exprs.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(weight)));
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(exprs));
+	projection->children.push_back(std::move(input));
+	projection->ResolveOperatorTypes();
+	return std::move(projection);
+}
 
 DeltaPlanFragment EmptyDeltaResult(Binder &binder, const vector<LogicalType> &types) {
 	vector<ColumnBinding> bindings;
@@ -460,21 +449,11 @@ DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Bi
 		return CreateDuckLakeDeltaNode(context, con, binder, old_get, view_name, sources[table_ref.get()],
 		                               honor_source_projection);
 	}
-	// Table functions (generate_series, range, etc.) have no catalog-backing table
-	// and therefore no delta table. Their output is constant across refreshes, so
-	// the delta is always empty — the inclusion-exclusion pruner in join.cpp's
-	// DetectDeltaStatus marks these leaves as empty, skipping every term where
-	// this leaf's bit is in the delta mask. By the time we reach CreateDeltaGetNode
-	// for a join-backed view, this branch shouldn't fire — but keep it as a clear
-	// error for direct (non-join) use cases, where a materialized view defined
-	// only on a table function has no delta to compute incrementally.
-	unique_ptr<LogicalGet> delta_get_node;
-	ColumnBinding new_mul_binding;
-	string table_name;
 	OPENIVM_DEBUG_PRINT("[CreateDeltaGet] Creating delta get for view '%s', original table_index=%lu\n",
 	                    view_name.c_str(), (unsigned long)old_get->table_index.index);
-
-	auto *source_table = old_get->GetTable().get();
+	// Table functions (generate_series, range, ...) have no delta table. Join pruning (DetectDeltaStatus) marks such
+	// leaves empty, so this only fires for a view defined directly on a table function.
+	auto *source_table = table_ref.get();
 	if (!source_table) {
 		throw Exception(ExceptionType::BINDER,
 		                "IVM: cannot create a delta scan for a table function in view '" + view_name + "'");
@@ -492,7 +471,7 @@ DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Bi
 		}
 	}
 	auto &table_entry = *source_state.delta_entry;
-	table_name = table_entry.name.GetIdentifierName();
+	auto table_name = table_entry.name.GetIdentifierName();
 	unique_ptr<FunctionData> bind_data;
 	auto scan_function = table_entry.GetScanFunction(context, bind_data);
 
@@ -519,12 +498,10 @@ DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Bi
 
 	for (auto &id : old_get->GetColumnIds()) {
 		if (id.IsVirtualColumn()) {
-			// Virtual columns (e.g., row-id for COUNT(*)) don't exist in delta tables.
-			// Map to multiplicity column instead.
+			// Virtual columns (e.g. row-id for COUNT(*)) are not in delta tables; map them to the multiplicity.
 			column_ids.push_back(ColumnIndex(mul_oid));
 		} else {
-			// Replacement and ALTER can change source ordinals without changing
-			// the retained delta layout. Column identity is its name, not its slot.
+			// Replacement and ALTER can change source ordinals but not the delta layout: match columns by name.
 			auto &column = table_entry.GetColumn(old_get->GetColumnName(id));
 			ColumnIndex mapped(column.Oid(), id.GetChildIndexes());
 			if (id.HasType()) {
@@ -540,8 +517,8 @@ DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Bi
 	column_ids.push_back(ColumnIndex(mul_oid));
 	column_ids.push_back(ColumnIndex(ts_oid));
 
-	delta_get_node = make_uniq<LogicalGet>(old_get->table_index, BoundTableFunction(scan_function),
-	                                       std::move(bind_data), std::move(return_types), std::move(return_names));
+	auto delta_get_node = make_uniq<LogicalGet>(old_get->table_index, BoundTableFunction(scan_function),
+	                                            std::move(bind_data), std::move(return_types), std::move(return_names));
 	delta_get_node->SetColumnIds(std::move(column_ids));
 	CopyTableFilters(*old_get, *delta_get_node);
 
@@ -564,10 +541,8 @@ DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Bi
 	delta_get_node->table_filters.PushFilter(ProjectionIndex(delta_get_node->GetColumnIds().size() - 1),
 	                                         std::move(table_filter));
 
-	// A recursive scan rewrite must retain the original binding positions because
-	// ancestor expressions still reference those positions. A join leaf instead
-	// uses projection maps and must not expose columns needed only by pushed-down
-	// filters, or those columns shift multiplicity in the join term.
+	// A recursive scan rewrite keeps the original binding positions that ancestor expressions reference. A join leaf
+	// uses projection maps instead and must not expose filter-only columns, which would shift its multiplicity.
 	delta_get_node->projection_ids.clear();
 	const idx_t scanned_source_columns = old_get->GetColumnIds().size();
 	if (!honor_source_projection || old_get->projection_ids.empty()) {
@@ -582,7 +557,7 @@ DeltaPlanFragment CreateDeltaGetNode(ClientContext &context, Connection &con, Bi
 	delta_get_node->projection_ids.push_back(ProjectionIndex(scanned_source_columns)); // mul column
 
 	delta_get_node->ResolveOperatorTypes();
-	new_mul_binding = delta_get_node->GetColumnBindings().back();
+	auto new_mul_binding = delta_get_node->GetColumnBindings().back();
 	OPENIVM_DEBUG_PRINT("[CreateDeltaGet] Delta table: %s, mul_binding: table=%lu col=%lu, columns: %zu\n",
 	                    table_name.c_str(), (unsigned long)new_mul_binding.table_index.index,
 	                    (unsigned long)new_mul_binding.column_index.GetIndex(), delta_get_node->GetColumnIds().size());
