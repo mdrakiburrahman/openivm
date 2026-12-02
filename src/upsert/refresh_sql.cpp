@@ -31,7 +31,6 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
-#include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -643,7 +642,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto context_start = profile_now();
 
-	QueryErrorContext error_context = QueryErrorContext();
 	const bool caller_transaction = metadata_connection != nullptr;
 	unique_ptr<Connection> owned_connection;
 	if (!metadata_connection) {
@@ -770,11 +768,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case_insensitive_map_t<LogicalType> collated_data_types;
 	if (internal_catalog_prefix.empty() || internal_catalog_name == default_db || target_is_native) {
 		con.BeginTransaction();
-		delta_view_catalog_entry = Catalog::GetEntry<TableCatalogEntry>(
-		    planning_context,
-		    QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-		                  Identifier(SqlUtils::DeltaName(view_name))),
-		    OnEntryNotFound::THROW_EXCEPTION, error_context);
+		delta_view_catalog_entry = &SqlUtils::GetTable(planning_context, internal_catalog_name, internal_schema_name,
+		                                               SqlUtils::DeltaName(view_name));
 		index_delta_view_catalog_entry =
 		    SqlUtils::TryGetEntry(planning_context, CatalogType::INDEX_ENTRY, internal_catalog_name,
 		                          internal_schema_name, data_table_bare + openivm::INDEX_SUFFIX);
@@ -785,9 +780,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		     (view_query_type == RefreshType::SIMPLE_PROJECTION &&
 		      !SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation)))) {
 			const auto stored_data_name = split_shared_storage ? PublishedViewName(view_name) : data_table_bare;
-			const auto &entry = Catalog::GetEntry<TableCatalogEntry>(
-			    planning_context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                                    Identifier(stored_data_name)));
+			const auto &entry =
+			    SqlUtils::GetTable(planning_context, internal_catalog_name, internal_schema_name, stored_data_name);
 			for (const auto &column : entry.GetColumns().Logical()) {
 				if (SqlUtils::IsCollatedString(column.Type(), "")) {
 					collated_data_types.emplace(column.Name().GetIdentifierName(), column.Type());
@@ -854,9 +848,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				record_column(column);
 			}
 		} else {
-			auto &published_entry = Catalog::GetEntry<TableCatalogEntry>(
-			    context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                           Identifier(PublishedViewName(view_name))));
+			auto &published_entry =
+			    SqlUtils::GetTable(context, internal_catalog_name, internal_schema_name, PublishedViewName(view_name));
 			for (auto &column : published_entry.GetColumns().Logical()) {
 				record_column(column);
 			}
@@ -1076,9 +1069,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			return;
 		}
 		con.context->RunFunctionInTransaction([&]() {
-			auto &entry = Catalog::GetEntry<TableCatalogEntry>(
-			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                                Identifier(data_table_bare)));
+			auto &entry =
+			    SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name, data_table_bare);
 			upsert_columns = entry.GetColumns().GetColumnNames();
 			for (auto &column : entry.GetColumns().Logical()) {
 				upsert_types.push_back(column.GetType());
@@ -1303,9 +1295,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Global column enumeration binds every snapshot publication view. Read only
 		// this delta table and copy its schema while the catalog transaction is live.
 		con.context->RunFunctionInTransaction([&]() {
-			auto &entry = Catalog::GetEntry<TableCatalogEntry>(
-			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                                Identifier(SqlUtils::DeltaName(view_name))));
+			auto &entry = SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name,
+			                                 SqlUtils::DeltaName(view_name));
 			read_delta_columns(entry);
 			if (target_is_ducklake && duckdb_target &&
 			    (view_query_type == RefreshType::WINDOW_PARTITION ||
@@ -1768,9 +1759,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					}
 					auto input = resolve_tracked_source(source);
 					return previous_sources[source] = SqlUtils::BuildPreviousSourceRowsSQL(
-					           input.table_sql, input.delta_sql,
-					           string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(input.last_update) +
-					               "'::TIMESTAMP");
+					           input.table_sql, input.delta_sql, SqlUtils::DeltaSinceWatermarkSQL(input.last_update));
 				});
 
 				if (!lj_ok) {
@@ -2001,10 +1990,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			RowIdentity aux_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 			if (duckdb_target) {
 				con.context->RunFunctionInTransaction([&] {
-					auto &table = Catalog::GetEntry<TableCatalogEntry>(planning_context,
-					                                                   QualifiedName(Identifier(internal_catalog_name),
-					                                                                 Identifier(internal_schema_name),
-					                                                                 Identifier(aux_meta.aux_table)));
+					auto &table = SqlUtils::GetTable(planning_context, internal_catalog_name, internal_schema_name,
+					                                 aux_meta.aux_table);
 					aux_identity.columns = aux_meta.left_cols;
 					for (auto &column : aux_meta.left_cols) {
 						aux_identity.types.push_back(table.GetColumn(Identifier(column)).GetType());
@@ -2061,8 +2048,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					}
 					scoped = !scope_cols[i].empty();
 					key_reads.push_back("SELECT " + SqlUtils::QuoteIdentifier(scope_cols[i]) + " AS k FROM " +
-					                    leaves[i].delta_sql + " WHERE " + string(openivm::TIMESTAMP_COL) + " >= '" +
-					                    SqlUtils::EscapeValue(leaves[i].last_update) + "'::TIMESTAMP");
+					                    leaves[i].delta_sql + " WHERE " +
+					                    SqlUtils::DeltaSinceWatermarkSQL(leaves[i].last_update));
 				}
 				static constexpr idx_t MAX_SCOPED_KEYS = 1000;
 				auto keys = scoped ? con.Query("SELECT DISTINCT k FROM (" + StringUtil::Join(key_reads, " UNION ALL ") +

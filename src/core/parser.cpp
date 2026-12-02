@@ -1397,9 +1397,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 					names.push_back(column.Name().GetIdentifierName());
 				}
 			} else {
-				auto &table = Catalog::GetEntry<TableCatalogEntry>(
-				    context, QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
-				                           Identifier(native_table)));
+				auto &table =
+				    SqlUtils::GetTable(context, internal_target_catalog, internal_target_schema, native_table);
 				for (auto &column : table.GetColumns().Logical()) {
 					names.push_back(column.Name().GetIdentifierName());
 				}
@@ -2159,11 +2158,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			     source.schema_name, placement.schema_name, placement.table_name});
 		}
 		if (!context.transaction.IsAutoCommit() &&
-		    (!Catalog::GetEntry<TableCatalogEntry>(context,
-		                                           QualifiedName(Identifier(source.catalog_name),
-		                                                         Identifier(placement.schema_name),
-		                                                         Identifier(placement.table_name)),
-		                                           OnEntryNotFound::RETURN_NULL) ||
+		    (!SqlUtils::TryGetTable(context, source.catalog_name, placement.schema_name, placement.table_name) ||
 		     (local_source &&
 		      !RefreshMetadata::FindSourceDelta(context, source.catalog_name, source.schema_name, table_name)))) {
 			// Even redundant CREATE IF NOT EXISTS enlists the source catalog as a

@@ -1236,11 +1236,7 @@ static string CallerTransactionDeltaShape(ClientContext &context, const RefreshM
 		return "";
 	}
 	auto since = watermark.DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>();
-	auto delta = Catalog::GetEntry<TableCatalogEntry>(context,
-	                                                  QualifiedName(Identifier(source.catalog_name),
-	                                                                Identifier(source.delta_schema_name),
-	                                                                Identifier(source.delta_table_name)),
-	                                                  OnEntryNotFound::RETURN_NULL);
+	auto delta = SqlUtils::TryGetTable(context, source.catalog_name, source.delta_schema_name, source.delta_table_name);
 	if (!delta || !delta->IsDuckTable() || !delta->ColumnExists(Identifier(openivm::TIMESTAMP_COL)) ||
 	    !delta->ColumnExists(Identifier(openivm::MULTIPLICITY_COL))) {
 		return "";
