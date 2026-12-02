@@ -213,8 +213,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    }
 		    auto seconds = parameter.IsNull() ? RefreshDaemon::DEFAULT_WAKE_SECONDS : parameter.GetValue<int64_t>();
 		    if (seconds < 1 || seconds > RefreshDaemon::MAX_WAKE_SECONDS) {
-			    throw InvalidInputException("%s must be between 1 and %lld", RefreshDaemon::WAKE_SECONDS_SETTING,
-			                                static_cast<long long>(RefreshDaemon::MAX_WAKE_SECONDS));
+			    throw InvalidInputException("%s must be between 1 and %s", RefreshDaemon::WAKE_SECONDS_SETTING,
+			                                to_string(RefreshDaemon::MAX_WAKE_SECONDS));
 		    }
 		    parameter = Value::BIGINT(seconds);
 		    auto daemon = RefreshDaemon::Get(*context.db);
@@ -277,7 +277,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 		ExtensionOption refresh_collation("internal: a transactional refresh program switches to a view's "
 		                                  "default_collation and back",
 		                                  LogicalType::UBIGINT, RefreshCollationSetting, Value(), SetScope::SESSION,
-		                                  /*is_debug=*/true, /*is_deprecated=*/false);
+		                                  /*is_debug_p=*/true, /*is_deprecated_p=*/false);
 		refresh_collation.supports_global = false;
 		db_config.AddExtensionOption(Identifier(REFRESH_COLLATION_SETTING), std::move(refresh_collation));
 	}
