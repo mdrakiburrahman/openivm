@@ -532,6 +532,43 @@ DELETE FROM t WHERE id = 2;
             {},
             changed_after_compile=["a", "b", "y"],
         )
+        # #264: compile with neither source changed, then execute a delta whose scans hide filter-only columns.
+        run_scenario(
+            binary,
+            root,
+            "filtered_join_projection",
+            {},
+            """
+WITH r AS (
+    SELECT s.site, s.sensor_id,
+           CASE WHEN x.temp_c > 40 THEN x.temp_c END AS hot,
+           CASE WHEN x.humidity > 90 THEN x.humidity END AS humid
+    FROM (SELECT * FROM sensors WHERE enabled) s
+    JOIN (SELECT * FROM readings WHERE valid) x ON x.sensor_id = s.sensor_id
+)
+SELECT site, sensor_id, 'hot' AS kind, hot AS value FROM r WHERE hot IS NOT NULL
+UNION ALL
+SELECT site, sensor_id, 'humid', humid FROM r WHERE humid IS NOT NULL
+""",
+            {},
+            {
+                r"(?i)\btry\s*\(|openivm_internal_value_key|list_transform|unnest\(range": 0,
+                r"openivm_delta_sensors": (1, 10),
+                r"openivm_delta_readings": (1, 10),
+            },
+            extra_setup="""
+CREATE TABLE sensors(site VARCHAR, sensor_id VARCHAR, enabled BOOLEAN);
+CREATE TABLE readings(sensor_id VARCHAR, temp_c INTEGER, humidity INTEGER, pressure INTEGER, valid BOOLEAN);
+""",
+            after_compile_sql="""
+INSERT INTO sensors VALUES ('north', 'a1', true), ('south', 'b2', true), ('west', 'c3', false), ('unknown', NULL, true);
+INSERT INTO readings VALUES ('a1', 45, 99, 1000, true), ('b2', 10, 95, 1000, true),
+                            ('c3', 98, 99, 1000, true), (NULL, 98, 99, 1000, true);
+UPDATE readings SET temp_c = 48 WHERE sensor_id = 'a1';
+DELETE FROM readings WHERE sensor_id = 'b2';
+""",
+            expected_view_type=2,
+        )
         # #242: compiled while only a has pending deltas; b changes afterwards and must still be maintained.
         run_scenario(
             binary,
