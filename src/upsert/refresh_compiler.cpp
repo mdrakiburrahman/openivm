@@ -2091,16 +2091,27 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		// fallback) the keyed upsert is not usable, and plain DELETE+INSERT is already safe.
 		vector<string> upsert_keys;
 		string recompute_temp;
+		vector<LogicalType> upsert_types;
 		if (options.unique_index) {
 			upsert_keys = keys;
 			recompute_temp = SqlUtils::QuoteIdentifier("openivm_recompute_" + view_name);
+			// The sign fix-up is DuckDB SQL; it only needs the types of the floating keys.
+			for (idx_t i = 0; i < column_names.size() && i < options.column_types.size(); i++) {
+				if (column_names[i] != openivm::MULTIPLICITY_COL && options.dialect == SqlDialect::DUCKDB) {
+					upsert_types.push_back(options.column_types[i]);
+				}
+			}
 		}
-		// The keyed upsert never rewrites the matched key, so the fix-up also maintains its zero sign.
+		// Recomputed rows carry the base query's zero-key representative and the outputs derived from it.
+		// The keyed upsert never rewrites a matched key, so it adopts the recomputed key sign; the
+		// delta-driven sign fix-up would keep the stored sign while the derived outputs change. Other
+		// dialects keep the delta-driven fix-up.
 		return BuildAffectedKeyRefreshSQL(data_table, options.view_query_sql, "  " + affected, "openivm_tgt",
 		                                  "openivm_recompute", "openivm_aff", match_delete, match_insert,
 		                                  /*affected_temp_table=*/"", upsert_keys, recompute_temp, nullptr,
-		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect) +
-		       sign_fixup;
+		                                  SqlUtils::WithoutMultiplicity(column_names), options.dialect,
+		                                  /*replace_affected_table=*/true, upsert_types) +
+		       (upsert_types.empty() ? sign_fixup : "");
 	}
 
 	// CTE: consolidate deltas per group

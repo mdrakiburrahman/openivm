@@ -807,8 +807,11 @@ FROM (SELECT string_agg(sql, ' ' ORDER BY stmt_order) s
 
 endloop
 
+# DuckDB recompute views (HAVING) adopt the recomputed key sign instead (#212).
 query I
-SELECT (contains(s, 'MERGE INTO') AND contains(s, 'AS openivm_target SET') AND contains(s, 'signbit(')
+SELECT (contains(s, 'MERGE INTO') AND contains(s, 'signbit(')
+        AND contains(s, CASE WHEN '{view}' = 'having' THEN 'SET k = openivm_new.k' ELSE 'AS openivm_target SET' END)
+        AND NOT contains(s, CASE WHEN '{view}' = 'having' THEN 'AS openivm_target SET' ELSE 'SET k = openivm_new.k' END)
         AND NOT contains(s, 'INSERT OR REPLACE') AND NOT contains(s, 'concat('))::INT
 FROM (SELECT string_agg(sql, ' ' ORDER BY stmt_order) s
       FROM openivm_compile_with_facts('cfz_{view}', '{"target_dialect":"duckdb","compile_only":true}')
