@@ -659,6 +659,56 @@ SELECT COUNT(*) FROM (
 ----
 0
 
+# The affected diff must replace a visible spelling even if NOCASE equates the old and new rows.
+statement ok
+SET GLOBAL default_collation = 'nocase';
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE cgr_spellings(id INT, k INT, g VARCHAR, v INT);
+CREATE TABLE cgr_spelling_keys(id INT);
+INSERT INTO cgr_spellings VALUES (1, 1, 'a', 10);
+INSERT INTO cgr_spelling_keys VALUES (1), (2), (3);
+CREATE VIEW cgr_spelling_query AS
+WITH c AS MATERIALIZED (
+    SELECT t.k, t.g, t.v FROM cgr_spellings t JOIN cgr_spelling_keys s ON t.id = s.id
+)
+SELECT p.k, MIN(q.g) AS g FROM c p JOIN c q ON p.k = q.k GROUP BY p.k;
+CREATE MATERIALIZED VIEW cgr_spelling_mv AS
+WITH c AS MATERIALIZED (
+    SELECT t.k, t.g, t.v FROM cgr_spellings t JOIN cgr_spelling_keys s ON t.id = s.id
+)
+SELECT p.k, MIN(q.g) AS g FROM c p JOIN c q ON p.k = q.k GROUP BY p.k;
+
+query IT
+SELECT type, group_recompute_affected_mode FROM openivm_views WHERE view_sql_name = 'cgr_spelling_mv';
+----
+6	current_diff
+
+statement ok
+INSERT INTO cgr_spellings VALUES (2, 1, 'A', 10), (4, 9, 'Z', 10);
+UPDATE cgr_spellings SET v = 11 WHERE id = 4;
+DELETE FROM cgr_spellings WHERE id IN (1, 4);
+DELETE FROM cgr_spelling_keys WHERE id = 3;
+PRAGMA refresh('cgr_spelling_mv');
+
+query IIII
+SELECT (SELECT COUNT(*) FROM (FROM cgr_spelling_mv EXCEPT ALL FROM cgr_spelling_query)),
+       (SELECT COUNT(*) FROM (FROM cgr_spelling_query EXCEPT ALL FROM cgr_spelling_mv)),
+       (SELECT COUNT(*) FROM (SELECT k, hex(g) FROM cgr_spelling_mv EXCEPT ALL SELECT k, hex(g) FROM cgr_spelling_query)),
+       (SELECT COUNT(*) FROM (SELECT k, hex(g) FROM cgr_spelling_query EXCEPT ALL SELECT k, hex(g) FROM cgr_spelling_mv));
+----
+0	0	0	0
+
+query II
+SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(contains(s.sql, 'unhex(hex('))
+FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
+WHERE p.operation = 'refresh' AND p.view_sql_name = 'cgr_spelling_mv';
+----
+true	true
+
+statement ok
+RESET GLOBAL default_collation;
+RESET openivm_archive_compiled_sql;
+
 statement ok
 UPDATE cgr_items SET amount = 4 WHERE id = 6;
 
