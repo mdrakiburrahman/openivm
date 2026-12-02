@@ -2,6 +2,7 @@
 #include "duckdb/main/database_manager.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/compiled_sql_archive.hpp"
 #include "core/metadata_json.hpp"
 #include "core/published_view.hpp"
 #include "core/openivm_debug.hpp"
@@ -485,14 +486,32 @@ static string BuildAffectedSourceRefreshSQL(const string &data_table, const stri
 	       ";\n";
 }
 
+string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect) {
+	if (stage.empty() || dialect != SqlDialect::SPARK) {
+		return stage;
+	}
+	// Split statements need a persistent relation in the backing table's namespace.
+	auto parts = SqlUtils::ParseQualifiedIdentifier(data_table);
+	parts.back() = NewCompilationId(SqlUtils::LastIdentifierPart(stage));
+	return StringUtil::Join(parts, parts.size(), ".",
+	                        [&](const string &name) { return DialectQuoteIdent(name, dialect); });
+}
+
+string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect) {
+	// Create can fail on a collision without deleting the existing relation.
+	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE OR REPLACE TEMP TABLE ";
+	return create + table + " AS\n" + query + ";\n\n";
+}
+
 string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_query_sql,
                                   const string &affected_subquery, const string &target_alias,
                                   const string &recompute_alias, const string &affected_alias,
                                   const string &target_match, const string &recompute_match,
                                   const string &affected_temp_table, const vector<string> &upsert_keys,
-                                  const string &recompute_temp_table, RefreshPublicationScope *publication_scope,
-                                  const vector<string> &upsert_columns, SqlDialect dialect,
-                                  bool replace_affected_table) {
+                                  const string &recompute_stage, RefreshPublicationScope *publication_scope,
+                                  const vector<string> &upsert_columns, SqlDialect dialect, bool replace_affected_table,
+                                  const vector<LogicalType> &upsert_column_types) {
+	auto recompute_temp_table = QualifySparkRefreshStage(recompute_stage, data_table, dialect);
 	string affected_block = "(\n" + affected_subquery + "\n)";
 	string affected_source = affected_temp_table.empty() ? affected_block : affected_temp_table;
 	string delete_where =
@@ -502,8 +521,9 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 
 	string result;
 	if (!affected_temp_table.empty()) {
-		result = replace_affected_table ? "CREATE OR REPLACE TEMP TABLE " : "CREATE TEMP TABLE ";
-		result += affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
+		result = replace_affected_table || dialect == SqlDialect::SPARK
+		             ? BuildRefreshStageSQL(affected_temp_table, affected_subquery, dialect)
+		             : "CREATE TEMP TABLE " + affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
 	}
 	if (!upsert_keys.empty() && !recompute_temp_table.empty()) {
 		// Upsert form, for data tables carrying a UNIQUE index. Materialize the recomputed rows for
@@ -516,12 +536,15 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		// be removed explicitly before the upsert to avoid duplicate groups.
 		string keep_match = SqlUtils::BuildNullSafeKeyPredicate(upsert_keys, "openivm_keep.", target_alias + ".");
 		string nullable_key = SqlUtils::BuildAnyNullPredicate(upsert_keys, target_alias + ".");
-		result += "CREATE OR REPLACE TEMP TABLE " + recompute_temp_table + " AS\nSELECT * FROM (" + view_query_sql +
-		          ") " + recompute_alias + "\nWHERE " + insert_where + ";\n\n";
+		result += BuildRefreshStageSQL(
+		    recompute_temp_table,
+		    "SELECT * FROM (" + view_query_sql + ") " + recompute_alias + "\nWHERE " + insert_where, dialect);
 		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE " + delete_where + "\n  AND ((" +
 		          nullable_key + ")\n    OR NOT EXISTS (\n  SELECT 1 FROM " + recompute_temp_table +
 		          " AS openivm_keep WHERE " + keep_match + "\n));\n\n";
 		result += SqlUtils::BuildKeyedUpsertSQL(data_table, recompute_temp_table, upsert_keys, upsert_columns, dialect);
+		result += SqlUtils::BuildRecomputedKeySignFixupSQL(data_table, recompute_temp_table, upsert_keys,
+		                                                   upsert_columns, upsert_column_types);
 		result += "\nDROP TABLE IF EXISTS " + recompute_temp_table + ";\n";
 	} else {
 		result += "DELETE FROM " + data_table + " AS " + target_alias + "\nWHERE " + delete_where + ";\n\n" +

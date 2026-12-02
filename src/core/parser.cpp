@@ -576,6 +576,14 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		                        "output_cols=" + to_string(output_names.size()));
 
 		auto lpts_start = create_profile_now();
+		// Repeated deduplicating inputs can survive CTE compaction under remapped bindings.
+		// Check the generated references before selecting it as the stored projection.
+		const bool check_join_selection_names =
+		    (post_rewrite_facts.aggregates.size() > 1 ||
+		     (post_rewrite_facts.analysis.found_distinct &&
+		      post_rewrite_facts.source_occurrences.size() > post_rewrite_facts.source_table_info.size())) &&
+		    output_names.size() == visible_output_count && time_travel_pins.Empty() &&
+		    HasDerivedProjectionJoinInput(local_view_query, false);
 		auto serialize_plan = [&](unique_ptr<LogicalOperator> &candidate) {
 			PreserveBinaryCollationsForSerialization(*candidate);
 			// CREATE MATERIALIZED VIEW always stores the view body in DuckDB's own dialect.
@@ -585,6 +593,14 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
 			auto cte_list = AstToCteList(*ast, dialect);
 			auto sql = SqlUtils::StripTrailingSemicolon(cte_list->ToQuery(true, output_names));
+			if (check_join_selection_names) {
+				auto statement = SqlUtils::TryParseSelect(sql);
+				if (!statement) {
+					throw InternalException("Serialized join over a derived input is invalid");
+				}
+				Planner validation(context);
+				validation.CreatePlan(std::move(statement));
+			}
 			initial_load_ast = std::move(ast);
 			return sql;
 		};
@@ -1779,7 +1795,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	    Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
 	    facts.ducklake_table_info.empty() && !analysis.found_left_join && !analysis.found_full_outer &&
 	    top_k_suffix.empty() && top_k_order_suffix.empty() && having_predicate.empty() &&
-	    std::none_of(output_names.begin(), output_names.end(), IncrementalTableNames::IsInternalColumn);
+	    std::none_of(output_names.begin(), output_names.end(), IncrementalTableNames::IsInternalColumn) &&
+	    (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false));
 	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
 	if (batch_ducklake_creation) {
 		// Keep the initial data and publication in one DuckLake commit. Native

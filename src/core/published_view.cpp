@@ -229,19 +229,42 @@ string BuildPublishViewSQL(ClientContext &context, const string &view_name, cons
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
 	// Keep sign-only and spelling-only changes when computing the published delta.
-	string group_list = column_list;
+	vector<string> encoded_columns;
+	vector<string> encoded_keys;
+	vector<string> decoded_columns;
+	string witnesses;
 	auto default_collation = Settings::Get<DefaultCollationSetting>(context);
 	for (idx_t index = 0; index < columns.size(); index++) {
-		auto identity =
-		    SqlUtils::ComparisonIdentitySQL(quoted_columns[index], column_types[index], dialect, default_collation);
+		const auto &column = quoted_columns[index];
+		const auto &type = column_types[index];
+		if (dialect == SqlDialect::SPARK && !type.IsFloating()) {
+			auto encoded = SqlUtils::SparkFloatingValueSQL(column, type);
+			if (encoded != column) {
+				// Spark normalizes nested floating values in GROUP BY keys and in the returned rows.
+				if (encoded_columns.empty()) {
+					encoded_columns = encoded_keys = decoded_columns = quoted_columns;
+				}
+				encoded_columns[index] = encoded + " AS " + column;
+				encoded_keys[index] = std::move(encoded);
+				decoded_columns[index] = SqlUtils::SparkFloatingValueSQL(column, type, true) + " AS " + column;
+			}
+		}
+		auto identity = SqlUtils::ComparisonIdentitySQL(column, type, dialect, default_collation);
 		if (!identity.empty()) {
-			group_list += ", " + identity;
+			witnesses += ", " + identity;
 		}
 	}
-	sql += create + changes + " AS SELECT " + column_list + ", SUM(" + weight + ") AS " + weight +
-	       " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
-	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +
-	       " HAVING SUM(" + weight + ") <> 0;\n";
+	const bool encode = !encoded_columns.empty();
+	auto group_list = (encode ? StringUtil::Join(encoded_keys, ", ") : column_list) + witnesses;
+	auto grouped = "SELECT " + (encode ? StringUtil::Join(encoded_columns, ", ") : column_list) + ", SUM(" + weight +
+	               ") AS " + weight + " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
+	               ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " +
+	               group_list + " HAVING SUM(" + weight + ") <> 0";
+	if (encode) {
+		grouped = "SELECT " + StringUtil::Join(decoded_columns, ", ") + ", " + weight + " FROM (" + grouped +
+		          ") openivm_encoded_rows";
+	}
+	sql += create + changes + " AS " + grouped + ";\n";
 	if (write_delta) {
 		string timestamp = timestamp_sql.empty() ? openivm::UTC_NOW_SQL : timestamp_sql;
 		vector<string> delta_columns;

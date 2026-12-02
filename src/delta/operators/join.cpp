@@ -1675,10 +1675,19 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 	    !compile_only && skip_empty_enabled && !has_left_join &&
 	    (non_empty_leaf_count == 1 || all_non_empty_deltas_are_tiny); // mull-ignore: cxx_eq_to_ne
 	unique_ptr<Connection> key_probe_con;
+	uint64_t raw_delta_key_mask = 0;
 	if (key_domain_probe_enabled) {
-		key_probe_con = make_uniq<Connection>(*context.db);
-		// Probe committed watermarks in the metadata schema the compiler selected.
-		RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
+		// Non-linear inputs can emit keys outside their source delta, as when a LIMIT refills.
+		for (size_t i = 0; i < N; i++) {
+			if (!key_probes[i].empty() && LeafPreservesInsertOnly(leaves[i])) {
+				raw_delta_key_mask |= 1ULL << i;
+			}
+		}
+		if (raw_delta_key_mask) {
+			key_probe_con = make_uniq<Connection>(*context.db);
+			// Probe committed watermarks in the metadata schema the compiler selected.
+			RefreshMetadata::UseSameLocation(*input.context.metadata_con.context, *key_probe_con);
+		}
 	}
 
 	TransitionKeyCTEIndexes transition_cte_indexes;
@@ -1700,11 +1709,11 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 			continue;
 		}
 		bool key_domain_empty = false;
-		if (key_domain_probe_enabled) {
+		if (key_probe_con) {
 			// The <= mutant indexes one past key_probes and leaf_refs.
 			// mull-ignore-next: cxx_lt_to_le
 			for (size_t i = 0; i < N && !key_domain_empty; i++) {
-				if (!(mask & (1ULL << i)) || key_probes[i].empty() || leaf_refs[i].last_update.empty()) {
+				if (!(mask & raw_delta_key_mask & (1ULL << i)) || leaf_refs[i].last_update.empty()) {
 					continue;
 				}
 				for (auto &probe : key_probes[i]) {
@@ -1714,7 +1723,8 @@ static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
 					bool other_is_delta = mask & (1ULL << probe.other_leaf);
 					// A probe always references a different leaf, so > and >= are equivalent here.
 					// Reversing the orientation only repeats or omits the same symmetric emptiness probe.
-					if (other_is_delta && i > probe.other_leaf) { // mull-ignore: cxx_gt_to_ge,cxx_gt_to_le
+					if (other_is_delta && (!(raw_delta_key_mask & (1ULL << probe.other_leaf)) ||
+					                       i > probe.other_leaf)) { // mull-ignore: cxx_gt_to_ge,cxx_gt_to_le
 						continue;
 					}
 					if (!DeltaKeyHasMatch(*key_probe_con, leaf_refs[i], probe.delta_column, leaf_refs[probe.other_leaf],

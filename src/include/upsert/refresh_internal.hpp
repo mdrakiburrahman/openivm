@@ -165,21 +165,22 @@ string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,
                                 const vector<string> &column_names, const string &delta_ts_filter);
+string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect);
+string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect);
+// The caller names the affected stage because the recompute query can reference it.
 // When `upsert_keys`, `recompute_temp_table` and the data table's `upsert_columns` are supplied, emits
 // a keyed MERGE upsert that never deletes and re-inserts the same key inside one transaction. Required
 // when the data table carries a UNIQUE index: DuckDB's on-disk unique index keeps deleted keys for
 // constraint checking within the same transaction, so DELETE-then-INSERT of a surviving group raises a
 // spurious "Duplicate key ... violates unique constraint". Pass them empty to keep the plain
 // DELETE+INSERT form.
-string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_query_sql,
-                                  const string &affected_subquery, const string &target_alias,
-                                  const string &recompute_alias, const string &affected_alias,
-                                  const string &target_match, const string &recompute_match,
-                                  const string &affected_temp_table = "", const vector<string> &upsert_keys = {},
-                                  const string &recompute_temp_table = "",
-                                  RefreshPublicationScope *publication_scope = nullptr,
-                                  const vector<string> &upsert_columns = {}, SqlDialect dialect = SqlDialect::DUCKDB,
-                                  bool replace_affected_table = true);
+string BuildAffectedKeyRefreshSQL(
+    const string &data_table, const string &view_query_sql, const string &affected_subquery, const string &target_alias,
+    const string &recompute_alias, const string &affected_alias, const string &target_match,
+    const string &recompute_match, const string &affected_temp_table = "", const vector<string> &upsert_keys = {},
+    const string &recompute_temp_table = "", RefreshPublicationScope *publication_scope = nullptr,
+    const vector<string> &upsert_columns = {}, SqlDialect dialect = SqlDialect::DUCKDB,
+    bool replace_affected_table = true, const vector<LogicalType> &upsert_column_types = {});
 string BuildSignedMultisetDeltaInsertSQL(const string &delta_table, const string &old_source, const string &new_source,
                                          const string &statement_prefix = "");
 // Insert column list plus the select lists that project a row as a retraction (-1) or an insertion (+1).
