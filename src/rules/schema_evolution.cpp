@@ -115,9 +115,7 @@ static void AddLocalTableAliases(TableRef &ref, const string &table_name, unorde
 		return;
 	}
 	AddAlias(target_aliases, base.Table().GetIdentifierName());
-	if (!ref.alias.empty()) {
-		AddAlias(target_aliases, ref.alias.GetIdentifierName());
-	}
+	AddAlias(target_aliases, ref.alias.GetIdentifierName());
 }
 
 static unordered_set<string> ApplyLocalAliases(const unordered_set<string> &inherited_target_aliases,
@@ -148,11 +146,17 @@ static bool ColumnRefTargetsTable(const ColumnRefExpression &ref, const unordere
 	return false;
 }
 
-static bool RewriteQueryNodeScoped(QueryNode &node, const string &table_name, const string &old_name,
-                                   const string &new_name, const unordered_set<string> &inherited_target_aliases);
+// A column rename on one source table, applied to the stored view SQL.
+struct ColumnRename {
+	const string &table_name;
+	const string &old_name;
+	const string &new_name;
+};
 
-static bool RewriteExpressionScoped(unique_ptr<ParsedExpression> &expr, const string &table_name,
-                                    const string &old_name, const string &new_name,
+static bool RewriteQueryNodeScoped(QueryNode &node, const ColumnRename &rename,
+                                   const unordered_set<string> &inherited_target_aliases);
+
+static bool RewriteExpressionScoped(unique_ptr<ParsedExpression> &expr, const ColumnRename &rename,
                                     const unordered_set<string> &target_aliases, bool allow_unqualified) {
 	if (!expr) {
 		return false;
@@ -160,60 +164,55 @@ static bool RewriteExpressionScoped(unique_ptr<ParsedExpression> &expr, const st
 	bool changed = false;
 	ParsedExpressionIterator::VisitExpressionMutable<SubqueryExpression>(*expr, [&](SubqueryExpression &subquery) {
 		if (subquery.Subquery() && subquery.Subquery()->node) {
-			changed |=
-			    RewriteQueryNodeScoped(*subquery.Subquery()->node, table_name, old_name, new_name, target_aliases);
+			changed |= RewriteQueryNodeScoped(*subquery.Subquery()->node, rename, target_aliases);
 		}
 	});
 	ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(*expr, [&](ColumnRefExpression &ref) {
 		if (!ref.ColumnNames().empty() &&
-		    StringUtil::CIEquals(ref.ColumnNames().back().GetIdentifierName(), old_name) &&
+		    StringUtil::CIEquals(ref.ColumnNames().back().GetIdentifierName(), rename.old_name) &&
 		    ColumnRefTargetsTable(ref, target_aliases, allow_unqualified)) {
-			ref.ColumnNamesMutable().back() = Identifier(new_name);
+			ref.ColumnNamesMutable().back() = Identifier(rename.new_name);
 			changed = true;
 		}
 	});
 	return changed;
 }
 
-static bool RewriteTableRefScoped(TableRef &ref, const string &table_name, const string &old_name,
-                                  const string &new_name, const unordered_set<string> &target_aliases,
-                                  bool allow_unqualified) {
+static bool RewriteTableRefScoped(TableRef &ref, const ColumnRename &rename,
+                                  const unordered_set<string> &target_aliases, bool allow_unqualified) {
 	bool changed = false;
+	auto rewrite_expression = [&](unique_ptr<ParsedExpression> &expr) {
+		changed |= RewriteExpressionScoped(expr, rename, target_aliases, allow_unqualified);
+	};
 	switch (ref.type) {
 	case TableReferenceType::EXPRESSION_LIST: {
 		auto &el_ref = ref.Cast<ExpressionListRef>();
 		for (auto &row : el_ref.values) {
 			for (auto &expr : row) {
-				changed |=
-				    RewriteExpressionScoped(expr, table_name, old_name, new_name, target_aliases, allow_unqualified);
+				rewrite_expression(expr);
 			}
 		}
 		break;
 	}
 	case TableReferenceType::JOIN: {
 		auto &join = ref.Cast<JoinRef>();
-		changed |= RewriteTableRefScoped(*join.left, table_name, old_name, new_name, target_aliases, allow_unqualified);
-		changed |=
-		    RewriteTableRefScoped(*join.right, table_name, old_name, new_name, target_aliases, allow_unqualified);
-		changed |=
-		    RewriteExpressionScoped(join.condition, table_name, old_name, new_name, target_aliases, allow_unqualified);
+		changed |= RewriteTableRefScoped(*join.left, rename, target_aliases, allow_unqualified);
+		changed |= RewriteTableRefScoped(*join.right, rename, target_aliases, allow_unqualified);
+		rewrite_expression(join.condition);
 		break;
 	}
 	case TableReferenceType::PIVOT: {
 		auto &pivot = ref.Cast<PivotRef>();
-		changed |=
-		    RewriteTableRefScoped(*pivot.source, table_name, old_name, new_name, target_aliases, allow_unqualified);
+		changed |= RewriteTableRefScoped(*pivot.source, rename, target_aliases, allow_unqualified);
 		for (auto &aggr : pivot.aggregates) {
-			changed |= RewriteExpressionScoped(aggr, table_name, old_name, new_name, target_aliases, allow_unqualified);
+			rewrite_expression(aggr);
 		}
 		for (auto &pivot_col : pivot.pivots) {
 			for (auto &expr : pivot_col.pivot_expressions) {
-				changed |=
-				    RewriteExpressionScoped(expr, table_name, old_name, new_name, target_aliases, allow_unqualified);
+				rewrite_expression(expr);
 			}
 			for (auto &entry : pivot_col.entries) {
-				changed |= RewriteExpressionScoped(entry.expr, table_name, old_name, new_name, target_aliases,
-				                                   allow_unqualified);
+				rewrite_expression(entry.expr);
 			}
 		}
 		break;
@@ -221,23 +220,22 @@ static bool RewriteTableRefScoped(TableRef &ref, const string &table_name, const
 	case TableReferenceType::SUBQUERY: {
 		auto &subquery = ref.Cast<SubqueryRef>();
 		if (subquery.subquery && subquery.subquery->node) {
-			changed |= RewriteQueryNodeScoped(*subquery.subquery->node, table_name, old_name, new_name, target_aliases);
+			changed |= RewriteQueryNodeScoped(*subquery.subquery->node, rename, target_aliases);
 		}
 		break;
 	}
 	case TableReferenceType::TABLE_FUNCTION: {
 		auto &tf_ref = ref.Cast<TableFunctionRef>();
-		changed |=
-		    RewriteExpressionScoped(tf_ref.function, table_name, old_name, new_name, target_aliases, allow_unqualified);
+		rewrite_expression(tf_ref.function);
 		if (tf_ref.subquery && tf_ref.subquery->node) {
-			changed |= RewriteQueryNodeScoped(*tf_ref.subquery->node, table_name, old_name, new_name, target_aliases);
+			changed |= RewriteQueryNodeScoped(*tf_ref.subquery->node, rename, target_aliases);
 		}
 		break;
 	}
 	case TableReferenceType::SHOW_REF: {
 		auto &show = ref.Cast<ShowRef>();
 		if (show.query) {
-			changed |= RewriteQueryNodeScoped(*show.query, table_name, old_name, new_name, target_aliases);
+			changed |= RewriteQueryNodeScoped(*show.query, rename, target_aliases);
 		}
 		break;
 	}
@@ -254,54 +252,51 @@ static bool RewriteTableRefScoped(TableRef &ref, const string &table_name, const
 	return changed;
 }
 
-static bool RewriteQueryModifiersScoped(QueryNode &node, const string &table_name, const string &old_name,
-                                        const string &new_name, const unordered_set<string> &target_aliases,
-                                        bool allow_unqualified) {
+static bool RewriteQueryModifiersScoped(QueryNode &node, const ColumnRename &rename,
+                                        const unordered_set<string> &target_aliases, bool allow_unqualified) {
 	bool changed = false;
 	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, [&](unique_ptr<ParsedExpression> &expr) {
-		changed |= RewriteExpressionScoped(expr, table_name, old_name, new_name, target_aliases, allow_unqualified);
+		changed |= RewriteExpressionScoped(expr, rename, target_aliases, allow_unqualified);
 	});
 	return changed;
 }
 
-static bool RewriteQueryNodeScoped(QueryNode &node, const string &table_name, const string &old_name,
-                                   const string &new_name, const unordered_set<string> &inherited_target_aliases) {
+static bool RewriteQueryNodeScoped(QueryNode &node, const ColumnRename &rename,
+                                   const unordered_set<string> &inherited_target_aliases) {
 	bool changed = false;
 	for (auto &kv : node.cte_map.map) {
-		changed |=
-		    RewriteQueryNodeScoped(*kv.second->query_node, table_name, old_name, new_name, inherited_target_aliases);
+		changed |= RewriteQueryNodeScoped(*kv.second->query_node, rename, inherited_target_aliases);
 	}
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE: {
 		auto &select = node.Cast<SelectNode>();
 		unordered_set<string> local_aliases;
 		unordered_set<string> local_target_aliases;
-		AddLocalTableAliases(*select.from_table, table_name, local_aliases, local_target_aliases);
+		AddLocalTableAliases(*select.from_table, rename.table_name, local_aliases, local_target_aliases);
 		auto target_aliases = ApplyLocalAliases(inherited_target_aliases, local_aliases, local_target_aliases);
 		bool allow_unqualified = !local_target_aliases.empty();
+		auto rewrite_expression = [&](unique_ptr<ParsedExpression> &expr) {
+			changed |= RewriteExpressionScoped(expr, rename, target_aliases, allow_unqualified);
+		};
 		for (auto &expr : select.select_list) {
-			changed |= RewriteExpressionScoped(expr, table_name, old_name, new_name, target_aliases, allow_unqualified);
+			rewrite_expression(expr);
 		}
 		for (auto &expr : select.groups.group_expressions) {
-			changed |= RewriteExpressionScoped(expr, table_name, old_name, new_name, target_aliases, allow_unqualified);
+			rewrite_expression(expr);
 		}
-		changed |= RewriteExpressionScoped(select.where_clause, table_name, old_name, new_name, target_aliases,
-		                                   allow_unqualified);
-		changed |=
-		    RewriteExpressionScoped(select.having, table_name, old_name, new_name, target_aliases, allow_unqualified);
-		changed |=
-		    RewriteExpressionScoped(select.qualify, table_name, old_name, new_name, target_aliases, allow_unqualified);
-		changed |= RewriteTableRefScoped(*select.from_table, table_name, old_name, new_name, target_aliases,
-		                                 allow_unqualified);
-		changed |= RewriteQueryModifiersScoped(node, table_name, old_name, new_name, target_aliases, allow_unqualified);
+		rewrite_expression(select.where_clause);
+		rewrite_expression(select.having);
+		rewrite_expression(select.qualify);
+		changed |= RewriteTableRefScoped(*select.from_table, rename, target_aliases, allow_unqualified);
+		changed |= RewriteQueryModifiersScoped(node, rename, target_aliases, allow_unqualified);
 		break;
 	}
 	case QueryNodeType::SET_OPERATION_NODE: {
 		auto &setop = node.Cast<SetOperationNode>();
 		for (auto &child : setop.children) {
-			changed |= RewriteQueryNodeScoped(*child, table_name, old_name, new_name, inherited_target_aliases);
+			changed |= RewriteQueryNodeScoped(*child, rename, inherited_target_aliases);
 		}
-		changed |= RewriteQueryModifiersScoped(node, table_name, old_name, new_name, inherited_target_aliases, false);
+		changed |= RewriteQueryModifiersScoped(node, rename, inherited_target_aliases, false);
 		break;
 	}
 	default:
@@ -337,7 +332,8 @@ static bool RewriteStoredViewQuery(ClientContext &context, Connection &con, Refr
 			                       "' after column rename: stored query is not a SELECT");
 		}
 		auto &stmt = parser.statements[0]->Cast<SelectStatement>();
-		bool changed = RewriteQueryNodeScoped(*stmt.node, table_name, old_name, new_name, unordered_set<string>());
+		bool changed =
+		    RewriteQueryNodeScoped(*stmt.node, ColumnRename {table_name, old_name, new_name}, unordered_set<string>());
 		if (!changed) {
 			return false;
 		}
@@ -347,11 +343,9 @@ static bool RewriteStoredViewQuery(ClientContext &context, Connection &con, Refr
 		auto internal_location = metadata.GetInternalLocation(view_name);
 		bool shared_storage = SharesNativePublicationStorage(context, internal_location.catalog_name,
 		                                                     internal_location.schema_name, view_name);
-		auto &data = Catalog::GetEntry<TableCatalogEntry>(
-		    context,
-		    QualifiedName(Identifier(internal_location.catalog_name), Identifier(internal_location.schema_name),
-		                  Identifier(shared_storage ? PublishedViewName(view_name)
-		                                            : IncrementalTableNames::DataTableName(view_name))));
+		auto &data = SqlUtils::GetTable(context, internal_location.catalog_name, internal_location.schema_name,
+		                                shared_storage ? PublishedViewName(view_name)
+		                                               : IncrementalTableNames::DataTableName(view_name));
 		vector<string> output_columns;
 		for (auto &column : data.GetColumns().Physical()) {
 			if (shared_storage && column.Name().GetIdentifierName() == openivm::PUBLISHED_ORDINAL_COL) {
@@ -608,9 +602,7 @@ string FirstMVReferencingColumn(ClientContext &context, Connection &con, const s
 // Running SQL on a helper would neither see those rows nor roll back with ALTER.
 static void UpdateCallerViewMetadata(ClientContext &context, const MetadataLocation &location, const string &view_name,
                                      const vector<string> &names, const vector<Value> &values) {
-	auto &entry = Catalog::GetEntry<TableCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(location.catalog), Identifier(location.schema), Identifier(openivm::VIEWS_TABLE)));
+	auto &entry = SqlUtils::GetTable(context, location.catalog, location.schema, openivm::VIEWS_TABLE);
 	MetaTransaction::Get(context).ModifyDatabase(entry.catalog.GetAttached(), DatabaseModificationType::UPDATE_DATA);
 	vector<PhysicalIndex> columns;
 	vector<LogicalType> types;

@@ -71,8 +71,8 @@ static string DeltaKeysSQL(ClientContext &context, const JoinProbeSource &ref, c
                            const string &alias) {
 	auto filter = BuildPushedFilterSQL(context, *ref.get, alias);
 	return "(SELECT " + QualifyColumn(alias, column) + " AS openivm_key FROM " + ref.delta_table_sql + " " + alias +
-	       " WHERE " + QualifyColumn(alias, openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(ref.last_update) +
-	       "'::TIMESTAMP" + (filter.empty() ? "" : " AND " + filter) + ")";
+	       " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(ref.last_update, alias + ".") +
+	       (filter.empty() ? "" : " AND " + filter) + ")";
 }
 
 // Whether delta_ref's pending keys meet other_ref's pending delta keys (other_is_delta) or its current base rows.
@@ -910,6 +910,18 @@ void UpdateParentProjectionMap(unique_ptr<LogicalOperator> &term, const JoinLeaf
 	AppendMultiplicityToAncestorProjectionMaps(term, leaf.path, mul_binding, "DeltaJoin", false, original_leaf_width);
 }
 
+// Replaces `leaf` inside `term` with its delta and returns the delta's multiplicity binding.
+static ColumnBinding ReplaceLeafWithDelta(const DeltaOperatorInput &input, ClientContext &context, Binder &binder,
+                                          unique_ptr<LogicalOperator> &term, LogicalOperator *&term_root,
+                                          const JoinLeafInfo &leaf, DeltaSourceCache &source_cache) {
+	auto &leaf_node = GetNodeAtPath(term, leaf.path);
+	auto original_leaf_width = leaf_node->GetColumnBindings().size();
+	auto delta = CompileRegularLeafDelta(input, context, binder, leaf_node, term_root, source_cache);
+	leaf_node = std::move(delta.op);
+	UpdateParentProjectionMap(term, leaf, delta.mul_binding, original_leaf_width);
+	return delta.mul_binding;
+}
+
 // ============================================================================
 // FK-aware term pruning: detect which inclusion-exclusion terms are redundant
 // ============================================================================
@@ -1026,8 +1038,7 @@ static DeltaStatus DetectDeltaStatus(Connection &con, const string &view_name, c
 			// cardinality. The base count lets us define "tiny" as <= max(8 rows,
 			// 5% of the source table), avoiding both a hard-coded absolute-only
 			// threshold and silly behavior on very small tables.
-			auto pending = delta_table_sql + " WHERE " + string(openivm::TIMESTAMP_COL) + " >= '" +
-			               SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP";
+			auto pending = delta_table_sql + " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(last_update);
 			auto result = con.Query(
 			    "SELECT (SELECT COUNT(*) FROM " + pending + "), (SELECT COUNT(*) FROM " + pending + " AND " +
 			    string(openivm::MULTIPLICITY_COL) + " < 0), (SELECT COUNT(*) FROM " +
@@ -1496,23 +1507,24 @@ static bool RotateUnchangedInputsUp(const openivm::CompileFacts &facts, LogicalO
 		return false;
 	}
 	auto &join = node.Cast<LogicalComparisonJoin>();
+	// Rotates within one child and remaps this join's projection map onto the child's new bindings.
+	auto rotate_child = [&](idx_t side) {
+		auto old_child = node.children[side]->GetColumnBindings();
+		if (!RotateUnchangedInputsUp(facts, *node.children[side], true)) {
+			return false;
+		}
+		RemapProjectionMap(side == 0 ? join.left_projection_map : join.right_projection_map, old_child,
+		                   node.children[side]->GetColumnBindings());
+		node.ResolveOperatorTypes();
+		return true;
+	};
 	bool rotated = false;
 	for (idx_t side = 0; side < 2; side++) {
-		auto old_child = node.children[side]->GetColumnBindings();
-		if (RotateUnchangedInputsUp(facts, *node.children[side], true)) {
-			RemapProjectionMap(side == 0 ? join.left_projection_map : join.right_projection_map, old_child,
-			                   node.children[side]->GetColumnBindings());
-			node.ResolveOperatorTypes();
-			rotated = true;
-		}
+		rotated = rotate_child(side) || rotated;
 	}
 	while (rotate_self && RotateUnchangedInputUp(facts, node)) {
 		rotated = true;
-		auto old_child = node.children[0]->GetColumnBindings();
-		if (RotateUnchangedInputsUp(facts, *node.children[0], true)) {
-			RemapProjectionMap(join.left_projection_map, old_child, node.children[0]->GetColumnBindings());
-			node.ResolveOperatorTypes();
-		}
+		rotate_child(0);
 	}
 	return rotated;
 }
@@ -1758,12 +1770,8 @@ BuildInclusionExclusionTerms(DeltaOperatorInput input, ClientContext &context, B
 		// mull-ignore-next: cxx_lt_to_le
 		for (size_t i = 0; i < N; i++) {
 			if (mask & (1ULL << i)) {
-				auto &leaf_node_ref = GetNodeAtPath(term, leaves[i].path);
-				auto original_leaf_width = leaf_node_ref->GetColumnBindings().size();
-				auto delta_i = CompileRegularLeafDelta(input, context, binder, leaf_node_ref, term_root, source_cache);
-				mul_bindings.push_back(delta_i.mul_binding);
-				leaf_node_ref = std::move(delta_i.op);
-				UpdateParentProjectionMap(term, leaves[i], delta_i.mul_binding, original_leaf_width);
+				mul_bindings.push_back(
+				    ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[i], source_cache));
 			}
 		}
 
@@ -1902,13 +1910,9 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 		vector<ColumnBinding> mul_bindings;
 
 		for (size_t leaf = 0; leaf < leaves.size(); leaf++) {
-			auto &leaf_node = GetNodeAtPath(term, leaves[leaf].path);
 			if (leaf == delta_leaf) {
-				auto original_leaf_width = leaf_node->GetColumnBindings().size();
-				auto delta = CompileRegularLeafDelta(input, context, binder, leaf_node, term_root, source_cache);
-				mul_bindings.push_back(delta.mul_binding);
-				leaf_node = std::move(delta.op);
-				UpdateParentProjectionMap(term, leaves[leaf], delta.mul_binding, original_leaf_width);
+				mul_bindings.push_back(
+				    ReplaceLeafWithDelta(input, context, binder, term, term_root, leaves[leaf], source_cache));
 				continue;
 			}
 			// leaf == delta_leaf continued above, so < and <= are identical here.
@@ -1918,6 +1922,7 @@ BuildRegularJoinTerms(DeltaOperatorInput input, ClientContext &context, Binder &
 			if (unchanged_mask & (1ULL << leaf)) {
 				continue;
 			}
+			auto &leaf_node = GetNodeAtPath(term, leaves[leaf].path);
 			const auto original_leaf_bindings = leaf_node->GetColumnBindings();
 			auto original_leaf_width = original_leaf_bindings.size();
 			auto delta_renumbered = renumber_and_rebind_subtree(leaf_node->Copy(context), binder);
@@ -2058,14 +2063,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 		regular_nterm = regular_nterm_base && join_facts.only_inner_joins &&
 		                RegularNtermPreservesFKPruning(context, compile_facts, leaves, key_probes);
 	}
-	if (regular_nterm) {
-		for (auto &leaf : leaves) {
-			if (!SupportsRegularNtermLeaf(leaf)) {
-				regular_nterm = false;
-				break;
-			}
-		}
-	}
+	regular_nterm = regular_nterm && std::all_of(leaves.begin(), leaves.end(), SupportsRegularNtermLeaf);
 	LogDeltaOperatorStrategy(input, all_ducklake    ? DeltaOperatorStrategy::JOIN_DUCKLAKE_N_TERM
 	                                : regular_nterm ? DeltaOperatorStrategy::JOIN_REGULAR_N_TERM
 	                                                : DeltaOperatorStrategy::JOIN_INCLUSION_EXCLUSION);
