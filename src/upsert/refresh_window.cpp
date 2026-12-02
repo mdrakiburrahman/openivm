@@ -800,12 +800,17 @@ static string BuildSingleSourceDuckLakeWindowRefresh(
 				    if (StringUtil::CIEquals(alias, keys_alias)) {
 					    keys_alias += "_";
 				    }
-				    string source_key = ApplyWindowKeyCollation(SqlUtils::QuoteIdentifier(alias) + "." +
-				                                                    SqlUtils::QuoteIdentifier(key.second),
-				                                                output.KeyCollation(key.first));
-				    return "EXISTS (SELECT 1 FROM " + affected + " AS " + keys_alias + " WHERE " +
-				           output.PartitionKey(key.first, keys_alias + ".") + " IS NOT DISTINCT FROM " + source_key +
-				           ")";
+				    // A local struct column named like the outer alias can capture alias.column.
+				    string key_alias = "openivm_window_source_key";
+				    if (StringUtil::CIEquals(alias, key_alias)) {
+					    key_alias += "_";
+				    }
+				    auto collation = output.KeyCollation(key.first);
+				    auto source_key = ApplyWindowKeyCollation(
+				        SqlUtils::QuoteIdentifier(alias) + "." + SqlUtils::QuoteIdentifier(key.second), collation);
+				    auto affected_key = ApplyWindowKeyCollation(keys_alias + "." + key_alias, collation);
+				    return "EXISTS (SELECT 1 FROM " + affected + " AS " + keys_alias + "(" + key_alias + ") WHERE " +
+				           affected_key + " IS NOT DISTINCT FROM " + source_key + ")";
 			    });
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION %s source partition filter for '%s'\n",
 			                    filtered_query ? "added" : "skipped", view_name.c_str());
