@@ -50,8 +50,6 @@ static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context,
 	                                                                   "IVM: materialized view '" + view_name +
 	                                                                       "' not found or its definition is missing"));
 	OPENIVM_DEBUG_PRINT("[ComputeDelta Bind] Plan:\n%s\n", planner.plan->ToString().c_str());
-
-	auto result = make_uniq<TableFunctionData>();
 	for (size_t i = 0; i < planner.names.size(); i++) {
 		return_types.emplace_back(planner.types[i]);
 		names.emplace_back(planner.names[i]);
@@ -61,8 +59,7 @@ static duckdb::unique_ptr<FunctionData> ComputeDeltaBind(ClientContext &context,
 
 	return_types.emplace_back(LogicalTypeId::INTEGER);
 	names.emplace_back(openivm::MULTIPLICITY_COL);
-
-	return std::move(result);
+	return make_uniq<TableFunctionData>();
 }
 
 // ComputeDelta only marks a plan for IncrementalRewriteRule, which replaces it; it never produces rows.
