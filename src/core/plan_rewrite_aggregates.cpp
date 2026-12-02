@@ -523,36 +523,36 @@ void RewriteDerivedAggregates(ClientContext &context, unique_ptr<LogicalOperator
 		return make_uniq<BoundColumnRefExpression>(agg.expressions[index]->GetReturnType(),
 		                                           ColumnBinding(agg.aggregate_index, ProjectionIndex(index)));
 	};
+	// Returns CASE WHEN count > threshold THEN formula ELSE NULL END: AVG = sum / count (threshold 0), and
+	// STDDEV/VARIANCE from sum, sum of squares and count (threshold 0 for population variants, else 1).
 	auto build_replacement = [&](const Decomp &d) -> unique_ptr<Expression> {
+		unique_ptr<Expression> formula;
+		int64_t threshold = 0;
 		if (d.kind == DecompKind::AVG) {
-			auto formula = opt.BindScalarFunction("/", ref(d.sum_idx), ref(d.count_idx));
-			auto present = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, ref(d.count_idx),
-			                                                 make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
-			auto empty = make_uniq<BoundConstantExpression>(Value(formula->GetReturnType()));
-			return make_uniq<BoundCaseExpression>(std::move(present), std::move(formula), std::move(empty));
-		}
-		auto n = ref(d.count_idx);
-		auto sum_sq_over_n =
-		    opt.BindScalarFunction("/", opt.BindScalarFunction("*", ref(d.sum_idx), ref(d.sum_idx)), ref(d.count_idx));
-		auto numerator = opt.BindScalarFunction("-", ref(d.sum_sq_idx), std::move(sum_sq_over_n));
-		unique_ptr<Expression> denom;
-		if (IsPopulationVariant(d.func_name)) {
-			denom = std::move(n);
+			formula = opt.BindScalarFunction("/", ref(d.sum_idx), ref(d.count_idx));
 		} else {
-			denom = opt.BindScalarFunction("-", std::move(n), make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+			auto sum_sq_over_n = opt.BindScalarFunction(
+			    "/", opt.BindScalarFunction("*", ref(d.sum_idx), ref(d.sum_idx)), ref(d.count_idx));
+			auto numerator = opt.BindScalarFunction("-", ref(d.sum_sq_idx), std::move(sum_sq_over_n));
+			unique_ptr<Expression> denom = ref(d.count_idx);
+			if (!IsPopulationVariant(d.func_name)) {
+				denom =
+				    opt.BindScalarFunction("-", std::move(denom), make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+				threshold = 1;
+			}
+			auto var_expr = opt.BindScalarFunction("/", std::move(numerator), std::move(denom));
+			formula = opt.BindScalarFunction("greatest", std::move(var_expr),
+			                                 make_uniq<BoundConstantExpression>(Value::DOUBLE(0)));
+			if (IsStddevVariant(d.func_name)) {
+				formula = opt.BindScalarFunction("sqrt", std::move(formula));
+			}
 		}
-		auto var_expr = opt.BindScalarFunction("/", std::move(numerator), std::move(denom));
-		var_expr = opt.BindScalarFunction("greatest", std::move(var_expr),
-		                                  make_uniq<BoundConstantExpression>(Value::DOUBLE(0)));
-		auto formula =
-		    IsStddevVariant(d.func_name) ? opt.BindScalarFunction("sqrt", std::move(var_expr)) : std::move(var_expr);
-		int64_t threshold = IsPopulationVariant(d.func_name) ? 0 : 1;
-		auto when_expr =
-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, ref(d.count_idx),
-		                                      make_uniq<BoundConstantExpression>(Value::BIGINT(threshold)));
-		auto else_expr = make_uniq<BoundConstantExpression>(Value(formula->GetReturnType()));
-		return make_uniq<BoundCaseExpression>(std::move(when_expr), std::move(formula), std::move(else_expr));
+		auto present = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, ref(d.count_idx),
+		                                                 make_uniq<BoundConstantExpression>(Value::BIGINT(threshold)));
+		auto empty = make_uniq<BoundConstantExpression>(Value(formula->GetReturnType()));
+		return make_uniq<BoundCaseExpression>(std::move(present), std::move(formula), std::move(empty));
 	};
+	column_binding_map_t<const Decomp *> old_binding_to_decomp;
 	for (auto &d : decomps) {
 		ColumnBinding old_binding {agg.aggregate_index, ProjectionIndex(d.old_idx)};
 		d.user_alias = d.alias; // fallback if no direct ref
@@ -567,10 +567,7 @@ void RewriteDerivedAggregates(ClientContext &context, unique_ptr<LogicalOperator
 				break;
 			}
 		}
-	}
-	column_binding_map_t<const Decomp *> old_binding_to_decomp;
-	for (auto &d : decomps) {
-		old_binding_to_decomp[ColumnBinding(TableIndex(agg.aggregate_index), ProjectionIndex(d.old_idx))] = &d;
+		old_binding_to_decomp[old_binding] = &d;
 	}
 	std::function<void(unique_ptr<Expression> &)> walk = [&](unique_ptr<Expression> &expr) {
 		if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
