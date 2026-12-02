@@ -2,6 +2,7 @@
 #include "core/openivm_debug.hpp"
 #include "delta/operators/join.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 namespace duckdb {
 
@@ -30,8 +31,21 @@ DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 
 	LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::FILTER_LINEAR);
 
-	auto child_mul = input.CompileChild(input.plan->children[0], input.root);
-	input.plan->children[0] = std::move(child_mul.op);
+	auto &child = input.plan->children[0];
+	auto child_mul = [&] {
+		if (input.copied_subtree && child->type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = child->Cast<LogicalGet>();
+			if (!get.projection_ids.empty() && get.GetTable()) {
+				// Positional maps in the join term expect the scan's visible layout through the filter.
+				OPENIVM_DEBUG_PRINT("[DeltaFilter] Preserving projected scan bindings in join term\n");
+				DeltaSourceCache source_cache;
+				return CompileRegularLeafDelta(input, input.context.input.context, input.context.input.optimizer.binder,
+				                               child, input.root, source_cache);
+			}
+		}
+		return input.CompileChild(child, input.root);
+	}();
+	child = std::move(child_mul.op);
 	ColumnBinding child_mul_binding = child_mul.mul_binding;
 
 	if (input.plan->expressions.empty()) {
