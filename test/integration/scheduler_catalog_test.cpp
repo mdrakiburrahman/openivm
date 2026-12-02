@@ -97,11 +97,34 @@ int main(int argc, char **argv) {
 			                    "SET openivm_metadata_catalog = 'control'; SET openivm_metadata_schema = 'openivm'; "
 			                    "CREATE TABLE source(i INTEGER); INSERT INTO source VALUES (1), (2); "
 			                    "CREATE MATERIALIZED VIEW placed REFRESH EVERY '1 hour' AS SELECT * FROM source;");
-			auto placed_views = RefreshMetadata(placed).GetScheduledViews();
+			RefreshMetadata placed_metadata(placed);
+			auto placed_views = placed_metadata.GetScheduledViews();
 			if (placed_views.size() != 1 || placed_views[0].metadata_catalog != "control" ||
 			    placed_views[0].metadata_schema != "openivm" || placed_views[0].catalog_name != "memory") {
 				throw InvalidInputException("Scheduler did not discover the configured metadata location");
 			}
+			// Incomplete metadata in one catalog makes the inventory query fail for the whole cycle.
+			auto check_failed_inventory = [&](const string &edit, const string &restore, const string &missing) {
+				Execute(placed, "ALTER TABLE control.openivm." + edit);
+				string error;
+				try {
+					placed_metadata.GetScheduledViews();
+				} catch (const std::exception &e) {
+					error = e.what();
+				}
+				if (error.find(missing) == string::npos) {
+					throw InvalidInputException("Expected scheduler inventory error for %s, received: %s", missing,
+					                            error.empty() ? "a successful query" : error);
+				}
+				Execute(placed, "ALTER TABLE control.openivm." + restore);
+				if (placed_metadata.GetScheduledViews().size() != 1) {
+					throw InvalidInputException("Scheduler did not recover its inventory after metadata was restored");
+				}
+			};
+			check_failed_inventory("openivm_delta_tables RENAME COLUMN last_update TO saved_update",
+			                       "openivm_delta_tables RENAME COLUMN saved_update TO last_update", "last_update");
+			check_failed_inventory("openivm_delta_tables RENAME TO saved_deltas",
+			                       "saved_deltas RENAME TO openivm_delta_tables", "openivm_delta_tables");
 		}
 		std::cout << "PASS" << std::endl;
 	} catch (const std::exception &e) {
