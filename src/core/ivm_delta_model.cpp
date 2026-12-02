@@ -199,9 +199,24 @@ void BuildDeltaModelNodes(DeltaViewModel &model, const CreateMVPlanFacts &facts,
 }
 
 void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFacts &facts,
-                                   const vector<string> &output_names, bool has_ducklake_source) {
+                                   const vector<string> &output_names, bool has_ducklake_source,
+                                   bool window_reads_top_k, const vector<string> &topk_window_partitions) {
 	const auto &analysis = facts.analysis;
 	if (model.type == RefreshType::WINDOW_PARTITION) {
+		if (window_reads_top_k && !topk_window_partitions.empty()) {
+			// The window input delta names partitions of rows the top-k admitted or evicted.
+			model.window_partition_columns.clear();
+			model.window_lineage.proven_columns = topk_window_partitions;
+			model.window_lineage.input_delta_proven = true;
+			model.window_lineage.ops.clear();
+			for (auto &column : topk_window_partitions) {
+				model.window_partition_columns.push_back(RefreshMetadata::SerializeWindowColumn(column, column));
+				model.window_lineage.ops.emplace_back();
+				model.window_lineage.ops.back().kind = WindowLineageKind::DELTA;
+				model.window_lineage.ops.back().output_col = column;
+			}
+			return;
+		}
 		const auto lineage_partition_columns = model.window_partition_columns;
 		vector<RefreshMetadata::WindowPartitionLineageOp> direct_lineage_ops;
 		bool has_lineage = BuildWindowPartitionLineageOps(facts, lineage_partition_columns, output_names,
@@ -231,10 +246,16 @@ void PopulateDeltaViewModelLineage(DeltaViewModel &model, const CreateMVPlanFact
 		                          : vector<string>();
 		auto &refresh_scope = ducklake_scope.empty() ? model.window_partition_columns : ducklake_scope;
 		model.window_requires_result_diff =
+		    window_reads_top_k ||
 		    WindowPlanRequiresResultDiff(facts, refresh_scope, output_names, model.window_lineage);
-		if (analysis.found_asof_join &&
-		    (!has_lineage || AsofWindowPartitionReadsRightSideDirectly(direct_lineage_ops, facts) ||
-		     !WindowLineageCoversAllSources(model.window_lineage.ops, facts))) {
+		if (window_reads_top_k) {
+			// Discover changes across the current result. Keep visible keys for scoped writes.
+			model.window_lineage.ops.clear();
+			model.window_lineage.ops.emplace_back();
+			model.window_lineage.ops.back().kind = WindowLineageKind::ALL_PARTITIONS;
+		} else if (analysis.found_asof_join &&
+		           (!has_lineage || AsofWindowPartitionReadsRightSideDirectly(direct_lineage_ops, facts) ||
+		            !WindowLineageCoversAllSources(model.window_lineage.ops, facts))) {
 			model.type = RefreshType::FULL_REFRESH;
 			model.window_lineage = RefreshMetadata::WindowPartitionLineage();
 		}

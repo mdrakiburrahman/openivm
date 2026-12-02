@@ -63,7 +63,7 @@ SELECT count(*) FROM (
 # Test 3: PRAGMA refresh_status returns correct metadata (non-timestamp columns)
 # ==========================================
 
-# refresh_status returns 6 columns; we verify the pragma doesn't error out
+# A scheduled view can report its status before the daemon has attempted a refresh.
 statement ok
 PRAGMA refresh_status('mv_auto');
 
@@ -257,10 +257,10 @@ SELECT count(*) FROM (
 # COUNT_DISTINCT_INCREMENTAL (enum ordinal 11, after the unused ordinal 10)
 # ==========================================
 
-query TTTTTTT
+query TTTTTTTT
 PRAGMA refresh_status('mv_auto');
 ----
-mv_auto	NULL	<REGEX>:.*	NULL	<REGEX>:.*	<REGEX>:.*	aggregate_group
+mv_auto	NULL	<REGEX>:.*	NULL	<REGEX>:.*	<REGEX>:.*	aggregate_group	NULL
 
 statement ok
 SET openivm_stateful_auxstate = true;
@@ -275,10 +275,10 @@ statement ok
 CREATE MATERIALIZED VIEW mv_status_cd REFRESH EVERY '1 hour' AS
     SELECT g, COUNT(DISTINCT x) AS dx FROM status_cd GROUP BY g;
 
-query TTTTTTT
+query TTTTTTTT
 PRAGMA refresh_status('mv_status_cd');
 ----
-mv_status_cd	3600	<REGEX>:.*	<REGEX>:.*	<REGEX>:.*	<REGEX>:.*	count_distinct_incremental
+mv_status_cd	3600	<REGEX>:.*	<REGEX>:.*	<REGEX>:.*	<REGEX>:.*	count_distinct_incremental	NULL
 
 statement ok
 INSERT INTO status_cd VALUES (1, 40), (2, 30), (3, 99);

@@ -404,6 +404,9 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 	SqlUtils::CopySessionSetting(context, *conn->context, "TimeZone");
 	SqlUtils::CopyDefaultCollation(context, *conn->context);
 	SqlUtils::CopySessionSetting(context, *conn->context, "openivm_spark_expression_markers");
+	// Programs run under the caller's collation; a CREATE program pins the one its planning recorded (below).
+	auto program_collation =
+	    make_uniq<ScopedDefaultCollation>(*conn->context, Value(Settings::Get<DefaultCollationSetting>(context)));
 	TransactionalMVLockState::ShareMutationOwner(context, *conn->context);
 	MutationLockGuard mutation_guard(context);
 	StagedSourceDeltaCleanup source_delta_cleanup(context);
@@ -525,6 +528,12 @@ void ExecuteDDL(ClientContext &context, const vector<string> &ddl) {
 		require_lifecycle();
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_PROFILE_TABLE_PREFIX)) {
 			profiler.SetProfileTable(q.substr(strlen(OPENIVM_DDL_PROFILE_TABLE_PREFIX)));
+			continue;
+		}
+		if (StringUtil::StartsWith(q, OPENIVM_DDL_COLLATION_PREFIX)) {
+			MetadataLocator::ConcurrentCommit(context, "concurrent_commit_before_create");
+			program_collation.reset();
+			program_collation = make_uniq<ScopedDefaultCollation>(*conn->context, ProgramCreationCollation({Value(q)}));
 			continue;
 		}
 		if (StringUtil::StartsWith(q, OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX)) {
@@ -1007,8 +1016,7 @@ string BuildSourceWatermarkUpdate(const string &metadata_table, const string &vi
 		        refresh_timestamp + ")";
 	}
 	return "UPDATE " + metadata_table + " SET last_update = " + value + ", last_refresh_ts = " + refresh_timestamp +
-	       " WHERE view_name = " + Value(view_name).ToSQLString() +
-	       " AND table_name = " + Value(source_name).ToSQLString();
+	       " WHERE " + RefreshMetadata::DeltaSourceKeyPredicate(view_name, source_name);
 }
 
 static void RecordSourceWatermark(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -1145,9 +1153,9 @@ struct LifecycleSourceState : public GlobalSourceState {
 
 class PhysicalLifecycleProgram : public PhysicalOperator {
 public:
-	PhysicalLifecycleProgram(PhysicalPlan &physical_plan, string program, bool staged)
+	PhysicalLifecycleProgram(PhysicalPlan &physical_plan, string program, bool staged, Value creation_collation)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 1),
-	      program(std::move(program)), staged(staged) {
+	      program(std::move(program)), staged(staged), creation_collation(std::move(creation_collation)) {
 	}
 
 	bool IsSource() const override {
@@ -1178,6 +1186,11 @@ public:
 		try {
 			// The program plans and runs generated SQL, including the population query.
 			ScopedDisabledOptimizers program_optimizers(client, openivm::REFRESH_DISABLED_OPTIMIZERS);
+			// A CREATE program binds under the collation its planning recorded, not the live default.
+			if (!creation_collation.IsNull()) {
+				MetadataLocator::ConcurrentCommit(client, "concurrent_commit_before_create");
+			}
+			ScopedDefaultCollation program_collation(client, creation_collation);
 			ParserOptions options = ParserOptions::Builtin();
 			options.extensions = nullptr;
 			Parser parser(options);
@@ -1270,16 +1283,19 @@ public:
 private:
 	const string program;
 	const bool staged;
+	const Value creation_collation;
 };
 
 class LogicalLifecycleProgram : public LogicalExtensionOperator {
 public:
-	LogicalLifecycleProgram(TableIndex table_index, string program, bool staged = false)
-	    : table_index(table_index), program(std::move(program)), staged(staged) {
+	LogicalLifecycleProgram(TableIndex table_index, string program, bool staged = false,
+	                        Value creation_collation = Value())
+	    : table_index(table_index), program(std::move(program)), staged(staged),
+	      creation_collation(std::move(creation_collation)) {
 	}
 
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
-		return planner.Make<PhysicalLifecycleProgram>(program, staged);
+		return planner.Make<PhysicalLifecycleProgram>(program, staged, creation_collation);
 	}
 
 	vector<ColumnBinding> GetColumnBindings() override {
@@ -1312,17 +1328,29 @@ private:
 	const TableIndex table_index;
 	const string program;
 	const bool staged;
+	const Value creation_collation;
 };
 
 } // namespace
 
-unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program) {
+Value ProgramCreationCollation(const vector<Value> &parameters) {
+	for (auto &parameter : parameters) {
+		auto entry = parameter.ToString();
+		if (StringUtil::StartsWith(entry, OPENIVM_DDL_COLLATION_PREFIX)) {
+			return Value(entry.substr(strlen(OPENIVM_DDL_COLLATION_PREFIX)));
+		}
+	}
+	return Value();
+}
+
+unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, const string &program,
+                                                 const Value &creation_collation) {
 	// The native driver binds this one lifecycle after preceding user statements
 	// execute. Its generated SQL is still unbound: later steps may use objects
 	// created by earlier steps. Never pre-bind the entire program here.
 	binder.GetStatementProperties().always_require_rebind = true;
 	OPENIVM_DEBUG_PRINT("[LIFECYCLE] Prepared deferred caller-transaction program\n");
-	return make_uniq<LogicalLifecycleProgram>(binder.GenerateTableIndex(), program);
+	return make_uniq<LogicalLifecycleProgram>(binder.GenerateTableIndex(), program, false, creation_collation);
 }
 
 unique_ptr<LogicalOperator> BindLifecycleProgram(ClientContext &context, Binder &binder, TableIndex bind_index,
@@ -1630,7 +1658,8 @@ string RenderTransactionalDDL(ClientContext &context, const vector<Value> &param
 	for (auto &parameter : parameters) {
 		auto statement = parameter.GetValue<string>();
 		if (statement.empty() || StringUtil::StartsWith(statement, OPENIVM_DDL_CLEANUP_PREFIX) ||
-		    StringUtil::StartsWith(statement, OPENIVM_DDL_PROFILE_TABLE_PREFIX)) {
+		    StringUtil::StartsWith(statement, OPENIVM_DDL_PROFILE_TABLE_PREFIX) ||
+		    StringUtil::StartsWith(statement, OPENIVM_DDL_COLLATION_PREFIX)) {
 			continue;
 		}
 		ProfileOperation profile_op;

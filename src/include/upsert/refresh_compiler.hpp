@@ -85,6 +85,7 @@ struct AggregateGroupsOptions {
 	NonFiniteRepairGuard nonfinite_repair_guard = NonFiniteRepairGuard::NONE;
 	AggregateRepairQueryRenderer render_repair_query;
 	SqlDialect dialect = SqlDialect::DUCKDB;
+	RowIdentity row_identity;
 };
 
 struct AggregateGroupsOutcome {
@@ -109,15 +110,15 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
                                SqlDialect dialect = SqlDialect::DUCKDB,
                                NonFiniteRepairGuard repair_guard = NonFiniteRepairGuard::NONE,
                                const AggregateRepairQueryRenderer &render_repair_query = {});
-string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, const string &view_name,
-                                 const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                 const string &delta_ts_filter = "", const string &catalog_prefix = "",
-                                 bool insert_only = false, string *appended_rows = nullptr);
-string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
-                              const string &delta_view, const vector<string> &column_names,
+string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
+                                 const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
+                                 const string &catalog_prefix = "", bool insert_only = false,
+                                 string *appended_rows = nullptr, const RowIdentity &identity = {});
+string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
                               bool insert_only = false, string *appended_rows = nullptr,
-                              bool name_insert_columns = false, const string &net_table = "");
+                              const RowIdentity &identity = {}, bool name_insert_columns = false,
+                              const string &net_table = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
@@ -152,7 +153,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const string &catalog_prefix = "", bool emit_cascade_delta = false,
                              GroupRecomputeAffectedMode affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF,
                              const string &affected_query_sql = "", bool has_source_deletes = true,
-                             SqlDialect dialect = SqlDialect::DUCKDB, const GroupRecomputeOutputOptions &output = {});
+                             const RowIdentity &identity = {}, const GroupRecomputeOutputOptions &output = {});
 
 //! Whether an inner join reads a grouped, deduplicated, windowed, or LEFT/RIGHT JOIN input.
 //! ORDER BY/LIMIT inputs already provide signed row changes through CompileTopKDelta.

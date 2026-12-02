@@ -96,6 +96,7 @@ public:
 	explicit CompileFactsState(shared_ptr<CompileFacts> facts_p) : facts(std::move(facts_p)) {
 	}
 	shared_ptr<CompileFacts> facts;
+	bool uses_stored_result_delta = false;
 };
 
 } // namespace
@@ -129,11 +130,23 @@ CompileFacts CompileFactsContextSlot::Get(ClientContext &ctx) {
 	return *state->facts;
 }
 
+void CompileFactsContextSlot::MarkStoredResultDelta(ClientContext &ctx) {
+	if (auto state = ctx.registered_state->Get<CompileFactsState>(SLOT_KEY)) {
+		state->uses_stored_result_delta = true;
+	}
+}
+
+bool CompileFactsContextSlot::UsesStoredResultDelta() const {
+	auto state = ctx.registered_state->Get<CompileFactsState>(SLOT_KEY);
+	return state && state->uses_stored_result_delta;
+}
+
 //------------------------------------------------------------------------------
 // openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR) table function
 //
 // Schema: (refresh_type INTEGER, refresh_type_name VARCHAR,
-//          stmt_order INTEGER, stmt_kind VARCHAR, sql VARCHAR)
+//          stmt_order INTEGER, stmt_kind VARCHAR, sql VARCHAR, default_collation VARCHAR)
+// `default_collation`: the view's creation collation the program must execute under (NULL for older views).
 //
 // The bind step parses the JSON into a `CompileFacts`, installs it onto
 // `ClientContext::registered_state` via `CompileFactsContextSlot`, then
@@ -150,6 +163,7 @@ struct CompileWithFactsBindData : public TableFunctionData {
 	string refresh_type_name;
 	vector<string> stmt_kinds;
 	vector<string> stmt_sqls;
+	Value default_collation;
 };
 
 struct CompileWithFactsGlobalState : public GlobalTableFunctionState {
@@ -178,7 +192,9 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 	auto resolved = ResolveViewCatalogFromContext(context, con, view_name);
 	view_name = resolved.view_name;
 	RefreshMetadata metadata(con);
+	auto view_record = metadata.LoadView(view_name);
 	RefreshType type = metadata.GetViewType(view_name);
+	auto default_collation = metadata.GetDefaultCollation(view_name);
 
 	string sql;
 	string out_pre_meta;
@@ -189,20 +205,23 @@ unique_ptr<FunctionData> OpenIvmCompileWithFactsBind(ClientContext &context, Tab
 		                         resolved.cross_system, "", "", resolved.cross_system ? &out_pre_meta : nullptr,
 		                         resolved.cross_system ? &out_post_meta : nullptr,
 		                         /*compile_profile=*/nullptr, /*precomputed_delta_activity=*/nullptr,
-		                         /*out_adaptive_estimate=*/nullptr, /*facts=*/facts_owned.get());
+		                         /*out_adaptive_estimate=*/nullptr, /*facts=*/facts_owned.get(),
+		                         /*metadata_connection=*/nullptr, /*delete_retry_plan=*/nullptr,
+		                         /*write_query_file=*/true, /*deferred_cleanup=*/nullptr, view_record);
 	}
 
 	auto result = make_uniq<CompileWithFactsBindData>();
 	result->refresh_type_int = static_cast<int32_t>(type);
 	result->refresh_type_name = string(RefreshTypeName(type));
+	result->default_collation = default_collation;
 
 	PushBucket(*result, "meta_pre", out_pre_meta);
 	PushBucket(*result, "data", sql);
 	PushBucket(*result, "meta_post", out_post_meta);
 
-	return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
-	                LogicalType::VARCHAR};
-	names = {"refresh_type", "refresh_type_name", "stmt_order", "stmt_kind", "sql"};
+	return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::INTEGER,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"refresh_type", "refresh_type_name", "stmt_order", "stmt_kind", "sql", "default_collation"};
 
 	return std::move(result);
 }
@@ -224,6 +243,7 @@ void OpenIvmCompileWithFactsExecute(ClientContext &context, TableFunctionInput &
 		output.data[2].SetValue(emitted, Value::INTEGER(static_cast<int32_t>(state.offset)));
 		output.data[3].SetValue(emitted, Value(bd.stmt_kinds[state.offset]));
 		output.data[4].SetValue(emitted, Value(bd.stmt_sqls[state.offset]));
+		output.data[5].SetValue(emitted, bd.default_collation);
 		state.offset++;
 		emitted++;
 	}

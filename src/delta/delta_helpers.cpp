@@ -9,6 +9,9 @@
 #include "core/refresh_metadata.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/function/window/rows_functions.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
@@ -17,12 +20,14 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "storage/ducklake_scan.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -51,8 +56,8 @@ DeltaSourceState &LoadDeltaWatermark(Connection &con, const string &view_name, T
 	}
 	state.watermark_loaded = true;
 	state.delta_key = SqlUtils::DeltaName(source.name.GetIdentifierName());
-	auto result = con.Query("SELECT last_update, table_name FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	                        " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
+	auto result = con.Query("SELECT last_update, table_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	                        RefreshMetadata::ViewKeyPredicate(view_name) + " AND " +
 	                        RefreshMetadata::SourcePredicate(state.delta_key,
 	                                                         source.ParentCatalog().GetName().GetIdentifierName(),
 	                                                         source.schema.name.GetIdentifierName()));
@@ -121,11 +126,15 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 	if (openivm::CompileFactsContextSlot::Get(context).target_dialect != SqlDialect::DUCKDB) {
 		return nullptr;
 	}
-	if (SqlUtils::IsCollatedString(type, Settings::Get<DefaultCollationSetting>(context))) {
+	bool collated = SqlUtils::ContainsCollatedString(type, Settings::Get<DefaultCollationSetting>(context));
+	if (type.id() == LogicalTypeId::VARCHAR && collated) {
 		// The bytes under a binary collation, without copying the string through hex(). The no-op cast lets the
 		// rendered SQL carry COLLATE "binary" (see PreserveBinaryCollationsForSerialization).
 		return BoundCastExpression::CreateDefault(std::move(value), LogicalType::VARCHAR_COLLATION("binary"),
 		                                          DefaultCasts::NopCast);
+	}
+	if (collated) {
+		return optimizer.BindScalarFunction(Identifier("openivm_internal_value_key"), std::move(value));
 	}
 	if (SqlUtils::IsTextIdentityType(type)) {
 		// Grouped next to the value itself, so the text form only has to tell apart SQL-equal values.
@@ -137,6 +146,47 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 	return nullptr;
 }
 
+static unique_ptr<LogicalOperator> CompactSparkFloatingRows(ClientContext &context, Binder &binder,
+                                                            unique_ptr<LogicalOperator> delta_node,
+                                                            vector<unique_ptr<Expression>> partitions,
+                                                            unique_ptr<BoundAggregateExpression> sum) {
+	OPENIVM_DEBUG_PRINT("[CompactDelta] Preserving Spark floating payloads through window compaction\n");
+	// Spark can normalize floating group outputs. Keep the representative input row and only aggregate its weight.
+	auto row_number = GetBuiltinWindowFunction(context, RowNumberFun::Name, {})->Bind(context);
+	row_number->OrderByMutable().emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+	                                          partitions.back()->Copy());
+	for (const auto &partition : partitions) {
+		row_number->PartitionsMutable().push_back(partition->Copy());
+	}
+	row_number->WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+	row_number->WindowEndMutable() = WindowBoundary::CURRENT_ROW_ROWS;
+	row_number->SetAlias(Identifier("openivm_row_number"));
+	auto net =
+	    make_uniq<BoundWindowExpression>(sum->GetReturnType(), make_uniq<BoundAggregateFunction>(sum->Function()),
+	                                     nullptr, std::move(sum->BindInfoMutable()));
+	net->GetChildrenMutable() = std::move(sum->GetChildrenMutable());
+	net->PartitionsMutable() = std::move(partitions);
+	net->OrderByMutable().push_back(row_number->OrderBy().front().Copy());
+	net->WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+	net->WindowEndMutable() = WindowBoundary::UNBOUNDED_FOLLOWING;
+	net->SetAlias(Identifier(openivm::MULTIPLICITY_COL));
+
+	auto window_index = binder.GenerateTableIndex();
+	auto window = make_uniq<LogicalWindow>(window_index);
+	window->expressions.push_back(std::move(net));
+	window->expressions.push_back(std::move(row_number));
+	window->children.push_back(std::move(delta_node));
+	window->ResolveOperatorTypes();
+	auto first = BoundComparisonExpression::Create(
+	    ExpressionType::COMPARE_EQUAL,
+	    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(window_index, ProjectionIndex(1))),
+	    make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+	auto filter = make_uniq<LogicalFilter>(std::move(first));
+	filter->children.push_back(std::move(window));
+	filter->ResolveOperatorTypes();
+	return std::move(filter);
+}
+
 DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> delta_node,
                                    TableIndex output_table_index, ColumnBinding mul_binding) {
 	auto input_bindings = delta_node->GetColumnBindings();
@@ -146,10 +196,9 @@ DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, uniqu
 	}
 	idx_t base_col_count = input_bindings.size() - 1;
 
-	vector<unique_ptr<Expression>> aggregates;
-	aggregates.push_back(MakeAggregate(context, "sum",
-	                                   make_uniq<BoundColumnRefExpression>(input_types[base_col_count], mul_binding),
-	                                   openivm::MULTIPLICITY_COL));
+	auto sum =
+	    MakeAggregate(context, "sum", make_uniq<BoundColumnRefExpression>(input_types[base_col_count], mul_binding),
+	                  openivm::MULTIPLICITY_COL);
 	vector<unique_ptr<Expression>> groups;
 	// The <= mutant includes the multiplicity aggregate itself as a grouping key.
 	for (idx_t i = 0; i < base_col_count; i++) { // mull-ignore: cxx_lt_to_le
@@ -159,15 +208,31 @@ DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, uniqu
 	// under NOCASE), interval components ('1 month' and '30 days') and such values nested in composite types. Group
 	// by their identity too, so compaction never cancels a delete of one against an insert of the other.
 	Optimizer optimizer(binder, context);
+	const bool spark = openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::SPARK;
+	bool spark_floating = false;
 	for (idx_t i = 0; i < base_col_count; i++) {
-		auto identity = MakeValueIdentityExpression(
-		    context, optimizer, make_uniq<BoundColumnRefExpression>(input_types[i], input_bindings[i]));
+		const auto &type = input_types[i];
+		auto value = make_uniq<BoundColumnRefExpression>(type, input_bindings[i]);
+		const bool spark_floating_column =
+		    spark && TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
+		spark_floating |= spark_floating_column;
+		auto identity = spark_floating_column && type.IsNested()
+		                    ? BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR)
+		                    : MakeValueIdentityExpression(context, optimizer, std::move(value));
 		if (identity) {
 			groups.push_back(std::move(identity));
 		}
 	}
-	auto aggregate = MakeGroupedAggregate(binder, std::move(groups), std::move(aggregates), std::move(delta_node));
-	const auto aggregate_mul_index = aggregate->groups.size();
+	idx_t aggregate_mul_index = groups.size();
+	unique_ptr<LogicalOperator> aggregate;
+	if (spark_floating) {
+		aggregate_mul_index = input_types.size();
+		aggregate = CompactSparkFloatingRows(context, binder, std::move(delta_node), std::move(groups), std::move(sum));
+	} else {
+		vector<unique_ptr<Expression>> aggregates;
+		aggregates.push_back(std::move(sum));
+		aggregate = MakeGroupedAggregate(binder, std::move(groups), std::move(aggregates), std::move(delta_node));
+	}
 
 	auto agg_bindings = aggregate->GetColumnBindings();
 	auto agg_types = aggregate->types;
@@ -198,6 +263,32 @@ DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, uniqu
 	return {std::move(remap_proj), compact_mul_binding};
 }
 
+int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, TableCatalogEntry &table,
+                                 DeltaSourceState &state) {
+	if (state.has_last_snapshot) {
+		return state.last_snapshot;
+	}
+	auto catalog_name = table.ParentCatalog().GetName().GetIdentifierName();
+	auto schema_name = table.schema.name.GetIdentifierName();
+	auto table_name = table.name.GetIdentifierName();
+	// Reuse the compiler metadata connection, including its transaction-local snapshot.
+	auto snap_result = con.Query("SELECT last_snapshot_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	                             RefreshMetadata::ViewKeyPredicate(view_name) + " AND " +
+	                             RefreshMetadata::SourcePredicate(table_name, catalog_name, schema_name));
+	if (snap_result->HasError()) {
+		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
+		                                            view_name + "': " + snap_result->GetError());
+	}
+	if (snap_result->RowCount() == 0 || snap_result->Collection().GetValue(0, 0).IsNull()) {
+		throw Exception(ExceptionType::CATALOG,
+		                "IVM: no snapshot ID recorded for DuckLake table '" + table_name + "' in view '" + view_name +
+		                    "' (metadata may be missing — try DROP MATERIALIZED VIEW and recreate)");
+	}
+	state.last_snapshot = snap_result->Collection().GetValue(0, 0).GetValue<int64_t>();
+	state.has_last_snapshot = true;
+	return state.last_snapshot;
+}
+
 // ============================================================================
 // DuckLake delta scan: direct plan construction using native catalog types
 // ============================================================================
@@ -217,35 +308,17 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 		                        source_bindings.size());
 	}
 	auto table_ref = old_get->GetTable();
-	string catalog_name = table_ref->ParentCatalog().GetName().GetIdentifierName();
-	string schema_name = table_ref->schema.name.GetIdentifierName();
 	string table_name = table_ref.get()->name.GetIdentifierName();
 
-	OPENIVM_DEBUG_PRINT("[DuckLake] Creating delta node for '%s.%s'\n", catalog_name.c_str(), table_name.c_str());
+	OPENIVM_DEBUG_PRINT("[DuckLake] Creating delta node for '%s.%s'\n",
+	                    table_ref->ParentCatalog().GetName().GetIdentifierName().c_str(), table_name.c_str());
 	OPENIVM_DEBUG_PRINT("[DuckLake] Source scan columns=%zu projections=", old_get->GetColumnIds().size());
 	for (auto projection : old_get->projection_ids) {
 		OPENIVM_DEBUG_PRINT(" %zu", static_cast<size_t>(projection.GetIndex()));
 	}
 	OPENIVM_DEBUG_PRINT("\n");
 
-	// Reuse the compiler metadata connection, including its transaction-local snapshot.
-	if (!state.has_last_snapshot) {
-		auto snap_result = con.Query("SELECT last_snapshot_id FROM " + string(openivm::DELTA_TABLES_TABLE) +
-		                             " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
-		                             RefreshMetadata::SourcePredicate(table_name, catalog_name, schema_name));
-		if (snap_result->HasError()) {
-			throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
-			                                            view_name + "': " + snap_result->GetError());
-		}
-		if (snap_result->RowCount() == 0 || snap_result->Collection().GetValue(0, 0).IsNull()) {
-			throw Exception(ExceptionType::CATALOG,
-			                "IVM: no snapshot ID recorded for DuckLake table '" + table_name + "' in view '" +
-			                    view_name + "' (metadata may be missing — try DROP MATERIALIZED VIEW and recreate)");
-		}
-		state.last_snapshot = snap_result->Collection().GetValue(0, 0).GetValue<int64_t>();
-		state.has_last_snapshot = true;
-	}
-	int64_t last_snap = state.last_snapshot;
+	int64_t last_snap = LoadDuckLakeLastSnapshot(con, view_name, table_ref->Cast<TableCatalogEntry>(), state);
 
 	// Get current snapshot from the old_get's existing DuckLake scan info (no SQL needed).
 	auto &old_func_info = old_get->function.function_info->Cast<DuckLakeFunctionInfo>();

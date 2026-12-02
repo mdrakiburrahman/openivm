@@ -1,6 +1,7 @@
 #include "core/sql_utils.hpp"
 
 #include "core/openivm_constants.hpp"
+#include "core/openivm_debug.hpp"
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -17,6 +18,7 @@
 #include "duckdb/parser/query_node/cte_node.hpp"
 #include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
@@ -108,7 +110,7 @@ string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &t
 	if (dialect != SqlDialect::DUCKDB) {
 		return "";
 	}
-	if (IsCollatedString(type, default_collation)) {
+	if (type.id() == LogicalTypeId::VARCHAR && ContainsCollatedString(type, default_collation)) {
 		// Byte comparison, without copying the string. Only for comparisons: the type stays VARCHAR.
 		return "(" + value + ") COLLATE \"binary\"";
 	}
@@ -132,11 +134,6 @@ bool SqlUtils::IsTextIdentityType(const LogicalType &type) {
 	       !TypeVisitor::Contains(type, [](const LogicalType &child) { return child.id() == LogicalTypeId::VARIANT; });
 }
 
-bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
-	return type.id() == LogicalTypeId::VARCHAR &&
-	       (!StringType::GetCollation(type).empty() || !default_collation.empty());
-}
-
 void SqlUtils::CopyDefaultCollation(ClientContext &from, ClientContext &to) {
 	auto collation = Settings::Get<DefaultCollationSetting>(from);
 	if (collation != Settings::Get<DefaultCollationSetting>(to)) {
@@ -150,16 +147,38 @@ bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
 	});
 }
 
+void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
+	auto &db_config = DBConfig::GetConfig(to);
+	ExtensionOption option;
+	if (!db_config.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+		return;
+	}
+	Value value;
+	if (from.TryGetCurrentSetting(Identifier(name), value) && !value.IsNull()) {
+		to.config.user_settings.SetUserSetting(option.setting_index.GetIndex(), value);
+	} else {
+		to.config.user_settings.ClearSetting(option.setting_index.GetIndex());
+	}
+}
+
 // Mirrors DuckDB's collation binding: a column's own collation, else the default; these compare bytes.
 static bool IsByteWiseCollation(const string &collation) {
 	auto name = StringUtil::Lower(collation);
 	return name.empty() || name == "binary" || name == "c" || name == "posix";
 }
 
+bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
+	return type.id() == LogicalTypeId::VARCHAR &&
+	       (!StringType::GetCollation(type).empty() || !default_collation.empty());
+}
+
 bool SqlUtils::ContainsCollatedString(const LogicalType &type, const string &default_collation) {
 	return TypeVisitor::Contains(type, [&](const LogicalType &child) {
+		if (child.id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
 		auto own = StringType::GetCollation(child);
-		return child.id() == LogicalTypeId::VARCHAR && !IsByteWiseCollation(own.empty() ? default_collation : own);
+		return !IsByteWiseCollation(own.empty() ? default_collation : own);
 	});
 }
 
@@ -170,6 +189,17 @@ string RowIdentity::KeySQL(const string &value, const LogicalType &type) const {
 	// A binary collation compares bytes at no extra cost; nested values compare their serialized form.
 	return type.id() == LogicalTypeId::VARCHAR ? value + " COLLATE \"binary\""
 	                                           : "openivm_internal_value_key(" + value + ")";
+}
+
+string RowIdentity::CollatedKeySQL(const string &value, const LogicalType &type) const {
+	if (dialect == SqlDialect::DUCKDB && SqlUtils::IsCollatedString(type, "")) {
+		const auto &bound = StringType::GetCollation(type);
+		if (!StringUtil::CIEquals(bound, collation) &&
+		    (!IsByteWiseCollation(bound) || !IsByteWiseCollation(collation))) {
+			return "(" + value + ") COLLATE " + SqlUtils::QuoteIdentifier(bound);
+		}
+	}
+	return value;
 }
 
 vector<LogicalType> RowIdentity::TypesOf(const vector<string> &names) const {
@@ -225,17 +255,60 @@ string RowIdentity::Match(const vector<string> &names, const vector<LogicalType>
 	});
 }
 
-void SqlUtils::CopySessionSetting(ClientContext &from, ClientContext &to, const string &name) {
-	auto &db_config = DBConfig::GetConfig(to);
-	ExtensionOption option;
-	if (!db_config.TryGetExtensionOption(Identifier(name), option) || !option.setting_index.IsValid()) {
+string RowIdentity::SelectKeys() const {
+	return Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() ? "" : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
+}
+
+string RowIdentity::DiffSelect(const vector<string> &keys) const {
+	auto is_key = [&](idx_t i) {
+		return std::any_of(keys.begin(), keys.end(),
+		                   [&](const string &key) { return StringUtil::CIEquals(key, columns[i]); });
+	};
+	auto replaced = Join(columns, types, ", ", [&](idx_t i, const string &name, const string &key) {
+		return key.empty() || is_key(i) ? "" : key + " AS " + name;
+	});
+	auto appended = Join(columns, types, "", [&](idx_t i, const string &, const string &key) {
+		return key.empty() || !is_key(i)
+		           ? ""
+		           : ", " + key + " AS " + SqlUtils::QuoteIdentifier("openivm_identity_" + to_string(i));
+	});
+	return "SELECT *" + (replaced.empty() ? string() : " REPLACE (" + replaced + ")") + appended;
+}
+
+SessionCollation SessionCollation::Capture(ClientContext &context) {
+	return {context.config.user_settings.IsSet(DefaultCollationSetting::SettingIndex),
+	        Settings::Get<DefaultCollationSetting>(context)};
+}
+
+void SessionCollation::Restore(ClientContext &context) const {
+	auto &settings = context.config.user_settings;
+	if (is_set) {
+		settings.SetUserSetting(DefaultCollationSetting::SettingIndex, Value(value));
+	} else {
+		settings.ClearSetting(DefaultCollationSetting::SettingIndex);
+	}
+}
+
+ScopedDefaultCollation::ScopedDefaultCollation(ClientContext &context, const Value &collation_p) : context(context) {
+	if (collation_p.IsNull()) {
 		return;
 	}
-	Value value;
-	if (from.TryGetCurrentSetting(Identifier(name), value) && !value.IsNull()) {
-		to.config.user_settings.SetUserSetting(option.setting_index.GetIndex(), value);
-	} else {
-		to.config.user_settings.ClearSetting(option.setting_index.GetIndex());
+	collation = collation_p.ToString();
+	previous = SessionCollation::Capture(context);
+	if (previous.is_set && previous.value == collation) {
+		return;
+	}
+	Settings::Set<DefaultCollationSetting>(context, SetScope::SESSION, Value(collation));
+	applied = true;
+	OPENIVM_DEBUG_PRINT("[COLLATION] Using default_collation '%s' instead of '%s'\n", collation.c_str(),
+	                    previous.value.c_str());
+}
+
+ScopedDefaultCollation::~ScopedDefaultCollation() {
+	if (applied && Settings::Get<DefaultCollationSetting>(context) == collation) {
+		previous.Restore(context);
 	}
 }
 
@@ -438,6 +511,57 @@ void SqlUtils::RewriteSourceReferences(SQLStatement &statement,
 
 void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback) {
 	RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) { callback(ref->Cast<BaseTableRef>()); });
+}
+
+optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+                                                    const optional<QualifiedName> &public_source,
+                                                    const std::function<string(const string &)> &predicate) {
+	auto statement = TryParseSelect(sql);
+	if (!statement) {
+		return {};
+	}
+	SelectNode *source_select = nullptr;
+	idx_t sources = 0, selects = 0, ctes = 0;
+	bool linear = true;
+	const std::function<void(unique_ptr<TableRef> &)> count_sources = [&](unique_ptr<TableRef> &) {
+		sources++;
+	};
+	const std::function<void(QueryNode &)> inspect = [&](QueryNode &node) {
+		if (!linear || node.type != QueryNodeType::SELECT_NODE || !node.modifiers.empty()) {
+			linear = false;
+			return;
+		}
+		auto &select = node.Cast<SelectNode>();
+		if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE || select.sample ||
+		    select.from_table->sample || select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES ||
+		    !select.groups.group_expressions.empty() || select.having) {
+			linear = false;
+			return;
+		}
+		selects++;
+		ctes += node.cte_map.map.size();
+		auto &base = select.from_table->Cast<BaseTableRef>();
+		const auto &name = base.GetQualifiedName();
+		if (base.column_name_alias.empty() && (name == source || (public_source && name == *public_source))) {
+			source_select = &select;
+		}
+	};
+	SourceVisitStatement(*statement, SourceRefVisitor {count_sources, {}, &inspect});
+	// A subquery in a projection, filter or window adds a SELECT outside the CTE chain.
+	if (!linear || sources != 1 || !source_select || selects != ctes + 1) {
+		return {};
+	}
+	auto &base = source_select->from_table->Cast<BaseTableRef>();
+	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
+	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
+	D_ASSERT(filters.size() == 1);
+	auto condition = std::move(filters.front());
+	if (source_select->where_clause) {
+		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+		                                             std::move(source_select->where_clause), std::move(condition));
+	}
+	source_select->where_clause = std::move(condition);
+	return statement->ToString();
 }
 
 bool SqlUtils::HasRowLimit(const string &query_sql) {
@@ -884,9 +1008,14 @@ string SqlUtils::DuckLakeTableFunction(const string &function_name, const string
 
 string SqlUtils::DuckLakeChangesSQL(const string &select_list, const string &catalog, const string &schema,
                                     const string &table, int64_t last_snapshot_id, int64_t current_snapshot_id) {
+	// DuckLake's lower bound is inclusive and the watermark has already been consumed.
+	if (last_snapshot_id >= 0 && last_snapshot_id == current_snapshot_id) {
+		return "SELECT " + select_list + " FROM " + FullName(catalog, schema, table) + " WHERE false";
+	}
+	auto start_snapshot_id = last_snapshot_id < 0 ? last_snapshot_id : last_snapshot_id + 1;
 	auto rows = [&](const char *function_name) {
 		return "SELECT " + select_list + " FROM " +
-		       DuckLakeTableFunction(function_name, catalog, schema, table, last_snapshot_id, current_snapshot_id);
+		       DuckLakeTableFunction(function_name, catalog, schema, table, start_snapshot_id, current_snapshot_id);
 	};
 	return rows("ducklake_table_insertions") + " UNION ALL " + rows("ducklake_table_deletions");
 }

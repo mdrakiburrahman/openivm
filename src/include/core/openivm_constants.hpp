@@ -9,6 +9,8 @@ constexpr const char *SOURCE_GENERATIONS_TABLE = "openivm_source_generations";
 static constexpr const char *SOURCE_DELTA_MAP_TABLE = "openivm_source_deltas";
 constexpr const char *RUNNING_INPUT_PREFIX = "openivm_running_";
 constexpr const char *ROWS_POSITION_PREFIX = "openivm_rows_position_";
+// Hidden partition key of a window over a nested top-k whose partition no visible output identifies.
+constexpr const char *WINDOW_KEY_PREFIX = "openivm_window_key_";
 
 // Schema for control metadata. Unset keeps each catalog's existing metadata schema (main for new metadata).
 constexpr const char *METADATA_SCHEMA_SETTING = "openivm_metadata_schema";
@@ -123,6 +125,9 @@ constexpr const char *TEMPLATE_DATA_DEPENDENT_OPTIMIZERS =
 // execution until the native selection/capacity mismatch is fixed upstream.
 constexpr const char *REFRESH_DISABLED_OPTIMIZERS = "deliminator,join_filter_pushdown";
 
+// ComputeDelta mode: the partition keys of the rows a window's input gained or lost.
+constexpr const char *COMPUTE_DELTA_WINDOW_PARTITION_KEYS = "window_partition_keys";
+
 // Timestamp::GetCurrentTimestamp() (used by transactional delta capture) is UTC. Casting now()
 // from TIMESTAMPTZ to TIMESTAMP applies the session time zone, so use an epoch round-trip for all
 // watermark timestamps that are compared with captured delta timestamps.
@@ -150,9 +155,10 @@ enum class RefreshType : uint8_t {
 // Persisted by name (index into the *_NAMES arrays) in openivm_views JSON metadata.
 enum class SemiAntiJoinType : uint8_t { SEMI, ANTI };
 constexpr const char *SEMI_ANTI_JOIN_TYPE_NAMES[] = {"semi", "anti"};
-// A window partition key read directly from a source, or through a lookup join.
-enum class WindowLineageKind : uint8_t { DIRECT, LOOKUP, LINEAR };
-constexpr const char *WINDOW_LINEAGE_KIND_NAMES[] = {"direct", "lookup", "linear"};
+// A window partition key read directly from a source, through a lookup join, or (DELTA) from the window input's
+// compiled delta.
+enum class WindowLineageKind : uint8_t { DIRECT, LOOKUP, LINEAR, DELTA, ALL_PARTITIONS };
+constexpr const char *WINDOW_LINEAGE_KIND_NAMES[] = {"direct", "lookup", "linear", "delta", "all_partitions"};
 
 inline bool IsValidRefreshTypeOrdinal(int64_t raw) {
 	return (raw >= 0 && raw <= 9) || raw == 11;

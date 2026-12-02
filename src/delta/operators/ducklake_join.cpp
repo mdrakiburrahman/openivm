@@ -118,8 +118,8 @@ vector<unique_ptr<LogicalOperator>> BuildDuckLakeJoinTerms(DeltaOperatorInput in
 	vector<string> table_names(N);
 	unordered_map<string, int64_t> stored_snapshots;
 	auto snapshot_result = con.Query("SELECT table_name, last_snapshot_id, source_catalog, source_schema FROM " +
-	                                 string(openivm::DELTA_TABLES_TABLE) + " WHERE view_name = '" +
-	                                 SqlUtils::EscapeValue(input.context.view) + "'");
+	                                 string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	                                 RefreshMetadata::ViewKeyPredicate(input.context.view));
 	if (snapshot_result->HasError()) {
 		throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +
 		                                            input.context.view + "': " + snapshot_result->GetError());
