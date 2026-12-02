@@ -876,11 +876,11 @@ string BuildDistinctAuxStateCreateSQL(const string &target_table, const RefreshM
 		       select_list + " FROM " + source_relation + filter + "), openivm_counts AS (SELECT " +
 		       SqlUtils::JoinQuotedColumns(meta.cols) + ", COUNT(*)::BIGINT AS " + count_column +
 		       " FROM openivm_input GROUP BY " + SqlUtils::JoinQuotedColumns(meta.cols) +
-		       "), openivm_representatives AS (SELECT " + original_cols + " FROM openivm_input GROUP BY " +
-		       original_cols + "), openivm_selected AS (SELECT " + StringUtil::Join(selected_values, ", ") +
-		       " FROM openivm_representatives) SELECT c.*, (" + StringUtil::Join(identity_match, " AND ") + ") AS " +
-		       selected_column + " FROM openivm_counts c JOIN openivm_selected r ON " +
-		       SqlUtils::BuildNullSafeMatch(meta.selected_source_columns, "c", "r");
+		       "), openivm_representatives AS (SELECT " + meta.RepresentativeKeys({}, true) +
+		       " FROM openivm_input GROUP BY " + meta.RepresentativeKeys() + "), openivm_selected AS (SELECT " +
+		       StringUtil::Join(selected_values, ", ") + " FROM openivm_representatives) SELECT c.*, (" +
+		       StringUtil::Join(identity_match, " AND ") + ") AS " + selected_column +
+		       " FROM openivm_counts c JOIN openivm_selected r ON " + meta.RepresentativeMatch("c", "r");
 	}
 	string counts = ", count(*)::BIGINT AS " + count_column;
 	for (auto &entry : RefreshMetadata::DistinctSignCountColumns(meta)) {
@@ -1031,12 +1031,11 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 			for (idx_t i = meta.selected_source_columns.size(); i < meta.cols.size(); i++) {
 				identity_columns.push_back(meta.cols[i]);
 			}
-			auto touched_match = SqlUtils::BuildNullSafeMatch(meta.selected_source_columns, "a", "i");
+			auto touched_match = meta.RepresentativeMatch("a", "i");
 			// Retain a chosen tuple while it has support. Re-rank only delta-touched
 			// equivalence classes after count integration, including zero-net replacements.
 			sql += "MERGE INTO " + aux_q + " a USING (SELECT a.*, ROW_NUMBER() OVER (PARTITION BY " +
-			       SqlUtils::JoinQualifiedQuotedColumns(meta.selected_source_columns, "a") + " ORDER BY a." +
-			       selected_column + " DESC NULLS LAST, " +
+			       meta.RepresentativeKeys("a") + " ORDER BY a." + selected_column + " DESC NULLS LAST, " +
 			       SqlUtils::JoinQualifiedQuotedColumns(identity_columns, "a") + ") = 1 AS " + chosen_column +
 			       " FROM " + aux_q + " a SEMI JOIN " + SqlUtils::QuoteIdentifier(dinput_table) + " i ON " +
 			       touched_match + " WHERE a." + count_column + " > 0) r ON " +

@@ -438,8 +438,7 @@ DELETE FROM t WHERE id = 2;
             root,
             "projection_nested_signed_zero",
             {},
-            "SELECT id, CAST(readings AS VARCHAR) AS label FROM t "
-            "WHERE CAST(readings AS VARCHAR) LIKE '%-0.0%'",
+            "SELECT id, CAST(readings AS VARCHAR) AS label FROM t " "WHERE CAST(readings AS VARCHAR) LIKE '%-0.0%'",
             {},
             {r"(?i)ROW_NUMBER\(\) OVER \(PARTITION BY[^\n]*CAST\([^\n]* AS STRING\)": 1},
             extra_setup="CREATE TABLE t(id INT, readings DOUBLE[]);",

@@ -412,7 +412,7 @@ string UseDistinctRepresentatives(const string &sql, const RefreshMetadata::Dist
 	vector<string> outputs;
 	auto sign_counts = RefreshMetadata::DistinctSignCountColumns(meta);
 	for (idx_t i = 0; i < columns.size(); i++) {
-		auto value = SqlUtils::QuoteIdentifier(columns[i]);
+		auto value = meta.representative_input ? meta.RepresentativeKey(i) : SqlUtils::QuoteIdentifier(columns[i]);
 		for (const auto &entry : sign_counts) {
 			if (entry.first == columns[i]) {
 				value =

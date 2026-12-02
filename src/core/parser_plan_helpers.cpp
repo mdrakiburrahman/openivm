@@ -2095,8 +2095,17 @@ void PopulateDistinctAggregateInputs(ClientContext &context, Binder &binder, con
 			meta.sign_columns.clear();
 			meta.selected_source_columns = meta.cols;
 			meta.selected_input_columns = meta.cols;
-			meta.selected_input_sql =
-			    "SELECT " + SqlUtils::JoinQuotedColumns(meta.cols) + " FROM openivm_topk_candidates";
+			// The bound DISTINCT key can carry a collation absent from the source column. Apply it only
+			// to equivalence classes and logical outputs, leaving the persisted tuple payload uncollated.
+			for (auto &type : distinct_types) {
+				meta.selected_group_collations.push_back(
+				    type.id() == LogicalTypeId::VARCHAR ? StringType::GetCollation(type) : string());
+			}
+			if (std::all_of(meta.selected_group_collations.begin(), meta.selected_group_collations.end(),
+			                [](const string &collation) { return collation.empty(); })) {
+				meta.selected_group_collations.clear();
+			}
+			meta.selected_input_sql = "SELECT " + meta.RepresentativeKeys({}, true) + " FROM openivm_topk_candidates";
 			for (idx_t i = 0; i < distinct_types.size(); i++) {
 				if (identities[i].empty()) {
 					continue;

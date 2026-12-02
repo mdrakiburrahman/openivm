@@ -2468,6 +2468,7 @@ static void Fields(IO &io, typename IO::template Field<RefreshMetadata::Distinct
 	io.Str("selected_input_sql", m.selected_input_sql, Presence::OPTIONAL);
 	io.Arr("selected_input_columns", m.selected_input_columns, Presence::OPTIONAL);
 	io.Arr("selected_source_columns", m.selected_source_columns, Presence::OPTIONAL);
+	io.Arr("selected_group_collations", m.selected_group_collations, Presence::OMIT_EMPTY);
 	io.Arr("sign_columns", m.sign_columns, Presence::OPTIONAL);
 	io.Arr("selected_identity_exprs", m.selected_identity_exprs, Presence::OPTIONAL);
 	io.Bool("representative_input", m.representative_input, Presence::OPTIONAL);
@@ -2696,6 +2697,10 @@ bool RefreshMetadata::GetDistinctAuxMeta(const string &view_name, DistinctAuxMet
 	}
 	if (!out.selected_input_sql.empty() && (out.selected_input_columns.empty() || out.selected_source_columns.empty() ||
 	                                        out.selected_source_columns.size() > out.cols.size())) {
+		return false;
+	}
+	if (!out.selected_group_collations.empty() &&
+	    out.selected_group_collations.size() != out.selected_source_columns.size()) {
 		return false;
 	}
 	for (auto &object : MetadataJson::ExtractJsonObjectsFromArray(json, "group_inputs")) {
@@ -2934,6 +2939,34 @@ string RefreshMetadata::DistinctAuxMeta::InternalColumn(const string &name) cons
 		result += '_';
 	}
 	return result;
+}
+
+string RefreshMetadata::DistinctAuxMeta::RepresentativeKey(idx_t index, const string &alias) const {
+	auto value = (alias.empty() ? "" : alias + ".") + SqlUtils::QuoteIdentifier(selected_source_columns[index]);
+	if (!selected_group_collations.empty() && !selected_group_collations[index].empty()) {
+		value += " COLLATE " + SqlUtils::QuoteIdentifier(selected_group_collations[index]);
+	}
+	return value;
+}
+
+string RefreshMetadata::DistinctAuxMeta::RepresentativeKeys(const string &alias, bool project) const {
+	vector<string> keys;
+	for (idx_t i = 0; i < selected_source_columns.size(); i++) {
+		auto key = RepresentativeKey(i, alias);
+		if (project && !selected_group_collations.empty() && !selected_group_collations[i].empty()) {
+			key += " AS " + SqlUtils::QuoteIdentifier(selected_source_columns[i]);
+		}
+		keys.push_back(std::move(key));
+	}
+	return StringUtil::Join(keys, ", ");
+}
+
+string RefreshMetadata::DistinctAuxMeta::RepresentativeMatch(const string &left, const string &right) const {
+	vector<string> terms;
+	for (idx_t i = 0; i < selected_source_columns.size(); i++) {
+		terms.push_back(RepresentativeKey(i, left) + " IS NOT DISTINCT FROM " + RepresentativeKey(i, right));
+	}
+	return StringUtil::Join(terms, " AND ");
 }
 
 vector<pair<string, string>> RefreshMetadata::DistinctSignCountColumns(const DistinctAuxMeta &meta) {

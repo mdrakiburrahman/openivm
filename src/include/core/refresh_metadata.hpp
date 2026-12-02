@@ -435,6 +435,7 @@ public:
 		string selected_input_sql;
 		vector<string> selected_input_columns;
 		vector<string> selected_source_columns;
+		vector<string> selected_group_collations;
 		vector<string> sign_columns;
 		vector<string> selected_identity_exprs;
 		bool representative_input = false;
@@ -444,6 +445,9 @@ public:
 
 		// Stable across creation and refresh; separate from candidate/selection input names.
 		string InternalColumn(const string &name) const;
+		string RepresentativeKey(idx_t index, const string &alias = {}) const;
+		string RepresentativeKeys(const string &alias = {}, bool project = false) const;
+		string RepresentativeMatch(const string &left, const string &right) const;
 
 		string SelectionTable() const {
 			return selected_input_sql.empty() || representative_input ? "" : aux_table + "_selected";
