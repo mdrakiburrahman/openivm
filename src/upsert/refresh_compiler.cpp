@@ -1465,13 +1465,19 @@ static string BuildAvgFormula(const string &sum_expr, const string &count_expr) 
 
 // NULL when there are too few rows (none for population, one or fewer for sample), matching the native
 // aggregates. GREATEST clamps tiny negative variances from floating-point cancellation before sqrt().
+// Per-alias flags decoded from a STDDEV/VARIANCE sum-of-squares prefix.
+struct VarianceKind {
+	bool needs_sqrt;    // true if stddev (not variance)
+	bool is_population; // true if population variant
+};
+
 static string BuildGuardedVarianceFormula(const string &sum_expr, const string &sum_sq_expr, const string &count_expr,
-                                          bool is_population, bool needs_sqrt) {
-	string denom = is_population ? count_expr : "(" + count_expr + " - 1)";
+                                          const VarianceKind &kind) {
+	string denom = kind.is_population ? count_expr : "(" + count_expr + " - 1)";
 	string variance = "GREATEST(((" + sum_sq_expr + ") - (" + sum_expr + ") * (" + sum_expr + ") / (" + count_expr +
 	                  ")) / " + denom + ", 0::DOUBLE)";
-	return "CASE WHEN " + count_expr + " > " + (is_population ? "0" : "1") + " THEN " +
-	       (needs_sqrt ? "sqrt(" + variance + ")" : variance) + " ELSE NULL END";
+	return "CASE WHEN " + count_expr + " > " + (kind.is_population ? "0" : "1") + " THEN " +
+	       (kind.needs_sqrt ? "sqrt(" + variance + ")" : variance) + " ELSE NULL END";
 }
 
 /// Detect AVG and STDDEV/VARIANCE decomposition columns from the column list.
@@ -1487,9 +1493,8 @@ struct DerivedAggDecomposition {
 	unordered_map<string, string> sum_cols;    // alias → openivm_sum_<alias>
 	unordered_map<string, string> sum_sq_cols; // alias → openivm_*_sq*_<alias>
 	unordered_map<string, string> count_cols;  // alias → openivm_count_<alias>
-	// Per-alias flags decoded from the sum_sq prefix
-	unordered_map<string, bool> needs_sqrt;    // alias → true if stddev (not variance)
-	unordered_map<string, bool> is_population; // alias → true if population variant
+	// Per-alias flags decoded from the sum_sq prefix; set for every alias in sum_sq_cols
+	unordered_map<string, VarianceKind> variance_kinds;
 };
 
 /// Try to match a column against a prefix. Returns the alias suffix if matched,
@@ -1512,17 +1517,16 @@ static DerivedAggDecomposition DetectDerivedAggColumns(const vector<string> &col
 	struct HelperPrefix {
 		const char *prefix;
 		HelperKind kind;
-		bool needs_sqrt;
-		bool is_population;
+		VarianceKind variance;
 	};
 	// Sum-of-squares prefixes extend openivm_sum_/openivm_var_, so they must match before SUM.
 	static const HelperPrefix PREFIXES[] = {
-	    {openivm::SUM_SQP_COL_PREFIX, HelperKind::SUM_SQ, true, true},
-	    {openivm::VAR_SQP_COL_PREFIX, HelperKind::SUM_SQ, false, true},
-	    {openivm::SUM_SQ_COL_PREFIX, HelperKind::SUM_SQ, true, false},
-	    {openivm::VAR_SQ_COL_PREFIX, HelperKind::SUM_SQ, false, false},
-	    {openivm::SUM_COL_PREFIX, HelperKind::SUM, false, false},
-	    {openivm::COUNT_COL_PREFIX, HelperKind::COUNT, false, false},
+	    {openivm::SUM_SQP_COL_PREFIX, HelperKind::SUM_SQ, {true, true}},
+	    {openivm::VAR_SQP_COL_PREFIX, HelperKind::SUM_SQ, {false, true}},
+	    {openivm::SUM_SQ_COL_PREFIX, HelperKind::SUM_SQ, {true, false}},
+	    {openivm::VAR_SQ_COL_PREFIX, HelperKind::SUM_SQ, {false, false}},
+	    {openivm::SUM_COL_PREFIX, HelperKind::SUM, {false, false}},
+	    {openivm::COUNT_COL_PREFIX, HelperKind::COUNT, {false, false}},
 	};
 	DerivedAggDecomposition result;
 	for (auto &col : columns) {
@@ -1533,8 +1537,7 @@ static DerivedAggDecomposition DetectDerivedAggColumns(const vector<string> &col
 			}
 			if (entry.kind == HelperKind::SUM_SQ) {
 				result.sum_sq_cols[alias] = col;
-				result.needs_sqrt[alias] = entry.needs_sqrt;
-				result.is_population[alias] = entry.is_population;
+				result.variance_kinds[alias] = entry.variance;
 			} else {
 				(entry.kind == HelperKind::SUM ? result.sum_cols : result.count_cols)[alias] = col;
 			}
@@ -1747,22 +1750,19 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		                          [&](const auto &entry) { return StringUtil::CIEquals(column, entry.first); });
 		return bound == collated_keys.end() ? value : options.row_identity.CollatedKeySQL(value, bound->second);
 	};
+	// Without collated keys these reduce to the plain null-safe key match and quoted key list.
 	auto group_match = [&](const string &left, const string &right) {
-		if (collated_keys.empty()) {
-			return SqlUtils::BuildNullSafeKeyPredicate(keys, left, right);
-		}
 		return StringUtil::Join(keys, keys.size(), " AND ", [&](const string &column) {
 			return group_key(column, left) + " IS NOT DISTINCT FROM " + group_key(column, right);
 		});
 	};
 	const auto group_keys =
 	    StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) { return group_key(column, ""); });
-	const auto projected_keys =
-	    collated_keys.empty() ? group_keys : StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) {
-		    auto quoted = SqlUtils::QuoteIdentifier(column);
-		    auto key = group_key(column, "");
-		    return key == quoted ? quoted : key + " AS " + quoted;
-	    });
+	const auto projected_keys = StringUtil::Join(keys, keys.size(), ", ", [&](const string &column) {
+		auto quoted = SqlUtils::QuoteIdentifier(column);
+		auto key = group_key(column, "");
+		return key == quoted ? quoted : key + " AS " + quoted;
+	});
 
 	unordered_set<std::string> keys_set(keys.begin(), keys.end());
 	vector<string> aggregates;
@@ -1879,11 +1879,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			// like-with-like comparison.
 			if (decomp.derived_cols.count(column) || StringUtil::StartsWith(column, openivm::SUM_COL_PREFIX) ||
 			    StringUtil::StartsWith(column, openivm::COUNT_COL_PREFIX) ||
-			    StringUtil::StartsWith(column, openivm::SUM_COUNT_COL_PREFIX) ||
-			    column == SqlUtils::QuoteIdentifier(string(openivm::MATCH_COUNT_COL)) ||
-			    column == string(openivm::MATCH_COUNT_COL) ||
-			    column == SqlUtils::QuoteIdentifier(string(openivm::RIGHT_MATCH_COUNT_COL)) ||
-			    column == string(openivm::RIGHT_MATCH_COUNT_COL)) {
+			    StringUtil::StartsWith(column, openivm::SUM_COUNT_COL_PREFIX) || column == openivm::MATCH_COUNT_COL ||
+			    column == openivm::RIGHT_MATCH_COUNT_COL) {
 				continue;
 			}
 			total_agg_col_count++;
@@ -2177,13 +2174,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			}
 			if (d_sum_sq_cols.count(column)) {
 				string sum_sq_col = d_sum_sq_cols.at(column);
-				bool is_pop = decomp.is_population.count(column) && decomp.is_population.at(column);
-				bool do_sqrt = decomp.needs_sqrt.count(column) && decomp.needs_sqrt.at(column);
+				auto &kind = decomp.variance_kinds.at(column);
 				updated_column_expressions[raw_column] = BuildGuardedVarianceFormula(
 				    BuildUpdatedAggregateColumn(sum_col), BuildUpdatedAggregateColumn(sum_sq_col),
-				    BuildUpdatedAggregateColumn(count_col), is_pop, do_sqrt);
+				    BuildUpdatedAggregateColumn(count_col), kind);
 				inserted_column_expressions[raw_column] =
-				    BuildGuardedVarianceFormula("d." + sum_col, "d." + sum_sq_col, "d." + count_col, is_pop, do_sqrt);
+				    BuildGuardedVarianceFormula("d." + sum_col, "d." + sum_sq_col, "d." + count_col, kind);
 			} else {
 				updated_column_expressions[raw_column] =
 				    BuildAvgFormula(BuildUpdatedAggregateColumn(sum_col), BuildUpdatedAggregateColumn(count_col));
@@ -2672,9 +2668,8 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 		string formula;
 		if (d_sum_sq.count(alias)) {
 			// STDDEV/VARIANCE: recompute from sum, sum_sq, count
-			bool is_pop = decomp.is_population.count(alias) && decomp.is_population.at(alias);
-			bool do_sqrt = decomp.needs_sqrt.count(alias) && decomp.needs_sqrt.at(alias);
-			formula = BuildGuardedVarianceFormula(sum_col, d_sum_sq.at(alias), count_col, is_pop, do_sqrt);
+			formula =
+			    BuildGuardedVarianceFormula(sum_col, d_sum_sq.at(alias), count_col, decomp.variance_kinds.at(alias));
 		} else {
 			// AVG: recompute from sum/count
 			formula = BuildAvgFormula(sum_col, count_col);

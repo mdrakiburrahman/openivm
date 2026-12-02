@@ -767,6 +767,15 @@ static string CreateAuxTablePrefix(const string &target_table, bool replace) {
 	return string(replace ? "CREATE OR REPLACE TABLE " : "CREATE TABLE IF NOT EXISTS ") + target_table;
 }
 
+// Returns the SELECT of the right side's row count and NULL-key count, shared by the semi/anti aux state and its
+// stats table so both always agree.
+static string RightStatsSelectSQL(const string &right_source, const string &right_alias, const string &right_filter,
+                                  const string &null_aware_right_expr) {
+	return "SELECT count(*)::BIGINT AS _right_count, count(*) FILTER (WHERE " + null_aware_right_expr +
+	       " IS NULL)::BIGINT AS _right_null_count FROM " + right_source + " " + right_alias +
+	       (right_filter.empty() ? "" : " WHERE " + right_filter);
+}
+
 static void BuildAliasedSourceLists(const vector<string> &cols, const vector<string> &source_exprs, string &select_list,
                                     string &group_list, const string &fallback_alias = string()) {
 	select_list.clear();
@@ -924,8 +933,7 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	BuildAliasedSourceLists(distinct_cols, source_exprs, source_select, source_group);
 
 	string dinput_table = "openivm_dinput_" + view_name;
-	string ts_filter =
-	    " WHERE " + string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP";
+	string ts_filter = " WHERE " + SqlUtils::DeltaSinceWatermarkSQL(last_update);
 	string filter_clause = filter_sql.empty() ? "" : " AND (" + filter_sql + ")";
 
 	// One delta row per input tuple. Floating inputs also carry the weight of their
@@ -1089,6 +1097,12 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	}
 	string finite_input =
 	    "(" + sum_input + " < CAST('Infinity' AS DOUBLE) AND " + sum_input + " > CAST('-Infinity' AS DOUBLE))";
+	// Returns the rendered source expression of a group column (the quoted column when it has none).
+	auto group_input = [&](const string &column) {
+		auto group = group_expressions.find(column);
+		auto value = group == group_expressions.end() ? SqlUtils::QuoteIdentifier(column) : group->second;
+		return render_input_expression ? render_input_expression(value) : value;
+	};
 	vector<string> projections;
 	for (idx_t i = 0; i < column_names.size(); i++) {
 		auto &column = column_names[i];
@@ -1098,23 +1112,15 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 		string expression;
 		auto input = input_types.find(column);
 		if (std::find(group_columns.begin(), group_columns.end(), column) != group_columns.end()) {
-			auto group = group_expressions.find(column);
-			expression = group == group_expressions.end() ? SqlUtils::QuoteIdentifier(column) : group->second;
-			if (render_input_expression) {
-				expression = render_input_expression(expression);
-			}
+			expression = group_input(column);
 		} else if (column == openivm::MULTIPLICITY_COL) {
 			expression = weight_column;
 		} else if ((input != input_types.end() && input->second == "count_star") || column == openivm::COUNT_STAR_COL) {
 			expression = "1";
 		} else if (StringUtil::StartsWith(column, openivm::GROUP_SIGN_COUNT_COL_PREFIX)) {
 			auto &key = IndexedStateColumn(column_names, column, openivm::GROUP_SIGN_COUNT_COL_PREFIX);
-			auto group = group_expressions.find(key);
-			auto value = group == group_expressions.end() ? SqlUtils::QuoteIdentifier(key) : group->second;
-			if (render_input_expression) {
-				value = render_input_expression(value);
-			}
-			expression = "CASE WHEN " + SqlUtils::NegativeZeroSQL(value, options.dialect) + " THEN 1 ELSE 0 END";
+			expression =
+			    "CASE WHEN " + SqlUtils::NegativeZeroSQL(group_input(key), options.dialect) + " THEN 1 ELSE 0 END";
 		} else if (StringUtil::StartsWith(column, openivm::NAN_COUNT_COL_PREFIX)) {
 			expression = "CASE WHEN isnan(" + sum_input + ") THEN 1 ELSE 0 END";
 		} else if (StringUtil::StartsWith(column, openivm::POS_INF_COUNT_COL_PREFIX) ||
@@ -1177,10 +1183,9 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 			adjusted.push_back("COALESCE(_aux." + state_names[i] + ", 0) + " + state_values[i] + " AS " +
 			                   state_names[i]);
 		}
-		auto post_delta = "(SELECT " + SqlUtils::JoinQualifiedQuotedColumns(distinct_cols, "_aux");
-		for (auto &state : state_names) {
-			post_delta += ", _aux." + state;
-		}
+		// state_names always holds count_column, so the join is never empty.
+		auto post_delta = "(SELECT " + SqlUtils::JoinQualifiedQuotedColumns(distinct_cols, "_aux") + ", _aux." +
+		                  StringUtil::Join(state_names, ", _aux.");
 		post_delta += " FROM " + aux_q + " _aux LEFT JOIN " + dinput + " i ON " + aux_match_aliased + " WHERE i." +
 		              delta_count_column + " IS NULL UNION ALL SELECT " + StringUtil::Join(adjusted, ", ") + " FROM " +
 		              dinput + " i LEFT JOIN " + aux_q + " _aux ON " + aux_match_aliased + ")";
@@ -1227,14 +1232,7 @@ string BuildCountDistinctAuxStateCreateSQL(const string &target_table, const str
 	}
 	string select_list;
 	string group_list;
-	for (idx_t i = 0; i < group_cols.size(); i++) {
-		if (i > 0) {
-			select_list += ", ";
-			group_list += ", ";
-		}
-		select_list += group_source_exprs[i] + " AS " + SqlUtils::QuoteIdentifier(group_cols[i]);
-		group_list += group_source_exprs[i];
-	}
+	BuildAliasedSourceLists(group_cols, group_source_exprs, select_list, group_list);
 	select_list += ", " + distinct_expr + " AS " + SqlUtils::QuoteIdentifier(distinct_col);
 	group_list += ", " + distinct_expr;
 	string filter = filter_sql.empty() ? "" : "(" + filter_sql + ") AND ";
@@ -1262,21 +1260,14 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 	string dgroups_table = SqlUtils::QuoteIdentifier("openivm_cd_dgroups_" + view_name);
 	string dagg_table = SqlUtils::QuoteIdentifier("openivm_cd_dagg_" + view_name);
 	string mul = string(openivm::MULTIPLICITY_COL);
-	string ts_filter = string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP";
+	string ts_filter = SqlUtils::DeltaSinceWatermarkSQL(last_update);
 	string base_filter = filter_sql.empty() ? ts_filter : ts_filter + " AND (" + filter_sql + ")";
 
 	string group_select;
 	string group_by;
 	string group_csv = SqlUtils::JoinQuotedColumns(group_cols);
 	string group_csv_i = SqlUtils::JoinQualifiedQuotedColumns(group_cols, "i");
-	for (idx_t i = 0; i < group_cols.size(); i++) {
-		if (i > 0) {
-			group_select += ", ";
-			group_by += ", ";
-		}
-		group_select += group_source_exprs[i] + " AS " + SqlUtils::QuoteIdentifier(group_cols[i]);
-		group_by += group_source_exprs[i];
-	}
+	BuildAliasedSourceLists(group_cols, group_source_exprs, group_select, group_by);
 
 	string sql;
 	sql += "CREATE OR REPLACE TEMP TABLE " + dinput_table + " AS\n  SELECT " + group_select + ", " + distinct_expr +
@@ -1317,11 +1308,8 @@ string CompileCountDistinctIncremental(const string &view_name, const string &au
 	sql += "MERGE INTO " + data_table + " v USING " + dagg_table + " d ON " + mv_match +
 	       "\nWHEN MATCHED THEN UPDATE SET " + update_set + "\nWHEN NOT MATCHED THEN INSERT (" + insert_cols +
 	       ") VALUES (" + insert_vals + ");\n\n";
-	if (!count_star_col.empty()) {
-		sql += "DELETE FROM " + data_table + " WHERE " + SqlUtils::QuoteIdentifier(count_star_col) + " <= 0;\n\n";
-	} else {
-		sql += "DELETE FROM " + data_table + " WHERE " + output_q + " <= 0;\n\n";
-	}
+	auto emptied_group_col = count_star_col.empty() ? output_q : SqlUtils::QuoteIdentifier(count_star_col);
+	sql += "DELETE FROM " + data_table + " WHERE " + emptied_group_col + " <= 0;\n\n";
 	sql += "MERGE INTO " + aux_q + " _aux USING " + dinput_table + " i ON " + aux_match +
 	       "\nWHEN MATCHED THEN UPDATE SET _count = _aux._count + i.dmult\nWHEN NOT MATCHED AND i.dmult > 0 "
 	       "THEN INSERT (" +
@@ -1389,7 +1377,6 @@ string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &
 	BuildAliasedSourceLists(left_cols, left_exprs, left_source_select, unused_group_list, left_alias);
 	string left_source_filter = post_filter.empty() ? "" : " WHERE " + post_filter;
 	string match_predicate = predicate + (right_filter.empty() ? "" : " AND (" + right_filter + ")");
-	string right_filter_sql = right_filter.empty() ? "" : " WHERE " + right_filter;
 	bool null_aware_anti = null_aware && !null_aware_right_expr.empty();
 	bool correlated_right_filter =
 	    null_aware_anti && CorrelatedRightCounts(right_filter, null_aware_right_expr, left_alias);
@@ -1405,9 +1392,8 @@ string BuildSemiAntiAuxStateCreateSQL(const string &target_table, const string &
 			                     right_expr_lc + " IS NULL)::BIGINT FROM " + right_source + " " + right_alias +
 			                     " WHERE " + right_filter_lc + ") AS _right_null_count";
 		} else {
-			right_stats_cte = ", right_stats AS (SELECT count(*)::BIGINT AS _right_count, count(*) FILTER (WHERE " +
-			                  null_aware_right_expr + " IS NULL)::BIGINT AS _right_null_count FROM " + right_source +
-			                  " " + right_alias + right_filter_sql + ")";
+			right_stats_cte = ", right_stats AS (" +
+			                  RightStatsSelectSQL(right_source, right_alias, right_filter, null_aware_right_expr) + ")";
 			right_stats_select = ", rs._right_count, rs._right_null_count";
 			right_stats_from = " CROSS JOIN right_stats rs";
 		}
@@ -1708,8 +1694,8 @@ static string SemiAntiLeafDelta(const SemiAntiInputSource &source, const string 
                                 const string &projection, const string &having) {
 	string mult = string(openivm::MULTIPLICITY_COL);
 	string delta = "SELECT * EXCLUDE (" + mult + ", " + string(openivm::TIMESTAMP_COL) + "), " + projection + " FROM " +
-	               DeltaSourceRef(source.delta_sql, catalog_prefix) + " WHERE " + string(openivm::TIMESTAMP_COL) +
-	               " >= '" + SqlUtils::EscapeValue(source.last_update) + "'::TIMESTAMP";
+	               DeltaSourceRef(source.delta_sql, catalog_prefix) + " WHERE " +
+	               SqlUtils::DeltaSinceWatermarkSQL(source.last_update);
 	if (having.empty()) {
 		return delta;
 	}
@@ -2140,9 +2126,8 @@ string BuildSemiAntiInputDelta(const string &input, const vector<string> &cols,
 string BuildSemiAntiRightStatsCreateSQL(const string &target_table, const string &right_source,
                                         const string &right_alias, const string &right_filter,
                                         const string &null_aware_right_expr, bool replace) {
-	return CreateAuxTablePrefix(target_table, replace) + " AS SELECT count(*)::BIGINT AS _right_count, count(*) " +
-	       "FILTER (WHERE " + null_aware_right_expr + " IS NULL)::BIGINT AS _right_null_count FROM " + right_source +
-	       " " + right_alias + (right_filter.empty() ? "" : " WHERE " + right_filter);
+	return CreateAuxTablePrefix(target_table, replace) + " AS " +
+	       RightStatsSelectSQL(right_source, right_alias, right_filter, null_aware_right_expr);
 }
 
 static string SemiAntiVisibleExpr(SemiAntiJoinType join_type, bool null_aware, const string &null_aware_left_col,
@@ -2250,10 +2235,8 @@ string CompileSemiAntiRecompute(const string &view_name, const string &aux_table
 	string left_delta_group;
 	BuildAliasedSourceLists(left_cols, left_exprs, left_delta_select, left_delta_group, left_alias);
 
-	string left_ts =
-	    string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(left_last_update) + "'::TIMESTAMP";
-	string right_ts = right_alias + "." + string(openivm::TIMESTAMP_COL) + " >= '" +
-	                  SqlUtils::EscapeValue(right_last_update) + "'::TIMESTAMP";
+	string left_ts = SqlUtils::DeltaSinceWatermarkSQL(left_last_update);
+	string right_ts = SqlUtils::DeltaSinceWatermarkSQL(right_last_update, right_alias + ".");
 
 	string old_q = SqlUtils::QuoteIdentifier(old_table);
 	string dleft_q = SqlUtils::QuoteIdentifier(dleft_table);
@@ -2508,8 +2491,8 @@ string CompileFilteredGroupCount(const string &view_name, const string &aux_tabl
 	string sql;
 	sql += "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dsum_table) + " AS\n  SELECT " + source_group +
 	       " AS " + group_q + ", " + dsum_expr + " AS openivm_delta_sum\n  FROM " + delta_q + "\n  WHERE " +
-	       string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP" + filter +
-	       "\n  GROUP BY " + source_group + "\n  HAVING " + dsum_expr + " <> 0;\n\n";
+	       SqlUtils::DeltaSinceWatermarkSQL(last_update) + filter + "\n  GROUP BY " + source_group + "\n  HAVING " +
+	       dsum_expr + " <> 0;\n\n";
 
 	sql += "WITH openivm_transition AS (\n  SELECT SUM((" + new_visible + ") - (" + old_visible +
 	       ")) AS openivm_delta_count\n  FROM " + SqlUtils::QuoteIdentifier(dsum_table) + " d LEFT JOIN " + aux_q +
