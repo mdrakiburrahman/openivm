@@ -319,21 +319,13 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		// For cross_system (DuckLake or separately stored metadata) MVs, split the refresh SQL
 		// into data ops (MV catalog) and metadata ops to avoid the cross-catalog write error.
 		string meta_pre_sql, meta_post_sql;
-		// Native refreshes are always transactional. DuckLake needs a data transaction for the
-		// exhaustive-delete attempt: a multiplicity mismatch rolls the attempt back before the
-		// ranked rowid program runs. Under the split protocol the data step is one transaction
-		// too, so a crash, a lost lease or a concurrent source change rolls it back instead of
-		// committing a partly refreshed backing table that downstream DuckLake views would read.
-		// Downstream views that read delta_<mv> need it as well: rows committed for a change
-		// that never reached the backing table would be emitted again by the cascading recovery.
-		// Grouped DuckLake views may stage rowids, then UPDATE and INSERT; those writes
-		// must commit together even when the view has no downstream dependents.
+		// A DuckLake data transaction makes backing rows, publication and downstream deltas
+		// visible together. The native metadata intent and watermark still commit separately.
 		bool has_downstream = cross_system && !split_native && !split_protocol && probe_meta.HasDownstreamViews(vn);
-		bool standalone_ducklake_group = cross_system && !split_native && !split_protocol && !has_downstream &&
-		                                 probe_meta.IsDuckLakeCatalog(view_catalog_name) &&
-		                                 probe_meta.GetViewType(vn) == RefreshType::AGGREGATE_GROUP;
+		bool standalone_ducklake = cross_system && !split_native && !split_protocol && !has_downstream &&
+		                           probe_meta.IsDuckLakeCatalog(view_catalog_name);
 		bool atomic_ducklake_data =
-		    cross_system && !split_native && (split_protocol || has_downstream || standalone_ducklake_group);
+		    cross_system && !split_native && (split_protocol || has_downstream || standalone_ducklake);
 		// Source-delta cleanup outside the database the data transaction writes (or, for native
 		// data, outside the metadata catalog) is collected instead of inlined: one transaction
 		// cannot write two databases. Every data step that runs in a transaction collects it.
@@ -697,7 +689,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			MetadataLocator::FailPoint(context, "after_data_commit");
 		}
 		InjectConcurrentCommit(context, "concurrent_commit_after_data", attempt);
-		if (standalone_ducklake_group && !source_pins.sources.empty()) {
+		if (standalone_ducklake && !source_pins.sources.empty()) {
 			// The transaction may have committed an MV snapshot after the pre-commit source
 			// check. Verify sources again before advancing their watermarks past that snapshot.
 			auto verify_start = std::chrono::steady_clock::now();
