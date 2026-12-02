@@ -3,6 +3,7 @@
 #include "core/compiled_sql_archive.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/parser_sql_extractors.hpp"
 #include "core/sql_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "upsert/refresh_internal.hpp"
@@ -894,9 +895,10 @@ string BuildDistinctAuxStateCreateSQL(const string &target_table, const RefreshM
 
 string CompileDistinctIncremental(const string &view_name, const RefreshMetadata::DistinctAuxMeta &meta,
                                   const string &delta_source, const string &last_update,
-                                  const vector<string> &column_names, const AggregateGroupsOptions &options,
+                                  const vector<string> &column_names, AggregateGroupsOptions options,
                                   const DerivedAggregateOutputInfo &derived_outputs,
-                                  const std::function<string(const string &)> &render_input_expression) {
+                                  const std::function<string(const string &)> &render_input_expression,
+                                  const string &selected_input_relation) {
 	const auto count_column = SqlUtils::QuoteIdentifier(meta.InternalColumn("_count"));
 	const auto delta_count_column = SqlUtils::QuoteIdentifier(meta.InternalColumn("dmult"));
 	const auto weight_column = SqlUtils::QuoteIdentifier(meta.InternalColumn("dd"));
@@ -932,27 +934,29 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	auto sign_counts = RefreshMetadata::DistinctSignCountColumns(meta);
 	D_ASSERT(sign_counts.empty() || meta.selected_input_sql.empty());
 	const string mult = openivm::MULTIPLICITY_COL;
-	const string mult_sum = "SUM(" + mult + ")";
-	vector<string> delta_states {mult_sum + "::BIGINT AS " + delta_count_column};
+	const string mult_sum = "CAST(SUM(" + mult + ") AS BIGINT)";
+	vector<string> delta_states {mult_sum + " AS " + delta_count_column};
 	vector<string> keep {mult_sum + " <> 0"};
 	vector<string> state_names {count_column};
 	vector<string> state_values {"i." + delta_count_column};
 	vector<string> state_updates {count_column + " = _aux." + count_column + " + i." + delta_count_column};
 	for (auto &entry : sign_counts) {
 		auto counter = SqlUtils::QuoteIdentifier(entry.second);
-		auto negative = "SUM(" + mult + " * CASE WHEN " +
+		auto negative = "CAST(SUM(" + mult + " * CASE WHEN " +
 		                SqlUtils::NegativeZeroSQL(SqlUtils::QuoteIdentifier(entry.first), options.dialect) +
-		                " THEN 1 ELSE 0 END)";
-		delta_states.push_back(negative + "::BIGINT AS " + counter);
+		                " THEN 1 ELSE 0 END) AS BIGINT)";
+		delta_states.push_back(negative + " AS " + counter);
 		keep.push_back(negative + " <> 0");
 		state_names.push_back(counter);
 		state_values.push_back("i." + counter);
 		state_updates.push_back(counter + " = COALESCE(_aux." + counter + ", 0) + i." + counter);
 	}
-	string sql = "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dinput_table) + " AS SELECT " +
-	             distinct_cols_csv + ", " + StringUtil::Join(delta_states, ", ") + " FROM (SELECT " + source_select +
-	             ", " + mult + " FROM " + delta_q + ts_filter + filter_clause + ") openivm_signed_input GROUP BY " +
-	             distinct_cols_csv + " HAVING " + StringUtil::Join(keep, " OR ") + ";\n\n";
+	string dinput_query = "SELECT " + distinct_cols_csv + ", " + StringUtil::Join(delta_states, ", ") +
+	                      " FROM (SELECT " + source_select + ", " + mult + " FROM " + delta_q + ts_filter +
+	                      filter_clause + ") openivm_signed_input GROUP BY " + distinct_cols_csv + " HAVING " +
+	                      StringUtil::Join(keep, " OR ");
+	string sql =
+	    "CREATE OR REPLACE TEMP TABLE " + SqlUtils::QuoteIdentifier(dinput_table) + " AS " + dinput_query + ";\n\n";
 
 	string aux_match_aliased = SqlUtils::BuildNullSafeMatch(distinct_cols, "_aux", "i");
 	string update_aux = "MERGE INTO " + aux_q + " _aux USING " + SqlUtils::QuoteIdentifier(dinput_table) + " i ON " +
@@ -1144,10 +1148,47 @@ string CompileDistinctIncremental(const string &view_name, const RefreshMetadata
 	}
 	string raw_delta = "(" + ddist_cte + "SELECT " + StringUtil::Join(projections, ", ") + " FROM ddist WHERE " +
 	                   weight_column + " <> 0" + (post_filter.empty() ? "" : " AND (" + post_filter + ")") + ")";
+	auto render_repair = std::move(options.render_repair_query);
+	options.render_repair_query = [&](const string &query, const string &scan_guard) {
+		auto render = [&](const string &source) {
+			return render_repair ? render_repair(source, scan_guard) : source;
+		};
+		if (!meta.selected_view_sql.empty()) {
+			// The dialect renderer binds against the maintained candidates. The selection's
+			// native stage exists only at execution time.
+			auto &selected = render_repair ? selected_input_relation : selected_new;
+			return render(
+			    SqlUtils::ReplaceTableReferences(meta.selected_view_sql, "openivm_distinct_selected", selected));
+		}
+		if (!meta.selected_input_sql.empty()) {
+			return render(UseDistinctRepresentatives(query, meta, aux_q));
+		}
+		// Tuple deltas still read the old aux state. Read the updated representatives
+		// through an overlay only when repair runs, before committing the aux updates.
+		auto dinput = render_repair ? "(" + dinput_query + ")" : SqlUtils::QuoteIdentifier(dinput_table);
+		vector<string> adjusted;
+		for (auto &column : distinct_cols) {
+			auto name = SqlUtils::QuoteIdentifier(column);
+			adjusted.push_back("COALESCE(_aux." + name + ", i." + name + ") AS " + name);
+		}
+		for (idx_t i = 0; i < state_names.size(); i++) {
+			adjusted.push_back("COALESCE(_aux." + state_names[i] + ", 0) + " + state_values[i] + " AS " +
+			                   state_names[i]);
+		}
+		auto post_delta = "(SELECT " + SqlUtils::JoinQualifiedQuotedColumns(distinct_cols, "_aux");
+		for (auto &state : state_names) {
+			post_delta += ", _aux." + state;
+		}
+		post_delta += " FROM " + aux_q + " _aux LEFT JOIN " + dinput + " i ON " + aux_match_aliased + " WHERE i." +
+		              delta_count_column + " IS NULL UNION ALL SELECT " + StringUtil::Join(adjusted, ", ") + " FROM " +
+		              dinput + " i LEFT JOIN " + aux_q + " _aux ON " + aux_match_aliased + ")";
+		return render(UseDistinctRepresentatives(query, meta, post_delta));
+	};
 	string aggregate_sql =
 	    group_columns.empty()
 	        ? CompileSimpleAggregates(view_name, column_names, options.view_query_sql, false, "", catalog_prefix,
-	                                  options.column_types, derived_outputs, options.render_derived_output)
+	                                  options.column_types, derived_outputs, options.render_derived_output,
+	                                  options.dialect, options.nonfinite_repair_guard, options.render_repair_query)
 	        : CompileAggregateGroups(view_name, column_names, options);
 	string delta_view = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 	sql += SqlUtils::ReplaceTableReferences(aggregate_sql, delta_view, raw_delta);
