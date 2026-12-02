@@ -1743,7 +1743,7 @@ WHERE operation = 'refresh'
 ----
 true
 
-# The original DuckLake SQL keeps quoted names that LPTS sanitizes.
+# DuckLake nested top-k uses stored input deltas and preserves quoted public names.
 statement ok
 CREATE VIEW quoted_limit_single_expected AS
     SELECT k,"json:q",id,v,
@@ -1762,12 +1762,27 @@ CREATE MATERIALIZED VIEW dl.quoted_limit_composite_mv AS
            row_number() OVER (PARTITION BY k,"json:q" ORDER BY id) AS rn
     FROM (SELECT * FROM dl.window_scope_namesake ORDER BY id LIMIT 3) limited;
 
+statement ok
+CREATE MATERIALIZED VIEW quoted_limit_native_mv AS SELECT * FROM quoted_limit_single_expected;
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name IN
+    ('quoted_limit_single_mv','quoted_limit_composite_mv','quoted_limit_native_mv') AND type = 5;
+----
+3
+
 foreach version fresh legacy
 
+# These DIRECT records model the metadata before window input deltas were available.
 statement ok
 UPDATE openivm_views
 SET group_columns = CASE view_sql_name
-    WHEN 'quoted_limit_single_mv' THEN 'json_q=json:q' ELSE 'k=k,json_q=json:q' END
+    WHEN 'quoted_limit_single_mv' THEN 'json_q=json:q' ELSE 'k=k,json_q=json:q' END,
+    lineage_json = CASE view_sql_name WHEN 'quoted_limit_single_mv' THEN
+      '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"json_q","source":"window_scope_namesake","source_col":"json:q"}]}]}'
+      ELSE
+      '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"window_scope_namesake","source_col":"k"},{"k":"direct","out":"json_q","source":"window_scope_namesake","source_col":"json:q"}]}]}'
+    END
 WHERE '{version}' = 'legacy'
   AND view_sql_name IN ('quoted_limit_single_mv','quoted_limit_composite_mv');
 INSERT INTO dl.window_scope_namesake VALUES
@@ -1782,15 +1797,21 @@ PRAGMA refresh('dl.quoted_limit_{scope}_mv');
 
 query I
 SELECT count(*) FROM (
-    (FROM dl.quoted_limit_{scope}_mv EXCEPT ALL FROM quoted_limit_{scope}_expected)
+    (SELECT k,"json:q",id,v,rn FROM dl.quoted_limit_{scope}_mv EXCEPT ALL FROM quoted_limit_{scope}_expected)
     UNION ALL
-    (FROM quoted_limit_{scope}_expected EXCEPT ALL FROM dl.quoted_limit_{scope}_mv)
+    (FROM quoted_limit_{scope}_expected EXCEPT ALL SELECT k,"json:q",id,v,rn FROM dl.quoted_limit_{scope}_mv)
 );
 ----
 0
 
 query I
-SELECT bool_or(contains(sql, 'openivm_window_current') AND contains(sql, '"json:q"'))
+SELECT CASE WHEN '{version}' = 'legacy' THEN
+       bool_or(contains(sql, 'openivm_window_current') AND contains(sql, '"json:q"'))
+   ELSE
+       bool_or(contains(sql, 'openivm_changed_partitions') AND contains(sql, ' AT (VERSION =>')
+               AND contains(sql, '"json:q"'))
+       AND NOT bool_or(contains(sql, 'openivm_window_current'))
+   END
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
 AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'quoted_limit_{scope}_mv')
@@ -1799,6 +1820,17 @@ GROUP BY version ORDER BY version DESC LIMIT 1;
 true
 
 endloop
+
+statement ok
+PRAGMA refresh('quoted_limit_native_mv');
+
+query II
+SELECT (SELECT count(*) FROM (
+            SELECT k,"json:q",id,v,rn FROM quoted_limit_native_mv EXCEPT ALL FROM quoted_limit_single_expected)),
+       (SELECT count(*) FROM (
+            FROM quoted_limit_single_expected EXCEPT ALL SELECT k,"json:q",id,v,rn FROM quoted_limit_native_mv));
+----
+0	0
 
 endloop
 
@@ -1850,7 +1882,7 @@ CREATE MATERIALIZED VIEW dl.lake_legacy_limit_mv AS
     SELECT k,id,v,row_number() OVER (PARTITION BY k ORDER BY id) AS rn
     FROM (SELECT * FROM dl.window_legacy_limit ORDER BY id LIMIT 3) limited;
 UPDATE openivm_views SET group_columns = 'k=k',
-    lineage_json = regexp_replace(lineage_json, ',"proven_columns":\[[^]]*\]', '')
+    lineage_json = '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"k","source":"window_legacy_limit","source_col":"k"}]}]}'
 WHERE view_sql_name = 'lake_legacy_limit_mv';
 INSERT INTO dl.window_legacy_limit VALUES (5,9,500),(31,8,310);
 UPDATE dl.window_legacy_limit SET v=550 WHERE id=5;
@@ -2021,47 +2053,55 @@ CREATE MATERIALIZED VIEW dl.window_zero_row_mv AS
     FROM dl.window_zero_source;
 CREATE MATERIALIZED VIEW dl.window_zero_diff_mv AS
     SELECT id,"p=key" AS pk,score,row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS rn
+    FROM (
+        SELECT *,row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS input_rank
+        FROM (SELECT * FROM dl.window_zero_source ORDER BY id LIMIT 10) input
+    ) ranked WHERE input_rank > 0;
+CREATE MATERIALIZED VIEW dl.window_zero_topk_mv AS
+    SELECT id,"p=key" AS pk,score,row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS rn
     FROM (SELECT * FROM dl.window_zero_source ORDER BY id LIMIT 10) input;
+
+query I
+SELECT count(*) FROM openivm_views WHERE view_sql_name IN
+     ('window_zero_row_mv','window_zero_diff_mv','window_zero_topk_mv') AND type = 5;
+----
+3
 
 statement ok
 INSERT INTO dl.window_zero_source VALUES (5,3,1);
 UPDATE dl.window_zero_source SET score='-0.0'::DOUBLE WHERE id=1;
 DELETE FROM dl.window_zero_source WHERE id=5;
 
+foreach path row diff topk
+
 statement ok
-PRAGMA refresh('dl.window_zero_row_mv');
+PRAGMA refresh('dl.window_zero_{path}_mv');
 
 query I
 SELECT count(*) FROM (
-    (SELECT *,signbit(score) FROM dl.window_zero_row_mv EXCEPT ALL SELECT *,signbit(score) FROM window_zero_expected)
+    (SELECT *,signbit(score) FROM dl.window_zero_{path}_mv EXCEPT ALL SELECT *,signbit(score) FROM window_zero_expected)
     UNION ALL
-    (SELECT *,signbit(score) FROM window_zero_expected EXCEPT ALL SELECT *,signbit(score) FROM dl.window_zero_row_mv)
+    (SELECT *,signbit(score) FROM window_zero_expected EXCEPT ALL SELECT *,signbit(score) FROM dl.window_zero_{path}_mv)
 );
 ----
 0
 
-statement ok
-PRAGMA refresh('dl.window_zero_diff_mv');
-
-query I
-SELECT count(*) FROM (
-    (SELECT *,signbit(score) FROM dl.window_zero_diff_mv EXCEPT ALL SELECT *,signbit(score) FROM window_zero_expected)
-    UNION ALL
-    (SELECT *,signbit(score) FROM window_zero_expected EXCEPT ALL SELECT *,signbit(score) FROM dl.window_zero_diff_mv)
-);
-----
-0
+endloop
 
 query TI
 SELECT view_sql_name,
-       count(*) FILTER (WHERE contains(sql, CASE view_sql_name
-               WHEN 'window_zero_row_mv' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0
+       CASE view_sql_name WHEN 'window_zero_topk_mv' THEN
+           bool_or(contains(sql, 'openivm_changed_partitions') AND contains(sql, ' AT (VERSION =>'))
+           AND NOT bool_or(contains(sql, 'openivm_window_current'))
+       ELSE bool_or(contains(sql, CASE view_sql_name
+               WHEN 'window_zero_row_mv' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) END
 FROM openivm_views v JOIN openivm_compiled_statements s USING (view_name)
-WHERE operation = 'refresh' AND view_sql_name IN ('window_zero_row_mv', 'window_zero_diff_mv')
+WHERE operation = 'refresh' AND view_sql_name IN ('window_zero_row_mv', 'window_zero_diff_mv', 'window_zero_topk_mv')
 GROUP BY view_sql_name ORDER BY view_sql_name;
 ----
 window_zero_diff_mv	true
 window_zero_row_mv	true
+window_zero_topk_mv	true
 
 # Both window diff paths retain representations that SQL equality merges.
 foreach snapshot true false
@@ -2082,11 +2122,29 @@ CREATE MATERIALIZED VIEW dl.window_identity_compact_{snapshot} AS
 CREATE MATERIALIZED VIEW dl.window_identity_result_{snapshot} AS
     SELECT id,"p=key" AS pk,duration,list_value(reading) AS readings,
            row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS rn
+    FROM (
+        SELECT *,row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS input_rank
+        FROM (SELECT * FROM dl.window_identity_{snapshot} ORDER BY id LIMIT 10) input
+    ) ranked WHERE input_rank > 0;
+CREATE MATERIALIZED VIEW dl.window_identity_topk_{snapshot} AS
+    SELECT id,"p=key" AS pk,duration,list_value(reading) AS readings,
+           row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS rn
     FROM (SELECT * FROM dl.window_identity_{snapshot} ORDER BY id LIMIT 10) input;
 CREATE MATERIALIZED VIEW dl.window_identity_compact_child_{snapshot} AS
     SELECT * FROM dl.window_identity_compact_{snapshot} WHERE id > 0;
 CREATE MATERIALIZED VIEW dl.window_identity_result_child_{snapshot} AS
     SELECT * FROM dl.window_identity_result_{snapshot} WHERE id > 0;
+CREATE MATERIALIZED VIEW dl.window_identity_topk_child_{snapshot} AS
+    SELECT * FROM dl.window_identity_topk_{snapshot} WHERE id > 0;
+
+query II
+SELECT count(*) FILTER (WHERE view_sql_name IN
+           ('window_identity_compact_{snapshot}','window_identity_result_{snapshot}','window_identity_topk_{snapshot}') AND type = 5),
+       count(*) FILTER (WHERE view_sql_name IN
+           ('window_identity_compact_child_{snapshot}','window_identity_result_child_{snapshot}','window_identity_topk_child_{snapshot}') AND type = 2)
+FROM openivm_views;
+----
+3	3
 
 statement ok
 DELETE FROM dl.window_identity_{snapshot} WHERE id IN (1,2);
@@ -2095,7 +2153,7 @@ INSERT INTO dl.window_identity_{snapshot} VALUES
 UPDATE dl.window_identity_{snapshot} SET reading=5 WHERE id=4;
 DELETE FROM dl.window_identity_{snapshot} WHERE id=4;
 
-foreach path compact result
+foreach path compact result topk
 
 statement ok
 PRAGMA refresh('dl.window_identity_{path}_{snapshot}');
@@ -2127,8 +2185,11 @@ SELECT count(*) FROM (
 0
 
 query I
-SELECT count(*) FILTER (WHERE contains(sql,'signbit(openivm_element)') AND regexp_matches(sql, 'CAST\([a-z_."]*duration"? AS VARCHAR\)') AND contains(sql,
-    CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0
+SELECT CASE WHEN '{path}' = 'topk' THEN
+       bool_or(contains(sql, 'openivm_changed_partitions') AND contains(sql, ' AT (VERSION =>'))
+       AND NOT bool_or(contains(sql, 'openivm_window_current'))
+   ELSE count(*) FILTER (WHERE contains(sql,'signbit(openivm_element)') AND regexp_matches(sql, 'CAST\([a-z_."]*duration"? AS VARCHAR\)') AND contains(sql,
+    CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0 END
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
 AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_identity_{path}_{snapshot}');
@@ -2153,11 +2214,28 @@ CREATE MATERIALIZED VIEW dl.window_collated_compact AS
     FROM dl.window_collated_source;
 CREATE MATERIALIZED VIEW dl.window_collated_result AS
     SELECT id,"p=key" AS pk,label,row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS rn
+    FROM (
+        SELECT *,row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS input_rank
+        FROM (SELECT * FROM dl.window_collated_source ORDER BY id LIMIT 10) input
+    ) ranked WHERE input_rank > 0;
+CREATE MATERIALIZED VIEW dl.window_collated_topk AS
+    SELECT id,"p=key" AS pk,label,row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS rn
     FROM (SELECT * FROM dl.window_collated_source ORDER BY id LIMIT 10) input;
 CREATE MATERIALIZED VIEW dl.window_collated_compact_child AS
     SELECT * FROM dl.window_collated_compact WHERE id > 0;
 CREATE MATERIALIZED VIEW dl.window_collated_result_child AS
     SELECT * FROM dl.window_collated_result WHERE id > 0;
+CREATE MATERIALIZED VIEW dl.window_collated_topk_child AS
+    SELECT * FROM dl.window_collated_topk WHERE id > 0;
+
+query II
+SELECT count(*) FILTER (WHERE view_sql_name IN
+           ('window_collated_compact','window_collated_result','window_collated_topk') AND type = 5),
+       count(*) FILTER (WHERE view_sql_name IN
+           ('window_collated_compact_child','window_collated_result_child','window_collated_topk_child') AND type = 2)
+FROM openivm_views;
+----
+3	3
 
 statement ok
 DELETE FROM dl.window_collated_source WHERE id=1;
@@ -2165,7 +2243,7 @@ INSERT INTO dl.window_collated_source VALUES (1,1,'a'),(4,3,'D');
 UPDATE dl.window_collated_source SET label='E' WHERE id=4;
 DELETE FROM dl.window_collated_source WHERE id=4;
 
-foreach path compact result
+foreach path compact result topk
 
 statement ok
 PRAGMA refresh('dl.window_collated_{path}');
@@ -2189,8 +2267,11 @@ SELECT count(*) FROM (
 0
 
 query I
-SELECT count(*) FILTER (WHERE contains(sql, '"label") COLLATE "binary"') AND contains(sql,
-    CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0
+SELECT CASE WHEN '{path}' = 'topk' THEN
+       bool_or(contains(sql, 'openivm_changed_partitions') AND contains(sql, ' AT (VERSION =>'))
+       AND NOT bool_or(contains(sql, 'openivm_window_current'))
+   ELSE count(*) FILTER (WHERE contains(sql, '"label") COLLATE "binary"') AND contains(sql,
+    CASE '{path}' WHEN 'compact' THEN 'openivm_window_changed' ELSE 'openivm_window_current' END)) > 0 END
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
 AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_collated_{path}');
@@ -2205,7 +2286,7 @@ SET openivm_snapshot_publication = false;
 
 # A forced view-delta cascade must receive the signed old/new rows of every affected
 # partition from each DuckLake window path: the single-source change feed, the joined
-# lineage change feed and the result diff a nested LIMIT requires.
+# lineage change feed and the nested top-k input delta.
 statement ok
 CREATE TABLE dl.cwd_src (id INT, grp VARCHAR, val INT);
 CREATE TABLE dl.cwd_dim (grp VARCHAR, w INT);
@@ -2256,10 +2337,11 @@ WHERE stmt_kind = 'data';
 true	1	0
 
 query III
-SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current_')) > 0,
+SELECT count(*) FILTER (WHERE contains(sql, 'openivm_changed_partitions')
+                          AND contains(sql, 'dl.main.cwd_src AT (VERSION =>')) > 0,
        count(*) FILTER (WHERE sql LIKE 'INSERT INTO dl.main.openivm_delta___openivm_mv_%'
                           AND sql LIKE '%CAST(-1 AS INTEGER)%' AND sql LIKE '%CAST(1 AS INTEGER)%'),
-       count(*) FILTER (WHERE contains(sql, 'openivm_window_changed_'))
+       count(*) FILTER (WHERE contains(sql, 'openivm_window_changed_') OR contains(sql, 'openivm_window_current_'))
 FROM openivm_compile_with_facts('cwd_limit', '{"target_dialect":"duckdb","compile_only":true,"force_view_delta_cascade":true}')
 WHERE stmt_kind = 'data';
 ----

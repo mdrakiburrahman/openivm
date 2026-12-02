@@ -185,8 +185,21 @@ LogicalGet *FindGetInSubtree(LogicalOperator *node, vector<LogicalOperator *> *c
 	return node ? dynamic_cast<LogicalGet *>(node) : nullptr;
 }
 
+// A top-k's delta is not a filtered copy of its scan's delta (an insert can evict a selected row), so reasoning
+// that reads a leaf's delta off its scan (FK pruning, key probes, insert-only masks) must not look through one.
+static bool ChainHasTopK(const vector<LogicalOperator *> &chain) {
+	return std::any_of(chain.begin(), chain.end(), [](const LogicalOperator *op) {
+		return op->type == LogicalOperatorType::LOGICAL_TOP_N || op->type == LogicalOperatorType::LOGICAL_LIMIT;
+	});
+}
+
 LogicalGet *GetLeafScan(const JoinLeafInfo &leaf) {
-	return leaf.get ? leaf.get : FindGetInSubtree(leaf.node);
+	if (leaf.get) {
+		return leaf.get;
+	}
+	vector<LogicalOperator *> chain;
+	auto *get = FindGetInSubtree(leaf.node, &chain);
+	return ChainHasTopK(chain) ? nullptr : get;
 }
 
 // Map every binding that re-exposes a column of `get` unchanged to that column's position in get's bindings.
@@ -249,7 +262,7 @@ vector<vector<DeltaJoinKeyProbe>> BuildJoinKeyProbes(LogicalOperator *root, cons
 			node = node->children[step].get();
 		}
 		auto *get = FindGetInSubtree(node, &chain);
-		if (!get || !get->GetTable()) {
+		if (!get || !get->GetTable() || ChainHasTopK(chain)) {
 			continue;
 		}
 		for (auto &entry : TraceScanColumns(*get, chain)) {
@@ -646,6 +659,9 @@ static void GuardKeptOuterJoinsForMask(ClientContext &context, Connection &con, 
 			idx_t other_child = 1 - null_side_child;
 			vector<LogicalOperator *> null_side_chain;
 			LogicalGet *current_null_side_get = FindGetInSubtree(j->children[null_side_child].get(), &null_side_chain);
+			if (ChainHasTopK(null_side_chain)) {
+				current_null_side_get = nullptr;
+			}
 			auto null_path = path;
 			null_path.push_back(null_side_child);
 			size_t null_leaf_idx = SIZE_MAX;
@@ -930,6 +946,25 @@ static optional_ptr<const openivm::SourceDeltaActivity> FactDeltaActivity(const 
 		}
 	}
 	return nullptr;
+}
+
+bool FactsProveSourceUnchanged(const openivm::CompileFacts &facts, TableCatalogEntry &table) {
+	// Only a fully qualified key proves it: a bare name can belong to a same-named table in another schema.
+	bool qualified_unchanged = false;
+	for (auto &entry : facts.delta_shape) {
+		if (SourceFactMatches(entry.first, table)) {
+			if (!StringUtil::CIEquals(entry.second, "UNCHANGED")) {
+				return false;
+			}
+			qualified_unchanged |= SqlUtils::ParseQualifiedIdentifier(entry.first).size() == 3;
+		}
+	}
+	if (qualified_unchanged) {
+		return true;
+	}
+	// Compile-only plans run later against deltas this compiler cannot see.
+	auto activity = facts.compile_only ? nullptr : FactDeltaActivity(facts, table);
+	return activity && activity->pending_rows == 0;
 }
 
 /// For each leaf, detect delta status in a single query per table, or from the

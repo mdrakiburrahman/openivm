@@ -13,6 +13,8 @@
 
 #include <chrono>
 
+#include <functional>
+
 namespace duckdb {
 
 // Hidden indexed state companions use a published projection position as their suffix.
@@ -302,18 +304,16 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 DuckLakeTableActivity ProbeDuckLakeTableChanges(Connection &con, const DuckLakeSourceLocation &loc, int64_t table_id,
                                                 int64_t after_snapshot_id, int64_t through_snapshot_id);
 
-string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
-                                   const string &view_query_sql, const vector<string> &delta_table_names,
-                                   const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                   const string &data_table, const string &delta_ts_filter,
-                                   const string &internal_catalog_prefix, const string &view_catalog_name,
-                                   const string &view_schema_name, const string &attached_db_catalog_name,
-                                   const string &attached_db_schema_name, bool cross_system, bool has_join,
-                                   optional_ptr<const DeltaActivityResult> activity, bool caller_transaction,
-                                   bool emit_cascade_delta = false, bool running_window_incremental = false,
-                                   bool *uses_running_suffix = nullptr,
-                                   RefreshPublicationScope *publication_scope = nullptr,
-                                   const string &views_metadata_table = "", const RowIdentity &identity = {});
+string BuildWindowPartitionRefresh(
+    RefreshMetadata &metadata, Connection &con, const string &view_name, const string &view_query_sql,
+    const vector<string> &delta_table_names, const vector<string> &column_names,
+    const vector<LogicalType> &column_types, const string &data_table, const string &delta_ts_filter,
+    const string &internal_catalog_prefix, const string &view_catalog_name, const string &view_schema_name,
+    const string &attached_db_catalog_name, const string &attached_db_schema_name, bool cross_system, bool has_join,
+    optional_ptr<const DeltaActivityResult> activity, bool caller_transaction, bool emit_cascade_delta = false,
+    bool running_window_incremental = false, bool *uses_running_suffix = nullptr,
+    RefreshPublicationScope *publication_scope = nullptr, const string &views_metadata_table = "",
+    const RowIdentity &identity = {}, const std::function<string()> &window_input_delta_keys = nullptr);
 string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
                           const string &view_name, bool cross_system, const string &attached_db_catalog_name,
                           const string &attached_db_schema_name, string *out_pre_meta = nullptr,

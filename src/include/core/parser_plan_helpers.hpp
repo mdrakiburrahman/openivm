@@ -18,6 +18,7 @@
 namespace duckdb {
 
 struct PlanRewriteNeeds;
+struct OutputSpine;
 class BoundAggregateExpression;
 bool IsDerivedAggregate(const BoundAggregateExpression &aggregate);
 class Planner;
@@ -118,11 +119,13 @@ void StripPublicationModifiers(ClientContext &context, unique_ptr<LogicalOperato
 // Append every input column of a TOP_N, or of the ORDER BY under a LIMIT, as an ascending tie-breaker. Returns
 // whether keys were added. A nested top-k is maintained by diffing its selection over current and pre-delta input,
 // which is only sound when both pick the same tuples among ties.
-bool TotalizeTopKOrder(LogicalOperator &selection);
+bool TotalizeTopKOrder(LogicalOperator &selection, ClientContext *context = nullptr, Binder *binder = nullptr);
 // Totalize every top-k left in the stored plan. Call after StripPublicationModifiers: the view's outermost ORDER
 // BY/LIMIT is published by the user view, so every TOP_N/LIMIT still present is maintained by diffing its selection.
 // Returns whether any remains.
-bool TotalizeTopKOrders(LogicalOperator &plan);
+bool TotalizeTopKOrders(ClientContext &context, Binder &binder, LogicalOperator &plan);
+// An older stored selection may lack tie-breakers for SQL-equal, observably distinct values.
+bool HasObservableTopKOrder(ClientContext &context, Binder &binder, LogicalOperator &plan);
 /// Collect rewrite requirements while preparing CTEs, then inline eligible CTEs.
 PlanRewriteNeeds InlineCtesIfPresent(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan);
 // Qualify an auxiliary-state source by the catalog and schema the view bound it to.
@@ -182,6 +185,18 @@ bool BuildWindowGroupScopeLineage(const CreateMVPlanFacts &facts, const vector<s
 bool BuildLinearWindowPartitionLineageOps(const CreateMVPlanFacts &facts, const vector<string> &partition_columns,
                                           const vector<string> &output_names,
                                           RefreshMetadata::WindowPartitionLineage &lineage);
+/// Whether a stored TOP_N/LIMIT reads a window or supplies its input.
+bool WindowNeedsTopKScope(const LogicalOperator &root);
+/// The window at the bottom of the view's output spine (projections, filters, orders), or nullptr.
+LogicalWindow *OutputPathWindow(LogicalOperator &root, OutputSpine *spine = nullptr);
+/// Output `output_index` of root as an expression over that window's input; nullptr when it reads a window result.
+unique_ptr<Expression> ExpressOutputOverWindowInput(LogicalOperator &root, idx_t output_index);
+/// For a window over a nested top-k whose outputs identify no partition, expose the partition keys every window
+/// expression shares as hidden WINDOW_KEY_PREFIX outputs.
+void InjectHiddenWindowPartitionKeys(LogicalOperator &root);
+/// The (visible or hidden key) outputs identifying the partition of a window over a nested top-k whose input
+/// propagates exact row deltas; empty when no partition can be scoped.
+vector<string> TopKWindowPartitionColumns(LogicalOperator &root, const vector<string> &output_names);
 bool BuildProjectionKeyLineage(const CreateMVPlanFacts &facts, const vector<string> &output_names,
                                RefreshMetadata::ProjectionKeyLineage &out);
 /// A same-named source/output key for a single-source, key-local plan; empty if

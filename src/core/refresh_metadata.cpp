@@ -2752,6 +2752,7 @@ bool RefreshMetadata::GetWindowPartitionLineage(const string &view_name, WindowP
 		out.coalesce_columns.clear();
 	}
 	MetadataJson::ExtractJsonString(json, "coalesce_preserved_source", out.coalesce_preserved_source);
+	MetadataJson::Reader(json).Bool("input_delta_proven", out.input_delta_proven, MetadataJson::Presence::OPTIONAL);
 	bool complete;
 	auto objects = MetadataJson::ExtractJsonObjectsFromArray(json, "ops", complete);
 	if (!complete) {
@@ -2772,6 +2773,7 @@ string RefreshMetadata::WindowPartitionLineageToJson(const WindowPartitionLineag
 	MetadataJson::Writer writer;
 	writer.Tag("k", "window_partition");
 	writer.Objects("ops", WriteEach(lineage.ops));
+	writer.Bool("input_delta_proven", lineage.input_delta_proven, MetadataJson::Presence::OMIT_EMPTY);
 	if (lineage.proven_columns) {
 		writer.Arr("proven_columns", *lineage.proven_columns);
 	}

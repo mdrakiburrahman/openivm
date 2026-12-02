@@ -1445,6 +1445,41 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.dialect = active_facts.target_dialect;
 		return options;
 	};
+	// Plan ComputeDelta(<view>[, mode]); the rewrite rule compiles the delta plan while it is optimized.
+	auto plan_compute_delta = [&](const string &mode) {
+		string compute_delta = "select * from ComputeDelta('" + SqlUtils::EscapeValue(internal_catalog_name) + "','" +
+		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
+		                       "'" + (mode.empty() ? string() : ",'" + mode + "'") + ");";
+		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
+		auto p = Parser::GetBuiltinParser();
+		p.ParseQuery(compute_delta);
+		con.BeginTransaction();
+		Planner planner(planning_context);
+		planner.CreatePlan(std::move(p.statements[0]));
+		// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
+		// delta plan data-independent (the rewrite rule fires within this Optimize()).
+		ScopedDisabledOptimizers disabled_optimizers(planning_context,
+		                                             string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
+		                                                 FinalPlanDisabledOptimizers(planning_context, cross_system));
+		Optimizer optimizer(*planner.binder, planning_context);
+		auto plan = optimizer.Optimize(std::move(planner.plan));
+		con.Rollback();
+		return plan;
+	};
+	// A window over a nested top-k: SELECT the partition keys of the rows its input gained or lost, or "" if none.
+	auto render_window_partition_keys = [&]() {
+		auto plan = plan_compute_delta(openivm::COMPUTE_DELTA_WINDOW_PARTITION_KEYS);
+		if (IsEmptyDeltaPlan(plan.get())) {
+			return string();
+		}
+		SqlDialect dialect = active_facts.target_dialect;
+		auto ast =
+		    LogicalPlanToAst(planning_context, plan, dialect,
+		                     dialect == SqlDialect::DUCKDB ? SnapshotResolver() : view_time_travel_pins.Resolver(),
+		                     CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+		return SqlUtils::StripTrailingSemicolon(
+		    AstToCteList(*ast, dialect)->ToQuery(false, PartitionOutputColumns(group_cols)));
+	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
 	auto dispatch_start = profile_now();
 	switch (dispatch_refresh_type) {
@@ -1706,7 +1741,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    !cross_system && !active_facts.compile_only && active_facts.target_dialect == SqlDialect::DUCKDB
 		        ? views_metadata_table
 		        : string(),
-		    row_identity);
+		    row_identity, render_window_partition_keys);
 		break;
 	}
 	case RefreshType::COUNT_DISTINCT_INCREMENTAL: {
@@ -2133,30 +2168,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 		}
 	} else {
-		string compute_delta = "select * from ComputeDelta('" + SqlUtils::EscapeValue(internal_catalog_name) + "','" +
-		                       SqlUtils::EscapeValue(internal_schema_name) + "','" + SqlUtils::EscapeValue(view_name) +
-		                       "');";
-		OPENIVM_DEBUG_PRINT("[UPSERT] Planning ComputeDelta query: %s\n", compute_delta.c_str());
 		auto compute_delta_plan_start = profile_now();
-		auto p = Parser::GetBuiltinParser();
-		p.ParseQuery(compute_delta);
-
-		con.BeginTransaction();
+		auto plan = plan_compute_delta("");
 		auto &con_ctx = planning_context;
-		OPENIVM_DEBUG_PRINT("[UPSERT] Creating planner...\n");
-		Planner planner(con_ctx);
-		OPENIVM_DEBUG_PRINT("[UPSERT] CreatePlan...\n");
-		planner.CreatePlan(std::move(p.statements[0]));
-		auto plan = std::move(planner.plan);
-		OPENIVM_DEBUG_PRINT("[UPSERT] Plan created. Running optimizer...\n");
-		// deliminator: overflow guard on the deep generated SQL. Template set: keep the serialized
-		// delta plan data-independent (the rewrite rule fires within this Optimize()).
-		ScopedDisabledOptimizers disabled_optimizers(con_ctx, string(openivm::REFRESH_DISABLED_OPTIMIZERS) + "," +
-		                                                          FinalPlanDisabledOptimizers(con_ctx, cross_system));
-		Optimizer optimizer(*planner.binder, con_ctx);
-		plan = optimizer.Optimize(std::move(plan)); // this transforms the plan into an incremental plan
-		OPENIVM_DEBUG_PRINT("[UPSERT] Optimizer done.\n");
-		con.Rollback();
 		add_profile_step("generate_refresh_sql.compute_delta_plan", compute_delta_plan_start);
 		string raw_refresh_sql;
 		// The delta rows are written by position; name the internal delta table and its columns.
@@ -2424,13 +2438,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					}
 				}
 			}
-			for (auto &column : scope_columns) {
-				if (std::find(publication_columns.begin(), publication_columns.end(), column) ==
-				    publication_columns.end()) {
-					scope_columns.clear();
-					break;
-				}
-			}
 		}
 		// Append-only maintenance does not imply append-only visible output for
 		// ORDER BY/LIMIT. Keep the signed visible diff for those global wrappers.
@@ -2439,6 +2446,13 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		if (!retained_publication_scope.rows.empty()) {
 			scope_columns = retained_publication_scope.columns;
+		}
+		if (std::any_of(scope_columns.begin(), scope_columns.end(), [&](const string &column) {
+			    return std::find(publication_columns.begin(), publication_columns.end(), column) ==
+			           publication_columns.end();
+		    })) {
+			// A maintenance-only partition key is absent from both sides of the visible diff.
+			scope_columns.clear();
 		}
 		// Reuse exact row changes where the published output is a row projection.
 		// The existing compiler preserves NULLs and duplicate multiplicities.
