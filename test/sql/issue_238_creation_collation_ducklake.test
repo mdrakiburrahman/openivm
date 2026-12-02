@@ -380,3 +380,94 @@ FROM openivm_views WHERE view_sql_name = 'native_legacy_cw';
 true	true	true
 
 endloop
+
+# Legacy metadata keys were raw view names. Recover the partition metadata
+# for one view without changing its accent-equivalent sibling.
+statement ok
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE dl.legacy_window_source(id INT, k INT, g VARCHAR);
+INSERT INTO dl.legacy_window_source VALUES (1,1,'Cafe'), (2,1,'Café'), (3,2,'X');
+SET default_collation = 'noaccent';
+CREATE MATERIALIZED VIEW legacy_window_donor_g AS
+SELECT id, k, g, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM dl.legacy_window_source;
+SET default_collation = 'nocase';
+CREATE MATERIALIZED VIEW legacy_window_donor_k AS
+SELECT id, k, g, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM dl.legacy_window_source;
+SET default_collation = '';
+CREATE TABLE openivm_data_legacy_window_cafe AS SELECT * FROM legacy_window_donor_g;
+CREATE TABLE "openivm_data_legacy_window_café" AS SELECT * FROM legacy_window_donor_k;
+CREATE VIEW legacy_window_cafe AS SELECT * FROM openivm_data_legacy_window_cafe;
+CREATE VIEW "legacy_window_café" AS SELECT * FROM "openivm_data_legacy_window_café";
+CREATE TABLE openivm_delta_legacy_window_cafe(id INT, k INT, g VARCHAR, rn BIGINT, openivm_multiplicity INTEGER,
+                                             openivm_timestamp TIMESTAMP DEFAULT (make_timestamp(epoch_us(now()))));
+CREATE TABLE "openivm_delta_legacy_window_café"(id INT, k INT, g VARCHAR, rn BIGINT, openivm_multiplicity INTEGER,
+                                               openivm_timestamp TIMESTAMP DEFAULT (make_timestamp(epoch_us(now()))));
+INSERT INTO openivm_views
+SELECT * REPLACE ('legacy_window_cafe' AS view_name, NULL AS view_sql_name, NULL AS published_query,
+                 NULL AS default_collation, NULL AS lineage_json,
+                 regexp_replace(group_columns, ',"requires_result_diff":"[^"]+"', '') AS group_columns)
+FROM openivm_views WHERE view_sql_name = 'legacy_window_donor_g';
+INSERT INTO openivm_views
+SELECT * REPLACE ('legacy_window_café' AS view_name, NULL AS view_sql_name, NULL AS published_query,
+                 NULL AS default_collation)
+FROM openivm_views WHERE view_sql_name = 'legacy_window_donor_k';
+INSERT INTO openivm_delta_tables
+SELECT d.* REPLACE (CASE v.view_sql_name WHEN 'legacy_window_donor_g' THEN 'legacy_window_cafe'
+                                       ELSE 'legacy_window_café' END AS view_name)
+FROM openivm_delta_tables d JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name IN ('legacy_window_donor_g', 'legacy_window_donor_k');
+CREATE TEMP TABLE legacy_window_sibling_before AS
+SELECT group_columns, lineage_json FROM openivm_views WHERE view_name = 'legacy_window_café';
+
+query II
+SELECT count(*) FILTER (WHERE type = 5), count(*) FROM openivm_views
+WHERE view_name IN ('legacy_window_cafe', 'legacy_window_café')
+   OR view_sql_name IN ('legacy_window_donor_g', 'legacy_window_donor_k');
+----
+4	4
+
+statement ok
+SET default_collation = 'noaccent';
+INSERT INTO dl.legacy_window_source VALUES (4,1,'Cafe'), (5,2,'Y'), (6,NULL,NULL);
+UPDATE dl.legacy_window_source SET g = 'Café' WHERE id = 4;
+DELETE FROM dl.legacy_window_source WHERE id IN (2,5);
+PRAGMA refresh('legacy_window_cafe');
+
+query II
+SELECT contains(v.group_columns, '"recovered":"true"'),
+       contains(v.group_columns, '"creation_collation":"noaccent"')
+FROM openivm_views v WHERE v.view_name COLLATE "binary" = 'legacy_window_cafe';
+----
+true	true
+
+query II
+SELECT hex(v.group_columns) IS NOT DISTINCT FROM hex(b.group_columns),
+       hex(v.lineage_json) IS NOT DISTINCT FROM hex(b.lineage_json)
+FROM openivm_views v, legacy_window_sibling_before b WHERE v.view_name COLLATE "binary" = 'legacy_window_café';
+----
+true	true
+
+query II
+WITH expected AS (SELECT id, k, hex(g) AS h, row_number() OVER (PARTITION BY g COLLATE "noaccent" ORDER BY id) AS rn
+                  FROM dl.legacy_window_source),
+     actual AS (SELECT id, k, hex(g) AS h, rn FROM legacy_window_cafe)
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+statement ok
+PRAGMA refresh('legacy_window_café');
+
+query II
+WITH expected AS (SELECT id, k, hex(g) AS h, row_number() OVER (PARTITION BY k ORDER BY id) AS rn
+                  FROM dl.legacy_window_source),
+     actual AS (SELECT id, k, hex(g) AS h, rn FROM "legacy_window_café")
+SELECT (SELECT count(*) FROM (FROM actual EXCEPT ALL FROM expected)),
+       (SELECT count(*) FROM (FROM expected EXCEPT ALL FROM actual));
+----
+0	0
+
+statement ok
+RESET default_collation;
+RESET openivm_cascade_refresh;

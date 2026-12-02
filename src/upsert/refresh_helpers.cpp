@@ -370,7 +370,7 @@ string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool 
 	}
 	auto last_refresh_result =
 	    con.Query("SELECT COALESCE(last_refresh_ts, last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	              " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' LIMIT 1");
+	              " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name) + " LIMIT 1");
 	if (last_refresh_result->HasError() || last_refresh_result->RowCount() == 0) {
 		return "";
 	}
@@ -885,10 +885,10 @@ string SnapshotDeltaWatermarkSQL(const string &delta_table_sql) {
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
                            const vector<LogicalType> &upsert_types, bool cross_system, bool caller_transaction,
-                           const string &attached_catalog, const string &attached_schema, const string &catalog_prefix,
-                           const string &metadata_prefix, string *out_post_meta, vector<string> *deferred_cleanup,
-                           const vector<string> &delta_metadata_tables, const string &data_catalog,
-                           const string &shared_data_table) {
+                           SqlDialect dialect, const string &attached_catalog, const string &attached_schema,
+                           const string &catalog_prefix, const string &metadata_prefix, string *out_post_meta,
+                           vector<string> *deferred_cleanup, const vector<string> &delta_metadata_tables,
+                           const string &data_catalog, const string &shared_data_table) {
 	// Indexed keys cannot be deleted and reinserted in the same on-disk transaction.
 	// Non-indexable group keys use the ordinary DELETE/INSERT full-refresh form.
 	string query =
@@ -900,10 +900,11 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 	    "\n";
 	auto delta_metadata_table = metadata_prefix + SqlUtils::QuoteIdentifier(openivm::DELTA_TABLES_TABLE);
 	const auto update_prefix = "UPDATE " + delta_metadata_table + " SET last_update = ";
-	const auto view_scope = " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'";
+	const bool duckdb = dialect == SqlDialect::DUCKDB;
 	string update_ts_sql;
 	if (!caller_transaction) {
-		update_ts_sql = update_prefix + openivm::UTC_NOW_SQL + view_scope + ";\n";
+		update_ts_sql = update_prefix + openivm::UTC_NOW_SQL + " WHERE " +
+		                RefreshMetadata::ViewKeyPredicate(view_name, "view_name", duckdb) + ";\n";
 	}
 
 	string delta_cleanup;
@@ -913,8 +914,8 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 		}
 		string resolved = metadata.ResolveDeltaQualifiedName(view_name, dt, attached_catalog, attached_schema);
 		if (caller_transaction) {
-			update_ts_sql += update_prefix + SnapshotDeltaWatermarkSQL(resolved) + view_scope +
-			                 " AND table_name = " + Value(dt).ToSQLString() + ";\n";
+			update_ts_sql += update_prefix + SnapshotDeltaWatermarkSQL(resolved) + " WHERE " +
+			                 RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, duckdb) + ";\n";
 		}
 		// Consumers are keyed by the source; the physical delta may sit in an internal schema.
 		auto source = metadata.GetSourceLocation(view_name, dt, attached_catalog, attached_schema);

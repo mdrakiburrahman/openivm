@@ -51,6 +51,7 @@
 #include "duckdb/optimizer/remove_unused_columns.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -567,14 +568,127 @@ static unique_ptr<Expression> BindTopKOrderIdentity(ClientContext &context, Bind
 	return BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR);
 }
 
-using TopKCTEDefinitions = unordered_map<TableIndex, const LogicalOperator *>;
+using TopKCTEDefinitions = unordered_map<TableIndex, LogicalOperator *>;
+
+static BoundColumnRefExpression *GetLocalIdentityRef(Expression &expr);
+
+static bool HasPrimaryKeyOrder(LogicalOperator &input, const column_binding_set_t &keys,
+                               const TopKCTEDefinitions &ctes) {
+	if (input.type == LogicalOperatorType::LOGICAL_FILTER || input.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+		return HasPrimaryKeyOrder(*input.children[0], keys, ctes);
+	}
+	if (input.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = input.Cast<LogicalProjection>();
+		column_binding_set_t forwarded;
+		for (auto &key : keys) {
+			if (key.table_index != projection.table_index || key.column_index >= projection.expressions.size()) {
+				continue;
+			}
+			if (auto *ref = GetLocalIdentityRef(*projection.expressions[key.column_index])) {
+				forwarded.insert(ref->Binding());
+			}
+		}
+		return !forwarded.empty() && HasPrimaryKeyOrder(*input.children[0], forwarded, ctes);
+	}
+	if (input.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		auto &ref = input.Cast<LogicalCTERef>();
+		auto definition = ctes.find(ref.cte_index);
+		if (ref.is_recurring || definition == ctes.end()) {
+			return false;
+		}
+		auto bindings = definition->second->GetColumnBindings();
+		column_binding_set_t forwarded;
+		for (auto &key : keys) {
+			if (key.table_index == ref.table_index && key.column_index < bindings.size()) {
+				forwarded.insert(bindings[key.column_index]);
+			}
+		}
+		return !forwarded.empty() && HasPrimaryKeyOrder(*definition->second, forwarded, ctes);
+	}
+	if (input.type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = input.Cast<LogicalGet>();
+	auto table = get.GetTable();
+	if (!table || !table->IsDuckTable() || !get.children.empty()) {
+		return false;
+	}
+	unordered_set<idx_t> columns;
+	auto &ids = get.GetColumnIds();
+	for (auto &key : keys) {
+		if (key.table_index == get.table_index && key.column_index < ids.size() &&
+		    !ids[key.column_index].IsVirtualColumn() && !ids[key.column_index].HasChildren()) {
+			columns.insert(ids[key.column_index].GetPrimaryIndex());
+		}
+	}
+	for (auto &constraint : table->GetConstraints()) {
+		if (constraint->type != ConstraintType::UNIQUE || !constraint->Cast<UniqueConstraint>().IsPrimaryKey()) {
+			continue;
+		}
+		auto primary_key = constraint->Cast<UniqueConstraint>().GetLogicalIndexes(table->GetColumns());
+		return std::all_of(primary_key.begin(), primary_key.end(),
+		                   [&](LogicalIndex index) { return columns.count(index.index) > 0; });
+	}
+	return false;
+}
+
+static bool WindowOrderDistinguishesRows(LogicalOperator &input, const BoundWindowExpression &window,
+                                         const string &collation, const TopKCTEDefinitions &ctes) {
+	if (!window.ArgOrders().empty()) {
+		return false;
+	}
+	column_binding_set_t keys;
+	auto add_key = [&](Expression &expression) {
+		auto *ref = GetLocalIdentityRef(expression);
+		auto &type = expression.GetReturnType();
+		if (ref && !SqlUtils::EqualityCanHideValueIdentity(type) &&
+		    !SqlUtils::ContainsCollatedString(type, collation)) {
+			keys.insert(ref->Binding());
+		}
+	};
+	for (auto &partition : window.Partitions()) {
+		add_key(*partition);
+	}
+	for (auto &order : window.OrderBy()) {
+		add_key(*order.expression);
+	}
+	auto bindings = input.GetColumnBindings();
+	// Ties between identical rows are harmless. A primary key also distinguishes peers
+	// when it survives a row-preserving input path.
+	return std::all_of(bindings.begin(), bindings.end(), [&](const ColumnBinding &key) { return keys.count(key); }) ||
+	       (!keys.empty() && HasPrimaryKeyOrder(input, keys, ctes));
+}
+
+static bool WindowUsesPeerOrder(const BoundWindowExpression &window) {
+	switch (window.GetExpressionType()) {
+	case ExpressionType::WINDOW_ROW_NUMBER:
+	case ExpressionType::WINDOW_NTILE:
+	case ExpressionType::WINDOW_FIRST_VALUE:
+	case ExpressionType::WINDOW_LAST_VALUE:
+	case ExpressionType::WINDOW_NTH_VALUE:
+	case ExpressionType::WINDOW_LEAD:
+	case ExpressionType::WINDOW_LAG:
+		return true;
+	case ExpressionType::WINDOW_AGGREGATE: {
+		auto row_boundary = [](WindowBoundary boundary) {
+			return boundary == WindowBoundary::CURRENT_ROW_ROWS || boundary == WindowBoundary::EXPR_PRECEDING_ROWS ||
+			       boundary == WindowBoundary::EXPR_FOLLOWING_ROWS;
+		};
+		return row_boundary(window.WindowStart()) || row_boundary(window.WindowEnd()) ||
+		       window.AggregateFunction()->GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT;
+	}
+	default:
+		return false;
+	}
+}
 
 // Replaying the old bag cannot recover input order before the cutoff's own ORDER BY.
 static bool TopKInputObservesRowOrder(const LogicalOperator &node, bool reject_windows,
-                                      const TopKCTEDefinitions *ctes = nullptr) {
+                                      const TopKCTEDefinitions *ctes = nullptr, const string &collation = {}) {
 	if (ctes && node.type == LogicalOperatorType::LOGICAL_CTE_REF) {
 		auto definition = ctes->find(node.Cast<LogicalCTERef>().cte_index);
-		return definition != ctes->end() && TopKInputObservesRowOrder(*definition->second, reject_windows, ctes);
+		return definition != ctes->end() &&
+		       TopKInputObservesRowOrder(*definition->second, reject_windows, ctes, collation);
 	}
 	if (node.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
 	    std::any_of(node.expressions.begin(), node.expressions.end(), [](const unique_ptr<Expression> &expression) {
@@ -589,24 +703,15 @@ static bool TopKInputObservesRowOrder(const LogicalOperator &node, bool reject_w
 		}
 		for (auto &expression : node.expressions) {
 			auto &window = expression->Cast<BoundWindowExpression>();
-			if (window.OrderBy().empty() && window.ArgOrders().empty()) {
-				switch (window.GetExpressionType()) {
-				case ExpressionType::WINDOW_ROW_NUMBER:
-				case ExpressionType::WINDOW_NTILE:
-				case ExpressionType::WINDOW_FIRST_VALUE:
-				case ExpressionType::WINDOW_LAST_VALUE:
-				case ExpressionType::WINDOW_NTH_VALUE:
-				case ExpressionType::WINDOW_LEAD:
-				case ExpressionType::WINDOW_LAG:
-					return true;
-				default:
-					break;
-				}
+			if (WindowUsesPeerOrder(window) &&
+			    (!ctes || !WindowOrderDistinguishesRows(*node.children[0], window, collation, *ctes))) {
+				OPENIVM_DEBUG_PRINT("[TOPK] Window peers can change the stored cutoff result\n");
+				return true;
 			}
 		}
 	}
 	return std::any_of(node.children.begin(), node.children.end(), [&](const unique_ptr<LogicalOperator> &child) {
-		return TopKInputObservesRowOrder(*child, reject_windows, ctes);
+		return TopKInputObservesRowOrder(*child, reject_windows, ctes, collation);
 	});
 }
 
@@ -617,12 +722,12 @@ static bool HasObservableTopKOrder(ClientContext &context, Binder &binder, Logic
 	}
 	vector<BoundOrderByNode> *orders = nullptr;
 	if (auto *input = TopKOrderingInput(plan, orders)) {
-		if (TopKInputObservesRowOrder(*input, /*reject_windows=*/false, &ctes)) {
+		auto collation = Settings::Get<DefaultCollationSetting>(context);
+		if (TopKInputObservesRowOrder(*input, /*reject_windows=*/false, &ctes, collation)) {
 			return false;
 		}
 		input->ResolveOperatorTypes();
 		auto bindings = input->GetColumnBindings();
-		auto collation = Settings::Get<DefaultCollationSetting>(context);
 		for (idx_t i = 0; i < bindings.size(); i++) {
 			auto identity = BindTopKOrderIdentity(context, binder, input->types[i], bindings[i], collation);
 			if (identity && std::none_of(orders->begin(), orders->end(),

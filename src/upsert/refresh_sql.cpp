@@ -1127,12 +1127,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 		}
 		read_upsert_columns();
-		auto query =
-		    aux_rebuild + BuildRecomputeQuery(metadata, view_name, source_sql, ducklake_checkpoints, upsert_columns,
-		                                      upsert_types, cross_system, caller_transaction, attached_db_catalog_name,
-		                                      attached_db_schema_name, internal_catalog_prefix, metadata_prefix,
-		                                      out_post_meta, deferred_cleanup, delta_metadata_tables,
-		                                      cleanup_data_catalog, shared_storage ? data_table : string());
+		auto query = aux_rebuild +
+		             BuildRecomputeQuery(metadata, view_name, source_sql, ducklake_checkpoints, upsert_columns,
+		                                 upsert_types, cross_system, caller_transaction, active_facts.target_dialect,
+		                                 attached_db_catalog_name, attached_db_schema_name, internal_catalog_prefix,
+		                                 metadata_prefix, out_post_meta, deferred_cleanup, delta_metadata_tables,
+		                                 cleanup_data_catalog, shared_storage ? data_table : string());
 		if (cross_system && out_pre_meta && out_post_meta) {
 			*out_pre_meta = in_progress_sql(true);
 			*out_post_meta += in_progress_sql(false);
@@ -1446,8 +1446,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (!active_facts.compile_only && view_record && view_record->view.count("derived_aggregate_outputs_json")) {
 			scalar_outputs_metadata_sql =
 			    "UPDATE " + views_metadata_table + " SET derived_aggregate_outputs_json = " +
-			    Value(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info)).ToSQLString() +
-			    " WHERE view_name = " + Value(view_name).ToSQLString() + ";\n";
+			    Value(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info)).ToSQLString() + " WHERE " +
+			    RefreshMetadata::ViewKeyPredicate(view_name, "view_name",
+			                                      active_facts.target_dialect == SqlDialect::DUCKDB) +
+			    ";\n";
 		}
 	}
 	DerivedAggregateOutputRenderer render_derived_output;

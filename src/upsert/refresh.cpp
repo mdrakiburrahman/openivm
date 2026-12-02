@@ -204,7 +204,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	if (split_protocol) {
 		auto state = probe_con.Query(
 		    "SELECT refresh_in_progress" + string(lease.Active() ? ", COALESCE(refresh_epoch, 0)" : "") + " FROM " +
-		    metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE view_name = " + Value(vn).ToSQLString());
+		    metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE " + RefreshMetadata::ViewKeyPredicate(vn));
 		if (state->HasError() || state->RowCount() != 1) {
 			throw CatalogException("Could not read refresh state of '%s': %s", display_name,
 			                       state->HasError() ? state->GetError() : string("view is not registered"));
@@ -712,8 +712,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		if (cross_system && IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
 			lease.Require(display_name);
 			auto publication_start = std::chrono::steady_clock::now();
-			auto publication = probe_con.Query("SELECT published_query FROM openivm_views WHERE view_name='" +
-			                                   SqlUtils::EscapeValue(vn) + "'");
+			auto publication = probe_con.Query("SELECT published_query FROM openivm_views WHERE " +
+			                                   RefreshMetadata::ViewKeyPredicate(vn));
 			if (publication->HasError() || publication->RowCount() != 1 ||
 			    publication->Collection().GetValue(0, 0).IsNull()) {
 				throw CatalogException("Could not read snapshot publication query for '%s'", vn);
@@ -760,8 +760,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				// A client whose lease expired mid-refresh bumps the epoch after its late data
 				// commit; then this commit must not clear the interruption marker.
 				meta_post_sql += "SELECT CASE WHEN (SELECT COALESCE(refresh_epoch, 0) FROM " +
-				                 metadata_location.Table(openivm::VIEWS_TABLE) +
-				                 " WHERE view_name = " + Value(vn).ToSQLString() + ") = " + to_string(refresh_epoch) +
+				                 metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
+				                 RefreshMetadata::ViewKeyPredicate(vn) + ") = " + to_string(refresh_epoch) +
 				                 " THEN NULL ELSE error('Another OpenIVM client overran its refresh lease for this "
 				                 "view; the next refresh recomputes it') END AS openivm_epoch_check;\n";
 			}
@@ -781,8 +781,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 						auto poisoned = poison_con.Query(
 						    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
 						    " SET refresh_in_progress = true, refresh_epoch = COALESCE(refresh_epoch, 0) + 1 "
-						    "WHERE view_name = " +
-						    Value(vn).ToSQLString());
+						    "WHERE " +
+						    RefreshMetadata::ViewKeyPredicate(vn));
 						if (poisoned->HasError()) {
 							poison_error = poisoned->GetError();
 						}
@@ -870,7 +870,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			// Under a lease the fence refuses this after a takeover, keeping the new
 			// owner's marker.
 			string retraction = "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-			                    " SET refresh_in_progress = false WHERE view_name = " + Value(vn).ToSQLString();
+			                    " SET refresh_in_progress = false WHERE " + RefreshMetadata::ViewKeyPredicate(vn);
 			if (lease.Active()) {
 				// A client that overran its lease marks the view and bumps the epoch after its
 				// late data commit, possibly while this client holds the lease. That marker must
@@ -1005,8 +1005,8 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 
 // Custom SQL to run before/after/instead of IVM; both outputs stay empty without a hook.
 static void ReadRefreshHook(Connection &con, const string &view_name, string &hook_sql, string &hook_mode) {
-	auto rows = con.Query("SELECT hook_sql, mode FROM openivm_refresh_hooks WHERE view_name = '" +
-	                      SqlUtils::EscapeValue(view_name) + "'");
+	auto rows = con.Query("SELECT hook_sql, mode FROM openivm_refresh_hooks WHERE " +
+	                      RefreshMetadata::ViewKeyPredicate(view_name));
 	if (!rows->HasError() && rows->RowCount() > 0) {
 		hook_sql = rows->Collection().GetValue(0, 0).ToString();
 		hook_mode = StringUtil::Lower(rows->Collection().GetValue(1, 0).ToString());
@@ -1112,10 +1112,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	bool staged_after_hook = hook_mode == "after" && has_refresh_hook &&
 	                         (cross_system || AfterHookNeedsStaging(con, hook_sql, view_catalog_name));
 	if (hook_mode == "after" && has_refresh_hook) {
-		auto pending = SqlUtils::QueryOrThrow(con,
-		                                      "SELECT pending_after_hook FROM openivm_views WHERE view_name = '" +
-		                                          SqlUtils::EscapeValue(view_name) + "'",
-		                                      "Cannot read pending after-hook for '%s': %s", display_name());
+		auto pending = SqlUtils::QueryOrThrow(
+		    con, "SELECT pending_after_hook FROM openivm_views WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
+		    "Cannot read pending after-hook for '%s': %s", display_name());
 		pending_after_hook = pending->RowCount() && !pending->Collection().GetValue(0, 0).IsNull() &&
 		                     pending->Collection().GetValue(0, 0).GetValue<bool>();
 		// A repaired hook can change its target catalog while a committed
@@ -1127,7 +1126,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	auto mark_after_hook = [&](bool pending) {
 		SqlUtils::QueryOrThrow(con,
 		                       "UPDATE openivm_views SET pending_after_hook = " + string(pending ? "true" : "false") +
-		                           " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'",
+		                           " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
 		                       "Cannot record after-hook state for '%s': %s", display_name());
 	};
 

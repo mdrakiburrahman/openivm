@@ -1029,8 +1029,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 					    BuildRefreshLineageJson({RefreshMetadata::WindowPartitionLineageToJson(rebound->lineage)});
 					recovered_metadata_sql = "UPDATE " + views_metadata_table +
 					                         " SET group_columns = " + Value(columns).ToSQLString() +
-					                         ", lineage_json = " + Value(lineage).ToSQLString() +
-					                         " WHERE view_name = " + Value(view_name).ToSQLString() + ";\n";
+					                         ", lineage_json = " + Value(lineage).ToSQLString() + " WHERE " +
+					                         RefreshMetadata::ViewKeyPredicate(view_name) + ";\n";
 					OPENIVM_DEBUG_PRINT("[UPSERT] Storing recovered window metadata for '%s'\n", view_name.c_str());
 				}
 			}

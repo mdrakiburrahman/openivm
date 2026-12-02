@@ -6,6 +6,7 @@
 #include "delta/operators/join.hpp"
 #include "upsert/refresh_index_regen.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -214,8 +215,7 @@ static unique_ptr<LogicalOperator> WeightSelection(Binder &binder, unique_ptr<Lo
 // ΔTopK(R) = TopK(R_new) - TopK(R_old) as a signed relation. R_new reads the current base tables. R_old evaluates
 // the same subtree over each base table's pre-delta state, so it is exact whatever the input computes (an
 // aggregate's delta, for one, is not a row delta of its output). CREATE appends every input column to the ORDER BY
-// as a tie-breaker, so both selections pick the same tuples among ties. The consolidated difference holds only the
-// rows that entered or left the selection.
+// as a tie-breaker, so both selections pick the same tuples among ties.
 static DeltaPlanFragment CompileTopKDiff(DeltaOperatorInput input) {
 	ClientContext &context = input.context.input.context;
 	Binder &binder = input.context.input.optimizer.binder;
@@ -237,9 +237,17 @@ static DeltaPlanFragment CompileTopKDiff(DeltaOperatorInput input) {
 	terms.push_back(WeightSelection(binder, renumber_and_rebind_subtree(input.plan->Copy(context), binder).op, 1));
 	terms.push_back(WeightSelection(binder, std::move(old_selection), -1));
 	types.push_back(input.mul_type);
-	auto difference = AssembleJoinUnionAll(terms, types, binder);
-	auto mul = difference->GetColumnBindings().back();
-	auto result = CompactDeltaNode(context, binder, std::move(difference), binder.GenerateTableIndex(), mul).op;
+	auto result = AssembleJoinUnionAll(terms, types, binder);
+	// Spark grouping can normalize signed zeros inside the payload before an enclosing operator reads it.
+	bool preserve_payload =
+	    openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::SPARK &&
+	    std::any_of(types.begin(), types.end(), [](const LogicalType &type) {
+		    return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
+	    });
+	if (!preserve_payload) {
+		auto mul = result->GetColumnBindings().back();
+		result = CompactDeltaNode(context, binder, std::move(result), binder.GenerateTableIndex(), mul).op;
+	}
 
 	auto mul_binding =
 	    ReplaceJoinOutputBindings(*input.root, *input.plan, original_bindings, result->GetColumnBindings());

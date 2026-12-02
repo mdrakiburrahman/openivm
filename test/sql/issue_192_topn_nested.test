@@ -1416,6 +1416,95 @@ WHERE operation = 'refresh'
 ----
 true
 
+# The window's own order must distinguish peers before replaying the old cutoff.
+statement ok
+CREATE TABLE topk_window_peer_src(g INT, score INT, id INT PRIMARY KEY);
+INSERT INTO topk_window_peer_src VALUES (1, 100, 1), (2, 100, 2);
+CREATE VIEW topk_window_peer_list_expected AS
+SELECT readings FROM (
+    SELECT list(g) OVER (ORDER BY score) AS readings, score
+    FROM topk_window_peer_src ORDER BY score LIMIT 1
+) q WHERE readings IS NOT NULL;
+CREATE VIEW topk_window_peer_running_expected AS
+SELECT readings FROM (
+    SELECT sum(g) OVER (ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS readings, g
+    FROM topk_window_peer_src ORDER BY g LIMIT 1
+) q WHERE readings IS NOT NULL;
+
+foreach mode list running
+
+statement ok
+CREATE MATERIALIZED VIEW topk_window_peer_{mode}_mv AS SELECT * FROM topk_window_peer_{mode}_expected;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'topk_window_peer_{mode}_mv';
+----
+2
+
+endloop
+
+foreach order_key score id
+
+statement ok
+CREATE VIEW topk_window_peer_{order_key}_expected AS
+SELECT g FROM (
+    SELECT g, row_number() OVER (ORDER BY {order_key}) AS rn
+    FROM topk_window_peer_src ORDER BY rn LIMIT 1
+) q WHERE g IS NOT NULL;
+CREATE MATERIALIZED VIEW topk_window_peer_{order_key}_mv AS SELECT * FROM topk_window_peer_{order_key}_expected;
+
+query II
+SELECT type, (SELECT g FROM topk_window_peer_{order_key}_mv)
+FROM openivm_views WHERE view_sql_name = 'topk_window_peer_{order_key}_mv';
+----
+2	1
+
+endloop
+
+statement ok
+DELETE FROM topk_window_peer_src WHERE id = 1;
+INSERT INTO topk_window_peer_src VALUES (21, 120, 21), (NULL, 120, 22);
+UPDATE topk_window_peer_src SET g = 22 WHERE id = 21;
+DELETE FROM topk_window_peer_src WHERE id = 21;
+
+foreach order_key score id
+
+statement ok
+PRAGMA refresh('topk_window_peer_{order_key}_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_window_peer_{order_key}_mv EXCEPT ALL FROM topk_window_peer_{order_key}_expected)),
+       (SELECT count(*) FROM (FROM topk_window_peer_{order_key}_expected EXCEPT ALL FROM topk_window_peer_{order_key}_mv));
+----
+0	0
+
+query I
+SELECT CASE WHEN '{order_key}' = 'id'
+           THEN bool_or(contains(sql, 'openivm_delta_topk_window_peer_src') AND contains(sql, 'UNION ALL'))
+           ELSE bool_or(contains(sql, 'topk_window_peer_src') AND contains(sql, 'openivm_data_')
+                        AND contains(sql, 'UNION ALL') AND NOT contains(sql, 'openivm_delta_topk_window_peer_src'))
+       END
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_window_peer_{order_key}_mv');
+----
+true
+
+endloop
+
+foreach mode list running
+
+statement ok
+PRAGMA refresh('topk_window_peer_{mode}_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM topk_window_peer_{mode}_mv EXCEPT ALL FROM topk_window_peer_{mode}_expected)),
+       (SELECT count(*) FROM (FROM topk_window_peer_{mode}_expected EXCEPT ALL FROM topk_window_peer_{mode}_mv));
+----
+0	0
+
+endloop
+
 # ARG_MAX may choose a different tied row after reconstruction. Recheck a
 # persisted proof from before the pre-cutoff order check was added.
 statement ok
