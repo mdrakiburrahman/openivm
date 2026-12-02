@@ -2,6 +2,12 @@
 
 > Linearity: **LINEAR** (UNION ALL is Z-set addition). ([what does this mean?](../internals/linearity.md))
 
+During compile-only refresh, an arm made up of scans, filters, projections, and
+`UNION ALL` can be omitted from the compiled delta when the caller's
+`delta_shape` facts prove that every source in that arm is `UNCHANGED` for this
+refresh. Missing or conflicting facts do not justify pruning. Set
+`openivm_skip_empty_deltas = false` to compile every arm.
+
 ## Example
 
 ```sql

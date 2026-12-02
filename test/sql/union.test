@@ -884,3 +884,39 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+statement ok
+CREATE TABLE union_facts_stable (item INT);
+
+statement ok
+CREATE TABLE union_facts_live (different_name INT);
+
+statement ok
+CREATE MATERIALIZED VIEW union_facts_mv AS
+    SELECT item + 1 AS result FROM (
+        SELECT item FROM union_facts_stable WHERE item > 0
+        UNION ALL
+        SELECT different_name FROM union_facts_live
+    );
+
+query TII rowsort
+WITH programs(name, sql) AS (
+    SELECT 'absent', sql FROM openivm_compile_with_facts('union_facts_mv',
+        '{"target_dialect":"duckdb","compile_only":true}')
+    UNION ALL
+    SELECT 'conflict', sql FROM openivm_compile_with_facts('union_facts_mv',
+        '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"union_facts_stable":"UNCHANGED","main.union_facts_stable":"GENERAL"}}')
+    UNION ALL
+    SELECT 'unchanged', sql FROM openivm_compile_with_facts('union_facts_mv',
+        '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"main.union_facts_stable":"UNCHANGED"}}')
+)
+SELECT name,
+       bool_or(contains(lower(sql), 'openivm_delta_union_facts_stable')),
+       bool_or(contains(lower(sql), 'openivm_delta_union_facts_live'))
+FROM programs
+WHERE contains(lower(sql), 'insert into') AND contains(lower(sql), 'openivm_delta_union_facts_mv')
+GROUP BY name;
+----
+absent	true	true
+conflict	true	true
+unchanged	false	true
