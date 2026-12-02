@@ -251,8 +251,8 @@ SELECT count(*) FROM (
 ----
 0
 
-# TPC-DI-shaped LEFT query: DuckDB 2.0 optimizes its outer join as RIGHT.
-# The compiler must still choose the reduced-term program.
+# This TPC-DI-shaped query reaches the compiler as RIGHT on DuckDB 2.0.0
+# and LEFT on DuckDB 2.0.1. Both must choose the reduced-term program.
 statement ok
 CREATE SCHEMA silver;
 
@@ -317,7 +317,7 @@ query III
 SELECT max(length(sql)) < (SELECT bytes FROM market_full_compile),
        max((length(sql)-length(replace(sql, 'UNION ALL', '')))/9) <
            (SELECT unions FROM market_full_compile),
-       bool_or(sql LIKE '%RIGHT JOIN%')
+       bool_or(sql LIKE CASE WHEN version() = 'v2.0.0' THEN '%RIGHT JOIN%' ELSE '%LEFT JOIN%' END)
 FROM openivm_compile_with_facts(
     'market_history',
     '{"target_dialect":"spark","compile_only":true,

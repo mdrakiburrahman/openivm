@@ -1827,8 +1827,8 @@ SELECT count(*) FROM (
 ----
 0
 
-# DuckDB 2 rejects ambiguous updates. The failed statement must roll back
-# source writes and capture, leaving the existing MV valid.
+# DuckDB 2.0.0 rejects ambiguous updates. DuckDB 2.0.1 chooses a matching row.
+# In either case, capture must reflect exactly the committed source writes.
 statement ok
 CREATE TABLE merge_duplicate_src (id INTEGER PRIMARY KEY, v INTEGER);
 
@@ -1843,6 +1843,13 @@ CREATE TABLE merge_duplicate_changes AS
 SELECT i AS id, x AS v
 FROM range(2500) r(i), (VALUES (1), (2)) values_table(x);
 
+statement ok
+SET VARIABLE duplicate_merge_behavior =
+  CASE WHEN version() = 'v2.0.0' THEN ['reject'] ELSE ['allow'] END;
+
+foreach behavior <variable:duplicate_merge_behavior>
+
+onlyif behavior=reject
 statement error
 MERGE INTO merge_duplicate_src
 USING merge_duplicate_changes
@@ -1851,15 +1858,28 @@ WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
 ----
 MERGE INTO command cannot affect the same target row more than once.
 
-query I
-SELECT count(*) FROM merge_duplicate_src WHERE v <> 0;
-----
-0
+onlyif behavior=allow
+statement ok
+MERGE INTO merge_duplicate_src
+USING merge_duplicate_changes
+ON merge_duplicate_src.id = merge_duplicate_changes.id
+WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
+
+endloop
 
 query I
-SELECT count(*) FROM openivm_delta_merge_duplicate_src;
+SELECT count(*) = 2500
+   AND count(*) FILTER (WHERE v = 0) = CASE WHEN version() = 'v2.0.0' THEN 2500 ELSE 0 END
+   AND count(*) FILTER (WHERE v IN (1, 2)) = CASE WHEN version() = 'v2.0.0' THEN 0 ELSE 2500 END
+FROM merge_duplicate_src;
 ----
-0
+true
+
+query I
+SELECT count(*) = CASE WHEN version() = 'v2.0.0' THEN 0 ELSE 5000 END
+FROM openivm_delta_merge_duplicate_src;
+----
+true
 
 statement ok
 PRAGMA refresh('merge_duplicate_mv');
@@ -1966,7 +1986,7 @@ SELECT i, i % 10, i, {'a': i % 13, 'b': 'b' || (i % 5)}, 'n' || i FROM range(500
 statement ok
 CREATE TABLE scan_pre_lookup (id INTEGER, w INTEGER);
 
-# Duplicate lookup keys: UPDATE ... FROM keeps the first match for a target row.
+# Duplicate lookup keys: capture the value DuckDB actually writes for each target row.
 statement ok
 INSERT INTO scan_pre_lookup SELECT i % 40, i FROM range(80) r(i);
 

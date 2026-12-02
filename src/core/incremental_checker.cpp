@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/enums/on_entry_not_found.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -12,7 +13,9 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -238,6 +241,28 @@ static bool AnyExpression(vector<unique_ptr<Expression>> &expressions,
 	return false;
 }
 
+static bool IsFixedOffsetTimestampCast(const BoundFunctionExpression &cast) {
+	if (cast.GetReturnType() != LogicalType::TIMESTAMP_TZ || !BoundCastExpression::IsCast(cast)) {
+		return false;
+	}
+	auto &child = BoundCastExpression::Child(cast);
+	if (child.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	auto &value = child.Cast<BoundConstantExpression>().GetValue();
+	if (value.type() != LogicalType::VARCHAR || value.IsNull()) {
+		return false;
+	}
+	// DuckDB's time-zone cast is session-dependent unless the literal supplies an offset.
+	auto &literal = StringValue::Get(value);
+	timestamp_t timestamp;
+	string_t timezone;
+	bool has_offset = false;
+	return Timestamp::TryConvertTimestampTZ(literal.data(), literal.size(), timestamp, true, has_offset, timezone) ==
+	           TimestampCastResult::SUCCESS &&
+	       has_offset;
+}
+
 bool IsVolatileExpression(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -249,7 +274,11 @@ bool IsVolatileExpression(const Expression &expr) {
 	    name == "error") {
 		return false;
 	}
-	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
+	auto stability = function.GetStability();
+	if (stability == FunctionStability::CONSISTENT_WITHIN_QUERY && IsFixedOffsetTimestampCast(bound)) {
+		return false;
+	}
+	return stability != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
 }
 
 static bool IsNonFoldableUnnestExpression(const Expression &expr) {

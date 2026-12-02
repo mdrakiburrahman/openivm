@@ -443,6 +443,26 @@ INSERT INTO t2 VALUES (3, 300);
 statement ok
 INSERT INTO t3 VALUES (4);
 
+# A macro's fixed timestamp keeps the same instant across session time zones.
+statement ok
+SET TimeZone='America/Los_Angeles';
+
+statement ok
+PRAGMA refresh('mv_macro_default_now');
+
+query I
+WITH expected AS (SELECT x, default_now() AS observed_at FROM t3)
+SELECT count(*) FROM (
+    (SELECT * FROM mv_macro_default_now EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv_macro_default_now)
+);
+----
+0
+
+statement ok
+SET TimeZone='UTC';
+
 # LEFT JOIN MV: auto full refresh via PRAGMA refresh
 statement ok
 PRAGMA refresh('mv_left');

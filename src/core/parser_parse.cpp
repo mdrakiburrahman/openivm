@@ -164,11 +164,16 @@ void SetOpenIvmInputDialect(ClientContext &context, SetScope scope, Value &param
 ParserOverrideResult MaterializedViewParserExtension::OverrideFunction(ParserExtensionInfo *, const string &,
                                                                        ParserOptions &options) {
 	if (options.context) {
-		auto active = ClientConfig::GetConfig(*options.context).active_grammar_extensions;
+		auto &config = ClientConfig::GetConfig(*options.context);
+		auto &active = config.active_grammar_extensions;
 		if (std::find(active.begin(), active.end(), "openivm") == active.end()) {
-			active.push_back("openivm");
+			// DuckDB refreshes parser options after each statement in a batch.
+			auto with_openivm = active;
+			with_openivm.push_back("openivm");
+			options.compiled_grammar = CompiledGrammar::Create(*options.context, with_openivm);
+			active = std::move(with_openivm);
+			config.cached_grammar = options.compiled_grammar;
 		}
-		options.compiled_grammar = CompiledGrammar::Create(*options.context, active);
 	} else {
 		options.compiled_grammar = StandaloneMaterializedViewGrammar();
 	}
