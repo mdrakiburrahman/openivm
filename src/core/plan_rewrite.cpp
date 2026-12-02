@@ -56,13 +56,19 @@ static vector<unique_ptr<Expression>> OutputColumnRefs(LogicalOperator &op) {
 
 /// Replace LOGICAL_DISTINCT with LOGICAL_AGGREGATE + COUNT(*).
 /// Returns whether a DISTINCT state aggregate replaced `node` itself.
-static bool RewriteDistinct(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &node) {
+static bool RewriteDistinct(Binder &binder, unique_ptr<LogicalOperator> &node, unique_ptr<LogicalOperator> &root,
+                            bool joined_input = false) {
 	// A projection can drop DISTINCT keys or map them to duplicate output rows, so a child's count is
 	// internal state. DISTINCT ON picks winners by ORDER BY, not by full-row multiplicity.
-	if (node->type != LogicalOperatorType::LOGICAL_DISTINCT ||
+	if (joined_input || node->type != LogicalOperatorType::LOGICAL_DISTINCT ||
 	    node->Cast<LogicalDistinct>().distinct_type == DistinctType::DISTINCT_ON) {
+		// An inner join consumes the set itself. Retaining DISTINCT makes its key-only scope visible
+		// to affected-row discovery, with no usage count carried through the join.
+		const bool child_joined_input = joined_input || node->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+		                                (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		                                 node->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER);
 		for (auto &child : node->children) {
-			RewriteDistinct(context, binder, child);
+			RewriteDistinct(binder, child, root, child_joined_input);
 		}
 		return false;
 	}
@@ -73,7 +79,7 @@ static bool RewriteDistinct(ClientContext &context, Binder &binder, unique_ptr<L
 	if (ProducesAtMostOneRow(*node->children[0]) || IsRedundantDistinctOverGroupKeys(*node)) {
 		OPENIVM_DEBUG_PRINT("[PlanRewrite] Removed redundant DISTINCT over a single row or group keys\n");
 		node = std::move(node->children[0]);
-		RewriteDistinct(context, binder, node);
+		RewriteDistinct(binder, node, root);
 		return false;
 	}
 	auto &child = node->children[0];
@@ -90,8 +96,17 @@ static bool RewriteDistinct(ClientContext &context, Binder &binder, unique_ptr<L
 	aggregates.push_back(MakeCountStar(openivm::DISTINCT_COUNT_COL));
 	auto agg_node = MakeGroupedAggregate(binder, std::move(groups), std::move(aggregates), std::move(child));
 
+	// DISTINCT passed through its child's bindings. The aggregate exposes
+	// fresh group bindings, so rebind consumers without rewriting its inputs.
+	ColumnBindingReplacer replacer;
+	for (idx_t i = 0; i < agg_node->groups.size(); i++) {
+		auto binding = agg_node->groups[i]->Cast<BoundColumnRefExpression>().Binding();
+		replacer.replacement_bindings.emplace_back(binding, ColumnBinding(agg_node->group_index, ProjectionIndex(i)));
+	}
+	replacer.stop_operator = agg_node.get();
 	OPENIVM_DEBUG_PRINT("[PlanRewrite] DISTINCT → AGGREGATE + COUNT(*), %zu groups\n", agg_node->groups.size());
 	node = std::move(agg_node);
+	replacer.VisitOperator(*root);
 	return true;
 }
 
@@ -960,12 +975,13 @@ void VisitSpineAggregateInputs(const OutputSpine &spine, TableIndex aggregate_in
 	}
 }
 
-OutputSpine ViewOutputSpine(LogicalOperator *root) {
-	return FindOutputSpine(root, [](const LogicalOperator &op) {
+OutputSpine ViewOutputSpine(LogicalOperator *root, bool include_distinct) {
+	return FindOutputSpine(root, [include_distinct](const LogicalOperator &op) {
 		return op.type == LogicalOperatorType::LOGICAL_CREATE_TABLE || op.type == LogicalOperatorType::LOGICAL_FILTER ||
 		       op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
 		       op.type == LogicalOperatorType::LOGICAL_ORDER_BY || op.type == LogicalOperatorType::LOGICAL_LIMIT ||
-		       op.type == LogicalOperatorType::LOGICAL_TOP_N;
+		       op.type == LogicalOperatorType::LOGICAL_TOP_N ||
+		       (include_distinct && op.type == LogicalOperatorType::LOGICAL_DISTINCT);
 	});
 }
 
@@ -1268,6 +1284,15 @@ static bool IsPreservedKeyBinding(LogicalOperator &plan, const ColumnBinding &bi
 		auto &projection = plan.Cast<LogicalProjection>();
 		preserved =
 		    IsPreservedKeyExpression(*projection.children[0], *projection.expressions[binding.column_index], cache);
+	} else if (plan.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+	           binding.table_index == plan.Cast<LogicalAggregate>().group_index) {
+		auto &aggregate = plan.Cast<LogicalAggregate>();
+		// The counting rewrite for DISTINCT passes its keys through unchanged.
+		if (binding.column_index < aggregate.groups.size() && !aggregate.expressions.empty() &&
+		    aggregate.expressions[0]->GetAlias().GetIdentifierName() == openivm::DISTINCT_COUNT_COL) {
+			preserved =
+			    IsPreservedKeyExpression(*aggregate.children[0], *aggregate.groups[binding.column_index], cache);
+		}
 	} else if (plan.type == LogicalOperatorType::LOGICAL_GET) {
 		auto columns = plan.GetColumnBindings();
 		preserved = std::find(columns.begin(), columns.end(), binding) != columns.end();
@@ -1624,6 +1649,9 @@ static ColumnBinding AddScopePresence(Binder &binder, unique_ptr<LogicalOperator
 
 static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
                                     bool has_aggregate) {
+	// DISTINCT is rewritten before this pass. A projection key pushed through
+	// its counting aggregate would reference a column absent from the group.
+	has_aggregate = has_aggregate || SpineAggregate(FindAggregateOutputSpine(plan.get()));
 	auto outer_join = FindFirstOuterJoinBindings(plan.get(), has_aggregate);
 	if (!outer_join.found) {
 		return;
@@ -1831,7 +1859,7 @@ static void RunRewritePipeline(PlanRewriteContext &rewrite_context) {
 	     &PlanRewriteNeeds::aggregate_filters},
 	    {"distinct",
 	     [](PlanRewriteContext &c) {
-		     if (RewriteDistinct(c.context, c.binder, c.plan)) {
+		     if (RewriteDistinct(c.binder, c.plan, c.plan)) {
 			     c.planner_names.push_back(openivm::DISTINCT_COUNT_COL);
 		     }
 		     InjectHiddenGroupKeys(c.plan);
@@ -2133,6 +2161,9 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 	const bool recoverable_sums = std::any_of(info.inputs.begin(), info.inputs.end(), [](const AggregateInput &input) {
 		return StringUtil::StartsWith(input.output_column, openivm::FINITE_SUM_COL_PREFIX);
 	});
+	// Scalar finals must keep their bound output names. A containing projection can rename the same
+	// decomposed aggregate several ways, while the helper columns retain only its inner alias.
+	const bool scalar_aggregate = facts.aggregates.front()->groups.empty();
 	OutputExpressionRenderer renderer(context, binding_to_column, projections);
 	for (idx_t i = 0; i < resolved_expressions.size(); i++) {
 		auto &expression = *resolved_expressions[i];
@@ -2140,8 +2171,8 @@ DerivedAggregateOutputInfo ExtractDerivedAggregateOutputs(ClientContext &context
 		     binding_to_column.at(expression.Cast<BoundColumnRefExpression>().Binding()) == output_names[i]) ||
 		    (!recoverable_sums && ((IncrementalTableNames::IsInternalColumn(output_names[i]) &&
 		                            !StringUtil::StartsWith(output_names[i], openivm::SORT_VALUE_PREFIX)) ||
-		                           std::find(decomposed_outputs.begin(), decomposed_outputs.end(), output_names[i]) !=
-		                               decomposed_outputs.end()))) {
+		                           (!scalar_aggregate && std::find(decomposed_outputs.begin(), decomposed_outputs.end(),
+		                                                           output_names[i]) != decomposed_outputs.end())))) {
 			continue;
 		}
 		string expression_sql;

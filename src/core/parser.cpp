@@ -35,9 +35,13 @@
 #include "core/scoped_optimizer_settings.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/planner/bind_context.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -129,6 +133,29 @@ static string UniqueInternalColumnName(const vector<string> &existing_cols, cons
 		candidate = base_name + "_" + std::to_string(suffix);
 	}
 	return candidate;
+}
+
+static bool CanOrderOriginalOutputs(const string &ordering, const vector<string> &prepared_names,
+                                    const vector<string> &original_names) {
+	if (prepared_names == original_names) {
+		return true;
+	}
+	auto parser = Parser::GetBuiltinParser();
+	parser.ParseQuery("SELECT 1 " + ordering);
+	const auto &node = *parser.statements[0]->Cast<SelectStatement>().node;
+	bool same_columns = true;
+	for (const auto &order : node.modifiers[0]->Cast<OrderModifier>().orders) {
+		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+		    *order.expression, [&](const ColumnRefExpression &column) {
+			    const auto &name = column.GetColumnName().GetIdentifierName();
+			    auto match = std::find_if(prepared_names.begin(), prepared_names.end(),
+			                              [&](const string &prepared) { return StringUtil::CIEquals(prepared, name); });
+			    auto index = static_cast<idx_t>(match - prepared_names.begin());
+			    same_columns &= match != prepared_names.end() && index < original_names.size() &&
+			                    StringUtil::CIEquals(original_names[index], name);
+		    });
+	}
+	return same_columns;
 }
 
 static bool RelationExists(ClientContext &context, const string &catalog_name, const string &schema_name,
@@ -371,6 +398,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	                    internal_target_catalog.c_str(), internal_target_schema.c_str());
 	string data_table = IncrementalTableNames::DataTableName(view_name);
 	string qdt = internal_catalog_prefix + SqlUtils::QuoteIdentifier(data_table);
+	auto published = internal_catalog_prefix + SqlUtils::QuoteIdentifier(PublishedViewName(view_name));
+	bool replaced_shared_storage =
+	    parse_data_ref.is_replace && !target_is_ducklake &&
+	    SharesNativePublicationStorage(context, internal_target_catalog, internal_target_schema, view_name);
 	string qvn = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
 	bool staged_cross_catalog_replace = target_is_ducklake && parse_data_ref.is_replace;
 	auto replaced_auxiliary_tables =
@@ -451,6 +482,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// Plan the raw SELECT query separately for IVM plan rewrite + LPTS conversion
 	vector<string> output_names;
 	vector<LogicalType> output_types;
+	vector<string> original_output_names;
+	vector<LogicalType> original_output_types;
 	unique_ptr<AstNode> initial_load_ast;
 	idx_t visible_output_count = DConstants::INVALID_INDEX;
 	string group_recompute_affected_query;
@@ -493,6 +526,12 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		// Hidden sort outputs need the same aggregate state as visible outputs.
 		output_names = PrepareOutputNames(select_plan.get(), select_output_names);
 		StripPublicationModifiers(context, select_plan, output_names, top_k_suffix, top_k_order_suffix);
+		if (target_is_ducklake || !top_k_order_suffix.empty()) {
+			// The original SQL exposes DuckDB's subquery names, before OpenIVM sanitizes them.
+			original_output_names = IdentifiersToStrings(
+			    BindContext::AliasColumnNames(Identifier("openivm_initial"), select_planner.names, {}));
+			original_output_types = select_planner.types;
+		}
 		stored_query_has_top_k = TotalizeTopKOrders(*select_plan);
 		RewriteNonFiniteSumInputs(context, *select_planner.binder, select_plan);
 		// HAVING must reuse these state bindings without replacing their semantic aliases.
@@ -537,7 +576,16 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		                        "output_cols=" + to_string(output_names.size()));
 
 		auto lpts_start = create_profile_now();
+		// Repeated deduplicating inputs can survive CTE compaction under remapped bindings.
+		// Check the generated references before selecting it as the stored projection.
+		const bool check_join_selection_names =
+		    (post_rewrite_facts.aggregates.size() > 1 ||
+		     (post_rewrite_facts.analysis.found_distinct &&
+		      post_rewrite_facts.source_occurrences.size() > post_rewrite_facts.source_table_info.size())) &&
+		    output_names.size() == visible_output_count && time_travel_pins.Empty() &&
+		    HasDerivedProjectionJoinInput(local_view_query, false);
 		auto serialize_plan = [&](unique_ptr<LogicalOperator> &candidate) {
+			PreserveBinaryCollationsForSerialization(*candidate);
 			// CREATE MATERIALIZED VIEW always stores the view body in DuckDB's own dialect.
 			// Refresh-time target dialects are selected per CompileFacts.
 			SqlDialect dialect = SqlDialect::DUCKDB;
@@ -545,6 +593,14 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
 			auto cte_list = AstToCteList(*ast, dialect);
 			auto sql = SqlUtils::StripTrailingSemicolon(cte_list->ToQuery(true, output_names));
+			if (check_join_selection_names) {
+				auto statement = SqlUtils::TryParseSelect(sql);
+				if (!statement) {
+					throw InternalException("Serialized join over a derived input is invalid");
+				}
+				Planner validation(context);
+				validation.CreatePlan(std::move(statement));
+			}
 			initial_load_ast = std::move(ast);
 			return sql;
 		};
@@ -1121,7 +1177,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 	}
 	auto lineage_start = create_profile_now();
-	PopulateDeltaViewModelLineage(view_model, facts, output_names);
+	PopulateDeltaViewModelLineage(view_model, facts, output_names, model_input.has_ducklake_source);
 	idx_t lineage_entry_count = 0;
 	string lineage_json = BuildDeltaViewModelLineageJson(view_model, lineage_entry_count);
 	int64_t lineage_duration_ms =
@@ -1129,18 +1185,34 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	string model_profile_detail =
 	    create_profile_enabled ? BuildDeltaViewModelProfileDetail(view_model, lineage_entry_count) : string();
 	RefreshType refresh_type = view_model.type;
-	// A full-refresh fallback stores the user's ordered query, including LIMIT.
-	// Its hidden ORDER BY expressions are unavailable from that query's output.
+	const bool ducklake_window_partition =
+	    refresh_type == RefreshType::WINDOW_PARTITION && (target_is_ducklake || !facts.ducklake_table_info.empty());
+	if (ducklake_window_partition && !lpts_fallback) {
+		view_query = original_view_query;
+		lpts_fallback = true;
+		OPENIVM_DEBUG_PRINT("[CREATE MV] DuckLake window MV uses original SQL for initial data table: %s\n",
+		                    view_query.c_str());
+	}
+	const bool ducklake_outer_bound = ducklake_window_partition && top_k_suffix.size() > top_k_order_suffix.size();
+	const bool stored_window_order = ducklake_window_partition && !top_k_order_suffix.empty() &&
+	                                 !CanOrderOriginalOutputs(top_k_order_suffix, output_names, original_output_names);
+	if (ducklake_outer_bound || stored_window_order) {
+		// A refill or a shift in ordinal can affect a partition absent from the source delta.
+		view_model.window_requires_result_diff = true;
+		stored_query_retains_top_k |= ducklake_outer_bound;
+		OPENIVM_DEBUG_PRINT("[CREATE MV] Diffing DuckLake window results for a stored bound or order\n");
+	}
+	// An ordered stored query may use sort expressions unavailable from its output.
 	// Rank the ordered result before materializing it so publication can preserve
 	// the final order without rebinding those expressions against the data table.
 	// DuckDB preserves order through the single subquery and empty OVER window;
 	// the persisted rank survives unordered table writes and refreshes.
-	bool stored_order_ordinal =
-	    refresh_type == RefreshType::FULL_REFRESH && lpts_fallback && !top_k_order_suffix.empty();
+	bool stored_order_ordinal = stored_window_order || (refresh_type == RefreshType::FULL_REFRESH && lpts_fallback &&
+	                                                    !top_k_order_suffix.empty());
 	if (stored_order_ordinal) {
 		view_query = "SELECT *, ROW_NUMBER() OVER () AS " + string(openivm::PUBLISHED_ORDINAL_COL) + " FROM (" +
 		             view_query + ") openivm_ordered";
-		OPENIVM_DEBUG_PRINT("[CREATE MV] Stored full-refresh order ordinal for %s\n", view_name.c_str());
+		OPENIVM_DEBUG_PRINT("[CREATE MV] Stored order ordinal for %s\n", view_name.c_str());
 	}
 	auto aggregate_columns = std::move(view_model.group_columns);
 	auto aggregate_types = std::move(view_model.aggregate_types);
@@ -1164,15 +1236,10 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		               "' has an unrecognized query pattern. Full refresh will be used.");
 	}
 
-	bool ducklake_window_partition =
-	    refresh_type == RefreshType::WINDOW_PARTITION && (target_is_ducklake || !facts.ducklake_table_info.empty());
-	if (ducklake_window_partition && !lpts_fallback) {
-		view_query = original_view_query;
-		lpts_fallback = true;
-		OPENIVM_DEBUG_PRINT("[CREATE MV] DuckLake window MV uses original SQL for "
-		                    "initial data table: %s\n",
-		                    view_query.c_str());
-	}
+	const bool ducklake_original_window = target_is_ducklake && ducklake_window_partition;
+	const bool use_original_output_layout = ducklake_original_window || stored_window_order;
+	const auto &physical_output_names = use_original_output_layout ? original_output_names : output_names;
+	const auto &physical_output_types = use_original_output_layout ? original_output_types : output_types;
 	add_create_profile_step("create_compile_classification", classification_start, model_profile_detail);
 
 	DebugPrintDeltaViewModel(view_model, analysis, aggregate_columns.size());
@@ -1320,8 +1387,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			}
 		} else {
 			auto &old_data = Catalog::GetEntry<TableCatalogEntry>(
-			    context, QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
-			                           Identifier(data_table)));
+			    context,
+			    QualifiedName(Identifier(internal_target_catalog), Identifier(internal_target_schema),
+			                  Identifier(replaced_shared_storage ? PublishedViewName(view_name) : data_table)));
 			for (auto &column : old_data.GetColumns().Logical()) {
 				record_old_column(column);
 			}
@@ -1354,8 +1422,6 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	if (parse_data_ref.is_replace && !staged_cross_catalog_replace) {
 		add_profile_marker("create_mv_replace_cleanup");
 		string qvn_drop = view_catalog_prefix + SqlUtils::QuoteIdentifier(sql_view_name);
-		string qdt_drop =
-		    internal_catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 		string qdv_drop = internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
 		if (metadata_spans_databases) {
 			// The staged helper would route DROP VIEW through OpenIVM's lifecycle DROP, which
@@ -1371,7 +1437,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		} else {
 			ddl.push_back("DROP VIEW IF EXISTS " + qvn_drop);
 		}
-		ddl.push_back("DROP TABLE IF EXISTS " + qdt_drop);
+		ddl.push_back(string(replaced_shared_storage ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + qdt);
 		ddl.push_back("DROP TABLE IF EXISTS " + qdv_drop);
 		for (auto &aux_table : replaced_auxiliary_tables) {
 			ddl.push_back("DROP TABLE IF EXISTS " + internal_catalog_prefix + SqlUtils::QuoteIdentifier(aux_table));
@@ -1383,8 +1449,19 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 
 	string refresh_val = parse_data_ref.refresh_interval > 0 ? to_string(parse_data_ref.refresh_interval) : "null";
 	auto &cols_to_store = analysis.found_window ? window_partition_columns : aggregate_columns;
-	string group_cols_val = ViewListSqlLiteralOrNull(cols_to_store);
-	string window_order_cols_val = ViewListSqlLiteralOrNull(window_order_columns);
+	optional<bool> window_requires_result_diff;
+	if (refresh_type == RefreshType::WINDOW_PARTITION) {
+		window_requires_result_diff = view_model.window_requires_result_diff;
+	}
+	string group_cols_val = ViewListSqlLiteralOrNull(cols_to_store, analysis.found_window, window_requires_result_diff);
+	if (ducklake_window_partition) {
+		// The stored original SQL binds partition equality under the creation collation.
+		auto creation_collation = Value(Settings::Get<DefaultCollationSetting>(context));
+		group_cols_val = Value(RefreshMetadata::SerializeWindowColumns(cols_to_store, window_requires_result_diff,
+		                                                               false, creation_collation))
+		                     .ToSQLString();
+	}
+	string window_order_cols_val = ViewListSqlLiteralOrNull(window_order_columns, true);
 	string agg_types_val = ViewListSqlLiteralOrNull(aggregate_types);
 	string having_val = (having_predicate.empty() || stored_query_retains_having)
 	                        ? "null"
@@ -1709,6 +1786,17 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// TABLE AS so those unqualified names resolve in the MV's catalog.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
+	// A linear projection can publish its already-computed signed maintenance
+	// delta. Use the existing publication table as its only physical storage.
+	bool share_native_storage =
+	    refresh_type == RefreshType::SIMPLE_PROJECTION &&
+	    SqlUtils::GetBoolSetting(context, "openivm_shared_native_publication", false) && !parse_data_ref.is_replace &&
+	    !metadata_spans_databases &&
+	    Catalog::GetCatalog(context, Identifier(internal_target_catalog)).IsDuckCatalog() &&
+	    facts.ducklake_table_info.empty() && !analysis.found_left_join && !analysis.found_full_outer &&
+	    top_k_suffix.empty() && top_k_order_suffix.empty() && having_predicate.empty() &&
+	    std::none_of(output_names.begin(), output_names.end(), IncrementalTableNames::IsInternalColumn) &&
+	    (!analysis.found_join || !HasDerivedProjectionJoinInput(view_query, false));
 	const bool batch_ducklake_creation = target_is_ducklake && !parse_data_ref.is_replace;
 	if (batch_ducklake_creation) {
 		// Keep the initial data and publication in one DuckLake commit. Native
@@ -1739,7 +1827,20 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			initial_query = SqlUtils::ReplaceTableReferences(meta.selected_view_sql, "openivm_distinct_selected",
 			                                                 get_aux_state_target(meta.SelectionTable()));
 		}
-		ddl.push_back("create table " + initial_load_target + " as " + initial_query);
+		if (share_native_storage) {
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Shared native publication storage for %s\n", view_name.c_str());
+			auto ordinal = SqlUtils::QuoteIdentifier(openivm::PUBLISHED_ORDINAL_COL);
+			ddl.push_back("CREATE TABLE " + published + " AS SELECT *, CAST(0 AS BIGINT) AS " + ordinal + " FROM (" +
+			              initial_query + ") openivm_initial");
+			ddl.push_back("ALTER TABLE " + published + " ALTER COLUMN " + ordinal + " SET DEFAULT 0");
+			ddl.push_back("CREATE VIEW " + qdt + " AS SELECT * EXCLUDE (" + ordinal + ") FROM " + published);
+		} else {
+			if (target_is_ducklake && (!lpts_fallback || ducklake_original_window)) {
+				initial_query =
+				    DuckLakeInitialLoadQuery(std::move(initial_query), physical_output_names, physical_output_types);
+			}
+			ddl.push_back("create table " + initial_load_target + " as " + initial_query);
+		}
 	}
 	if (staged_cross_catalog_replace) {
 		// DuckDB cannot make the DuckLake objects and native metadata atomic
@@ -1765,7 +1866,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		ddl.push_back("use " + default_catalog_schema);
 	}
 	add_cleanup("DROP VIEW IF EXISTS " + qvn);
-	add_cleanup("DROP TABLE IF EXISTS " + qdt);
+	add_cleanup(string(share_native_storage ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + qdt);
 	if (pac_loaded) {
 		add_profile_marker("create_mv_session_settings", "pac");
 		ddl.push_back("SET pac_check = false");
@@ -1805,6 +1906,8 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			top_k_view_suffix = top_k_suffix.empty() ? "" : " " + top_k_suffix;
 		}
 		string view_tail = having_where + top_k_view_suffix;
+		const auto ordinal_order =
+		    " ORDER BY " + string(openivm::PUBLISHED_ORDINAL_COL) + (stored_window_order ? " ASC" : "");
 		string published_query = "SELECT *";
 		if (!internal_cols.empty()) {
 			published_query += " EXCLUDE (" + SqlUtils::JoinQuotedColumns(internal_cols) + ")";
@@ -1827,20 +1930,19 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			published_query += " AS " + string(openivm::PUBLISHED_ORDINAL_COL);
 		}
 		published_query += " FROM " + published_source;
-		if (rank_selected_rows) {
+		if (rank_selected_rows || stored_window_order) {
 			// Also marks ordered publication as global for affected-key scoping.
-			published_query += " ORDER BY " + string(openivm::PUBLISHED_ORDINAL_COL);
+			published_query += ordinal_order;
 		}
-		auto published = internal_catalog_prefix + SqlUtils::QuoteIdentifier(PublishedViewName(view_name));
 		auto published_delta =
 		    internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(PublishedViewName(view_name)));
 		vector<string> visible_columns;
 		vector<LogicalType> visible_types;
-		for (idx_t index = 0; index < output_names.size(); index++) {
-			auto &name = output_names[index];
+		for (idx_t index = 0; index < physical_output_names.size(); index++) {
+			auto &name = physical_output_names[index];
 			if (!IncrementalTableNames::IsInternalColumn(name)) {
 				visible_columns.push_back(name);
-				visible_types.push_back(output_types[index]);
+				visible_types.push_back(physical_output_types[index]);
 			}
 		}
 		visible_columns.push_back(openivm::PUBLISHED_ORDINAL_COL);
@@ -1860,7 +1962,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 			ddl.push_back("BEGIN TRANSACTION");
 			ddl.push_back(EncodeDDLOperation(OPENIVM_DDL_SNAPSHOT_PUBLICATION_PREFIX,
 			                                 {view_target_catalog, published, qdt, published_query}));
-		} else {
+		} else if (!share_native_storage) {
 			ddl.push_back(string(staged_cross_catalog_replace && !has_downstream_views
 			                         ? "CREATE OR REPLACE TABLE "
 			                         : "CREATE TABLE IF NOT EXISTS ") +
@@ -1878,21 +1980,29 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		}
 		if (parse_data_ref.is_replace) {
 			ddl.push_back(BuildPublishViewSQL(
-			    view_name, internal_catalog_prefix, published_query, visible_columns, visible_types, target_is_ducklake,
-			    SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {}, creation_timestamp,
-			    SqlDialect::DUCKDB, "", "", RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)));
+			    context, view_name, internal_catalog_prefix, published_query, visible_columns, visible_types,
+			    target_is_ducklake, SqlUtils::FullName(default_db, default_schema, openivm::DELTA_TABLES_TABLE), {},
+			    creation_timestamp, SqlDialect::DUCKDB, "", "",
+			    RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)));
 		}
 		aux_metadata_ddl.push_back(BuildUpdateViewJsonSQL("published_query", published_query, view_name));
+		// DuckLake stores uncollated columns. The user-facing view applies the output collations again,
+		// while refresh keeps reading the stored bytes directly.
+		auto restored_collations = target_is_ducklake ? DuckLakeCollatedOutputsSQL(visible_columns, visible_types) : "";
 		ddl.push_back(string(staged_cross_catalog_replace ? "CREATE OR REPLACE VIEW " : "CREATE VIEW ") + qvn +
-		              " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ") FROM " + published +
-		              (top_k_order_suffix.empty() ? "" : " ORDER BY " + string(openivm::PUBLISHED_ORDINAL_COL)));
+		              " AS SELECT * EXCLUDE (" + string(openivm::PUBLISHED_ORDINAL_COL) + ")" + restored_collations +
+		              " FROM " + published + (top_k_order_suffix.empty() ? "" : ordinal_order));
 		add_cleanup(string(snapshot_publication ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + published);
 		add_cleanup("DROP TABLE IF EXISTS " + published_delta);
 	}
 	// Delta table for the MV — based on the DATA table (has all columns)
 	add_profile_marker("create_mv_mv_delta_table");
 	string qdv = internal_catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
-	ddl.push_back(BuildCreateDeltaFromDataOperation(qdv, qdt, staged_cross_catalog_replace));
+	ddl.push_back(
+	    BuildCreateDeltaFromDataOperation(qdv, share_native_storage ? published : qdt, staged_cross_catalog_replace));
+	if (share_native_storage) {
+		ddl.push_back("ALTER TABLE " + qdv + " DROP COLUMN " + openivm::PUBLISHED_ORDINAL_COL);
+	}
 	if (preserve_consumer_deltas) {
 		ddl.push_back("INSERT INTO " + qdv + " BY NAME SELECT " + StringUtil::Join(replacement_delta_projection, ", ") +
 		              " FROM " + preserved_delta);
@@ -2316,7 +2426,9 @@ static void AppendTrackedViewDropProgram(ClientContext &context, RefreshMetadata
 	view_drop.cascade = cascade && !metadata.IsDuckLakeCatalog(location.catalog_name);
 	view_drop.if_not_found = if_not_found;
 	program += BuildDropStatement(view_drop) + ";\n";
-	program += "DROP TABLE IF EXISTS " + data_ref + ";\n";
+	bool shared_storage = SharesNativePublicationStorage(
+	    context, location.catalog_name, internal_schema.empty() ? location.schema_name : internal_schema, view_name);
+	program += string(shared_storage ? "DROP VIEW IF EXISTS " : "DROP TABLE IF EXISTS ") + data_ref + ";\n";
 	program +=
 	    "DROP TABLE IF EXISTS " + internal_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name)) + ";\n";
 	program += string(IsSnapshotPublication(context, location.catalog_name,
@@ -2829,9 +2941,8 @@ static string BuildMaterializedViewDropProgram(ClientContext &context, DropInfo 
 	return drop_program.sql;
 }
 
-// Unlike pragma preprocessing, post-bind runs when this particular statement
-// is prepared, after earlier statements in a native batch have executed. It
-// defers generated SQL binding until each preceding physical step has finished.
+// The post-bind hook renders lifecycle SQL after earlier client statements have
+// executed. Each generated statement binds after the preceding step finishes.
 void BindMaterializedViewLifecycle(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (statement.plan && statement.plan->type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = statement.plan->Cast<LogicalGet>();

@@ -10,12 +10,14 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/cte_node.hpp"
 #include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
@@ -54,15 +56,93 @@ string SqlUtils::FloatingRepresentativeSQL(const string &value, const string &ne
 	       " END";
 }
 
+static string SparkFloatingValue(const string &value, const LogicalType &type, bool decode, idx_t depth) {
+	if (type.IsFloating()) {
+		auto target_type = decode ? (type.id() == LogicalTypeId::FLOAT ? "FLOAT" : "DOUBLE") : "STRING";
+		return "CAST(" + value + " AS " + target_type + ")";
+	}
+	if (type.id() == LogicalTypeId::STRUCT) {
+		vector<string> fields;
+		bool changed = false;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			auto name = DialectQuoteIdent(field.first.GetIdentifierName(), SqlDialect::SPARK);
+			auto access = value + "." + name;
+			auto converted = SparkFloatingValue(access, field.second, decode, depth);
+			changed = changed || converted != access;
+			fields.push_back(converted + " AS " + name);
+		}
+		if (changed) {
+			return "CASE WHEN " + value + " IS NULL THEN NULL ELSE struct(" + StringUtil::Join(fields, ", ") + ") END";
+		}
+	}
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		const auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		auto element = "openivm_element_" + to_string(depth);
+		auto converted = SparkFloatingValue(element, child_type, decode, depth + 1);
+		if (converted != element) {
+			return "transform(" + value + ", " + element + " -> " + converted + ")";
+		}
+	}
+	return value;
+}
+
+string SqlUtils::SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode) {
+	return SparkFloatingValue(value, type, decode, 0);
+}
+
 string SqlUtils::ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation) {
 	if (type.IsFloating()) {
 		return NegativeZeroSQL(value);
 	}
-	if (type.id() == LogicalTypeId::VARCHAR &&
-	    (!StringType::GetCollation(type).empty() || !default_collation.empty())) {
+	if (IsCollatedString(type, default_collation)) {
 		return "unhex(hex(" + value + "))";
 	}
 	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
+}
+
+string SqlUtils::ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+                                       const string &default_collation) {
+	if (type.IsFloating()) {
+		return NegativeZeroSQL(value, dialect);
+	}
+	if (dialect != SqlDialect::DUCKDB) {
+		return "";
+	}
+	if (IsCollatedString(type, default_collation)) {
+		// Byte comparison, without copying the string. Only for comparisons: the type stays VARCHAR.
+		return "(" + value + ") COLLATE \"binary\"";
+	}
+	if (ContainsCollatedString(type, default_collation)) {
+		return RowIdentity {default_collation, dialect}.KeySQL(value, type);
+	}
+	if (type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).IsFloating()) {
+		// Among SQL-equal lists only the signs of zeros differ.
+		return "list_transform(" + value + ", lambda openivm_element: signbit(openivm_element))";
+	}
+	if (IsTextIdentityType(type)) {
+		return "CAST(" + value + " AS VARCHAR)";
+	}
+	return EqualityCanHideValueIdentity(type) ? "openivm_internal_value_key(" + value + ")" : "";
+}
+
+bool SqlUtils::IsTextIdentityType(const LogicalType &type) {
+	// Among SQL-equal values, the text form still shows interval components and the
+	// signs of nested floating zeros. A VARIANT keeps the serialized value key.
+	return !type.IsFloating() && EqualityCanHideValueIdentity(type) &&
+	       !TypeVisitor::Contains(type, [](const LogicalType &child) { return child.id() == LogicalTypeId::VARIANT; });
+}
+
+bool SqlUtils::IsCollatedString(const LogicalType &type, const string &default_collation) {
+	return type.id() == LogicalTypeId::VARCHAR &&
+	       (!StringType::GetCollation(type).empty() || !default_collation.empty());
+}
+
+void SqlUtils::CopyDefaultCollation(ClientContext &from, ClientContext &to) {
+	auto collation = Settings::Get<DefaultCollationSetting>(from);
+	if (collation != Settings::Get<DefaultCollationSetting>(to)) {
+		Settings::Set<DefaultCollationSetting>(to, SetScope::SESSION, Value(std::move(collation)));
+	}
 }
 
 bool SqlUtils::EqualityCanHideValueIdentity(const LogicalType &type) {
@@ -359,6 +439,57 @@ void SqlUtils::RewriteSourceReferences(SQLStatement &statement,
 
 void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback) {
 	RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) { callback(ref->Cast<BaseTableRef>()); });
+}
+
+optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+                                                    const optional<QualifiedName> &public_source,
+                                                    const std::function<string(const string &)> &predicate) {
+	auto statement = TryParseSelect(sql);
+	if (!statement) {
+		return {};
+	}
+	SelectNode *source_select = nullptr;
+	idx_t sources = 0, selects = 0, ctes = 0;
+	bool linear = true;
+	const std::function<void(unique_ptr<TableRef> &)> count_sources = [&](unique_ptr<TableRef> &) {
+		sources++;
+	};
+	const std::function<void(QueryNode &)> inspect = [&](QueryNode &node) {
+		if (!linear || node.type != QueryNodeType::SELECT_NODE || !node.modifiers.empty()) {
+			linear = false;
+			return;
+		}
+		auto &select = node.Cast<SelectNode>();
+		if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE || select.sample ||
+		    select.from_table->sample || select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES ||
+		    !select.groups.group_expressions.empty() || select.having) {
+			linear = false;
+			return;
+		}
+		selects++;
+		ctes += node.cte_map.map.size();
+		auto &base = select.from_table->Cast<BaseTableRef>();
+		const auto &name = base.GetQualifiedName();
+		if (base.column_name_alias.empty() && (name == source || (public_source && name == *public_source))) {
+			source_select = &select;
+		}
+	};
+	SourceVisitStatement(*statement, SourceRefVisitor {count_sources, {}, &inspect});
+	// A subquery in a projection, filter or window adds a SELECT outside the CTE chain.
+	if (!linear || sources != 1 || !source_select || selects != ctes + 1) {
+		return {};
+	}
+	auto &base = source_select->from_table->Cast<BaseTableRef>();
+	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
+	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
+	D_ASSERT(filters.size() == 1);
+	auto condition = std::move(filters.front());
+	if (source_select->where_clause) {
+		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+		                                             std::move(source_select->where_clause), std::move(condition));
+	}
+	source_select->where_clause = std::move(condition);
+	return statement->ToString();
 }
 
 bool SqlUtils::HasRowLimit(const string &query_sql) {
@@ -805,9 +936,14 @@ string SqlUtils::DuckLakeTableFunction(const string &function_name, const string
 
 string SqlUtils::DuckLakeChangesSQL(const string &select_list, const string &catalog, const string &schema,
                                     const string &table, int64_t last_snapshot_id, int64_t current_snapshot_id) {
+	// DuckLake's lower bound is inclusive and the watermark has already been consumed.
+	if (last_snapshot_id >= 0 && last_snapshot_id == current_snapshot_id) {
+		return "SELECT " + select_list + " FROM " + FullName(catalog, schema, table) + " WHERE false";
+	}
+	auto start_snapshot_id = last_snapshot_id < 0 ? last_snapshot_id : last_snapshot_id + 1;
 	auto rows = [&](const char *function_name) {
 		return "SELECT " + select_list + " FROM " +
-		       DuckLakeTableFunction(function_name, catalog, schema, table, last_snapshot_id, current_snapshot_id);
+		       DuckLakeTableFunction(function_name, catalog, schema, table, start_snapshot_id, current_snapshot_id);
 	};
 	return rows("ducklake_table_insertions") + " UNION ALL " + rows("ducklake_table_deletions");
 }
@@ -970,9 +1106,11 @@ string SqlUtils::BuildKeyedUpsertSQL(const string &data_table, const string &sou
 
 string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
                                        const vector<string> &unique_keys, const string &temp_table,
-                                       const vector<string> &columns, const vector<LogicalType> &column_types) {
+                                       const vector<string> &columns, const vector<LogicalType> &column_types,
+                                       bool insert_by_name) {
 	if (unique_keys.empty() || temp_table.empty()) {
-		return "DELETE FROM " + data_table + ";\n" + "INSERT INTO " + data_table + " " + view_query_sql + ";\n";
+		return "DELETE FROM " + data_table + ";\nINSERT INTO " + data_table + (insert_by_name ? " BY NAME " : " ") +
+		       view_query_sql + ";\n";
 	}
 	// Safe form for data tables carrying a UNIQUE index. `DELETE FROM t; INSERT INTO t ...` re-inserts
 	// keys deleted earlier in the same transaction, and DuckDB's on-disk unique index still reports
@@ -986,6 +1124,14 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 	sql += "DELETE FROM " + data_table + " AS openivm_old\nWHERE (" + nullable_key +
 	       ")\n   OR NOT EXISTS (\n  SELECT 1 FROM " + temp_table + " AS openivm_new WHERE " + keep_match + "\n);\n";
 	sql += BuildKeyedUpsertSQL(data_table, temp_table, unique_keys, columns);
+	sql += BuildRecomputedKeySignFixupSQL(data_table, temp_table, unique_keys, columns, column_types);
+	sql += "DROP TABLE IF EXISTS " + temp_table + ";\n";
+	return sql;
+}
+
+string SqlUtils::BuildRecomputedKeySignFixupSQL(const string &data_table, const string &source,
+                                                const vector<string> &keys, const vector<string> &columns,
+                                                const vector<LogicalType> &column_types) {
 	// The upsert never rewrites a matched key, so a floating zero key would keep a sign that
 	// the recomputed group no longer has. Adopt the recomputed representative, as the plain
 	// DELETE+INSERT form does. The indexed key makes this update a delete+insert.
@@ -995,7 +1141,7 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 	for (idx_t index = 0; index < columns.size() && index < column_types.size(); index++) {
 		auto id = column_types[index].id();
 		if ((id != LogicalTypeId::FLOAT && id != LogicalTypeId::DOUBLE) ||
-		    std::find(unique_keys.begin(), unique_keys.end(), columns[index]) == unique_keys.end()) {
+		    std::find(keys.begin(), keys.end(), columns[index]) == keys.end()) {
 			continue;
 		}
 		auto key = QuoteIdentifier(columns[index]);
@@ -1004,13 +1150,12 @@ string SqlUtils::BuildFullRecomputeSQL(const string &data_table, const string &v
 		                       NegativeZeroSQL("openivm_new." + key, SqlDialect::DUCKDB));
 		assignments.push_back(key + " = openivm_new." + key);
 	}
-	if (!assignments.empty()) {
-		sql += "UPDATE " + data_table + " AS v SET " + StringUtil::Join(assignments, ", ") + " FROM " + temp_table +
-		       " AS openivm_new WHERE " + BuildNullSafeKeyPredicate(unique_keys, "v.", "openivm_new.") + " AND (" +
-		       StringUtil::Join(zero_keys, " OR ") + ") AND (" + StringUtil::Join(sign_changes, " OR ") + ");\n";
+	if (assignments.empty()) {
+		return "";
 	}
-	sql += "DROP TABLE IF EXISTS " + temp_table + ";\n";
-	return sql;
+	return "UPDATE " + data_table + " AS v SET " + StringUtil::Join(assignments, ", ") + " FROM " + source +
+	       " AS openivm_new WHERE " + BuildNullSafeKeyPredicate(keys, "v.", "openivm_new.") + " AND (" +
+	       StringUtil::Join(zero_keys, " OR ") + ") AND (" + StringUtil::Join(sign_changes, " OR ") + ");\n";
 }
 
 string SqlUtils::StripTrailingSemicolon(string sql) {

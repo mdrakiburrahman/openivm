@@ -35,7 +35,15 @@ public:
 	                                        const string &total_count);
 	// Whether SQL comparison can equate different string bytes, including nested strings.
 	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
+	// Encode floating values for Spark set operations, or restore their original types.
+	static string SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode = false);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
+	// Like ValueIdentitySQL, for values that are only compared or grouped, never stored.
+	static string ComparisonIdentitySQL(const string &value, const LogicalType &type, SqlDialect dialect,
+	                                    const string &default_collation);
+	// Whether CAST(value AS VARCHAR) tells apart SQL-equal values of this type.
+	static bool IsTextIdentityType(const LogicalType &type);
+	static bool IsCollatedString(const LogicalType &type, const string &default_collation);
 	static EntryLookupInfo QualifyLookup(const EntryLookupInfo &lookup, const Identifier &catalog,
 	                                     const Identifier &schema) {
 		return EntryLookupInfo(lookup, QualifiedName(catalog, schema, lookup.GetEntryIdentifier()));
@@ -44,6 +52,11 @@ public:
 	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback);
 	static void RewriteSourceReferences(SQLStatement &statement,
 	                                    const std::function<void(unique_ptr<TableRef> &)> &callback);
+	// Add a proven predicate at the base scan of a linear SELECT/CTE chain.
+	// Return no SQL when the scoped source or query shape is ambiguous.
+	static optional<string> TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+	                                                 const optional<QualifiedName> &public_source,
+	                                                 const std::function<string(const string &)> &predicate);
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
 	static bool HasRowLimit(const string &query_sql);
 	static void WriteFile(const string &filename, bool append, const string &compiled_query);
@@ -107,6 +120,7 @@ public:
 	}
 	// Copy a registered extension setting to a helper connection without changing the database default.
 	static void CopySessionSetting(ClientContext &from, ClientContext &to, const string &name);
+	static void CopyDefaultCollation(ClientContext &from, ClientContext &to);
 	/// The connection's current_database(), or empty when it cannot be read.
 	static string CurrentDatabase(Connection &con);
 	/// The connection's current_database(), read without a statement; throws CatalogException(format, error)
@@ -147,11 +161,14 @@ public:
 	static string BuildFullRecomputeSQL(const string &data_table, const string &view_query_sql,
 	                                    const vector<string> &unique_keys = {}, const string &temp_table = "",
 	                                    const vector<string> &columns = {},
-	                                    const vector<LogicalType> &column_types = {});
+	                                    const vector<LogicalType> &column_types = {}, bool insert_by_name = false);
 	// Upserts `source` rows into a data table keyed by a UNIQUE index. Callers delete NULL-containing
 	// keys first. Matched rows are updated in the target's storage order (see the definition).
 	static string BuildKeyedUpsertSQL(const string &data_table, const string &source, const vector<string> &keys,
 	                                  const vector<string> &columns, SqlDialect dialect = SqlDialect::DUCKDB);
+	static string BuildRecomputedKeySignFixupSQL(const string &data_table, const string &source,
+	                                             const vector<string> &keys, const vector<string> &columns,
+	                                             const vector<LogicalType> &column_types);
 	static string ReplaceAllOccurrences(string haystack, const string &needle, const string &replacement);
 	// Trim whitespace and one trailing ';' so the statement can be embedded as a subquery.
 	static string StripTrailingSemicolon(string sql);

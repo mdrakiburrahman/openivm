@@ -7234,6 +7234,37 @@ SELECT signbit(k), c, neg FROM fzr_down WHERE k = 0;
 ----
 true	2	true
 
+# Explicit binary aggregate keys remain separate under a nocase session.
+statement ok
+SET SESSION default_collation = 'nocase';
+CREATE TABLE binary_group_refresh_rows (id INT, k VARCHAR, v INT);
+INSERT INTO binary_group_refresh_rows VALUES (1,'A',10),(2,'B',20);
+CREATE VIEW binary_group_refresh_expected AS
+    SELECT k COLLATE "binary" AS k,sum(v) AS total
+    FROM binary_group_refresh_rows GROUP BY k COLLATE "binary";
+CREATE MATERIALIZED VIEW binary_group_refresh_mv AS SELECT * FROM binary_group_refresh_expected;
+
+statement ok
+DELETE FROM binary_group_refresh_rows WHERE id=1;
+INSERT INTO binary_group_refresh_rows VALUES (1,'A',11),(3,'a',12),(4,'b',41),(5,'x',5);
+UPDATE binary_group_refresh_rows SET v=13 WHERE id=3;
+DELETE FROM binary_group_refresh_rows WHERE id=5;
+
+statement ok
+PRAGMA refresh('binary_group_refresh_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT hex(k),total FROM binary_group_refresh_mv EXCEPT ALL SELECT hex(k),total FROM binary_group_refresh_expected)
+    UNION ALL
+    (SELECT hex(k),total FROM binary_group_refresh_expected EXCEPT ALL SELECT hex(k),total FROM binary_group_refresh_mv)
+);
+----
+0
+
+statement ok
+SET SESSION default_collation = '';
+
 # Preserve named and nested struct fields when HAVING is extracted.
 statement ok
 SET disabled_optimizers='expression_rewriter,common_subexpressions';
@@ -7308,3 +7339,399 @@ SELECT COUNT(*) FROM openivm_compile_with_facts('having_struct_mv', '{"target_di
 
 statement ok
 RESET disabled_optimizers;
+
+# A scalar computed AVG only exposes the computed value plus its hidden state.
+statement ok
+CREATE TABLE derived_scalar_input(id INT, x DOUBLE);
+INSERT INTO derived_scalar_input VALUES (1, 1), (2, 2), (3, NULL);
+CREATE VIEW derived_scalar_expected AS SELECT AVG(x) + 0 AS ax FROM derived_scalar_input;
+CREATE MATERIALIZED VIEW derived_scalar_mv AS SELECT AVG(x) + 0 AS ax FROM derived_scalar_input;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'derived_scalar_mv';
+----
+1
+
+statement ok
+UPDATE derived_scalar_input SET x = 4 WHERE id = 1;
+DELETE FROM derived_scalar_input WHERE id = 1;
+INSERT INTO derived_scalar_input VALUES (1, 6), (4, 16);
+DELETE FROM derived_scalar_input WHERE id = 4;
+
+statement ok
+PRAGMA refresh('derived_scalar_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM derived_scalar_mv EXCEPT ALL FROM derived_scalar_expected)),
+       (SELECT count(*) FROM (FROM derived_scalar_expected EXCEPT ALL FROM derived_scalar_mv));
+----
+0	0
+
+# Removing non-finite rows must restore the finite aggregate, including when a group already existed.
+statement ok
+CREATE TABLE nonfinite_plain_input(id INT, g INT, x DOUBLE);
+INSERT INTO nonfinite_plain_input VALUES (1, 1, 1), (2, 1, 3), (3, 1, 'inf'), (4, 1, '-inf'),
+                                        (5, NULL, 'nan'), (6, NULL, NULL);
+CREATE VIEW nonfinite_plain_expected AS SELECT g, SUM(x) AS s, AVG(x) AS a FROM nonfinite_plain_input GROUP BY g;
+CREATE MATERIALIZED VIEW nonfinite_plain_mv AS SELECT g, SUM(x) AS s, AVG(x) AS a FROM nonfinite_plain_input GROUP BY g;
+CREATE VIEW nonfinite_scalar_expected AS SELECT SUM(x) AS s FROM nonfinite_plain_input;
+CREATE MATERIALIZED VIEW nonfinite_scalar_mv AS SELECT SUM(x) AS s FROM nonfinite_plain_input;
+CREATE VIEW nonfinite_variance_expected AS
+    SELECT g, STDDEV_POP(x) AS s, VAR_POP(x) AS v FROM nonfinite_plain_input GROUP BY g;
+CREATE MATERIALIZED VIEW nonfinite_variance_mv AS
+    SELECT g, STDDEV_POP(x) AS s, VAR_POP(x) AS v FROM nonfinite_plain_input GROUP BY g;
+CREATE VIEW nonfinite_aux_expected AS
+    SELECT g, SUM(x) AS s FROM (SELECT DISTINCT g, x FROM nonfinite_plain_input) d GROUP BY g;
+CREATE VIEW nonfinite_top_expected AS
+    SELECT g, SUM(x) AS s FROM (
+        SELECT DISTINCT g, x FROM nonfinite_plain_input ORDER BY x DESC NULLS LAST, g LIMIT 4
+    ) d GROUP BY g;
+
+statement ok
+SET openivm_distinct_aux_state = true;
+
+statement ok
+CREATE MATERIALIZED VIEW nonfinite_aux_mv AS
+    SELECT g, SUM(x) AS s FROM (SELECT DISTINCT g, x FROM nonfinite_plain_input) d GROUP BY g;
+CREATE MATERIALIZED VIEW nonfinite_top_mv AS
+    SELECT g, SUM(x) AS s FROM (
+        SELECT DISTINCT g, x FROM nonfinite_plain_input ORDER BY x DESC NULLS LAST, g LIMIT 4
+    ) d GROUP BY g;
+
+statement ok
+RESET openivm_distinct_aux_state;
+
+query TI
+SELECT view_sql_name, type FROM openivm_views
+WHERE view_sql_name LIKE 'nonfinite_%_mv' ORDER BY view_sql_name;
+----
+nonfinite_aux_mv	8
+nonfinite_plain_mv	0
+nonfinite_scalar_mv	1
+nonfinite_top_mv	8
+nonfinite_variance_mv	0
+
+query I
+SELECT count(*) FROM duckdb_columns() c JOIN openivm_views v ON c.table_name = 'openivm_data_' || v.view_name
+WHERE v.view_sql_name = 'nonfinite_plain_mv' AND starts_with(c.column_name, 'openivm_nonnull_sum_count_');
+----
+1
+
+statement ok
+UPDATE nonfinite_plain_input SET x = 'nan' WHERE id = 3;
+DELETE FROM nonfinite_plain_input WHERE id IN (3, 4, 5);
+INSERT INTO nonfinite_plain_input VALUES (3, 1, 5), (7, NULL, '-inf');
+DELETE FROM nonfinite_plain_input WHERE id = 7;
+
+statement ok
+PRAGMA refresh('nonfinite_plain_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_plain_mv EXCEPT ALL FROM nonfinite_plain_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_plain_expected EXCEPT ALL FROM nonfinite_plain_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_scalar_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_scalar_mv EXCEPT ALL FROM nonfinite_scalar_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_scalar_expected EXCEPT ALL FROM nonfinite_scalar_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_variance_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_variance_mv EXCEPT ALL FROM nonfinite_variance_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_variance_expected EXCEPT ALL FROM nonfinite_variance_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_aux_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_aux_mv EXCEPT ALL FROM nonfinite_aux_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_aux_expected EXCEPT ALL FROM nonfinite_aux_mv));
+----
+0	0
+
+statement ok
+PRAGMA refresh('nonfinite_top_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_top_mv EXCEPT ALL FROM nonfinite_top_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_top_expected EXCEPT ALL FROM nonfinite_top_mv));
+----
+0	0
+
+# Test affected-key discovery for floating state across a last-match transition.
+statement ok
+SET openivm_archive_compiled_sql = true;
+
+statement ok
+CREATE TABLE nonfinite_left(id INT, g INT);
+CREATE TABLE nonfinite_right(id INT, x DOUBLE);
+INSERT INTO nonfinite_left VALUES (1, 1), (2, 1), (3, 2), (4, NULL);
+INSERT INTO nonfinite_right VALUES (1, 'inf'), (1, 1), (2, 2), (3, '-inf');
+CREATE VIEW nonfinite_outer_expected AS
+    SELECT l.g, SUM(r.x) AS s FROM nonfinite_left l LEFT JOIN nonfinite_right r ON l.id = r.id GROUP BY l.g;
+CREATE MATERIALIZED VIEW nonfinite_outer_mv AS
+    SELECT l.g, SUM(r.x) AS s FROM nonfinite_left l LEFT JOIN nonfinite_right r ON l.id = r.id GROUP BY l.g;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'nonfinite_outer_mv';
+----
+0
+
+statement ok
+DELETE FROM nonfinite_right WHERE id = 3 OR x = 'inf';
+UPDATE nonfinite_right SET x = 5 WHERE id = 1;
+INSERT INTO nonfinite_right VALUES (2, 8), (4, -1), (4, 9);
+DELETE FROM nonfinite_right WHERE id = 4 AND x = 9;
+
+statement ok
+PRAGMA refresh('nonfinite_outer_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_outer_mv EXCEPT ALL FROM nonfinite_outer_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_outer_expected EXCEPT ALL FROM nonfinite_outer_mv));
+----
+0	0
+
+query II
+SELECT (count(*) FILTER (WHERE contains(s.sql, 'openivm_repaired')) > 0)::INTEGER,
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_current_'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'nonfinite_outer_mv';
+----
+1	0
+
+# A finite batch keeps the same arithmetic MERGE and skips the repair query.
+statement ok
+DELETE FROM openivm_compiled_statements
+WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'nonfinite_outer_mv');
+UPDATE nonfinite_right SET x = x + 1 WHERE id = 2;
+
+statement ok
+PRAGMA refresh('nonfinite_outer_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM nonfinite_outer_mv EXCEPT ALL FROM nonfinite_outer_expected)),
+       (SELECT count(*) FROM (FROM nonfinite_outer_expected EXCEPT ALL FROM nonfinite_outer_mv));
+----
+0	0
+
+query II
+SELECT (count(*) FILTER (WHERE contains(s.sql, 'RETURNING') AND contains(s.sql, 'MERGE INTO')) > 0)::INTEGER,
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_repaired'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'nonfinite_outer_mv';
+----
+1	0
+
+statement ok
+RESET openivm_archive_compiled_sql;
+
+# A signed update can leave AVG's SUM helper at NaN. Repair the helper
+# before applying expressions that reject NaN, using the retained group key.
+statement ok
+SET threads = 1;
+CREATE TABLE repaired_avg_input(id INT, g DOUBLE, x DOUBLE);
+INSERT INTO repaired_avg_input VALUES (1,'-0.0','Infinity'), (2,'0.0',2), (3,'-0.0',4);
+CREATE MATERIALIZED VIEW repaired_avg_scalar_mv AS
+    SELECT CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM repaired_avg_input;
+CREATE VIEW repaired_avg_scalar_expected AS
+    SELECT CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM repaired_avg_input;
+CREATE MATERIALIZED VIEW repaired_avg_group_mv AS
+    SELECT g, signbit(g) AS negative, SUM(x) AS s,
+           CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM repaired_avg_input GROUP BY g;
+CREATE VIEW repaired_avg_group_expected AS
+    SELECT g, signbit(g) AS negative, SUM(x) AS s,
+           CASE WHEN AVG(x) = 'Infinity'::DOUBLE THEN 0 ELSE CAST(AVG(x) AS INTEGER) END AS a
+    FROM (SELECT * FROM repaired_avg_input ORDER BY id DESC) t GROUP BY g;
+
+query TI
+SELECT view_sql_name,type FROM openivm_views WHERE view_sql_name LIKE 'repaired_avg_%_mv' ORDER BY view_sql_name;
+----
+repaired_avg_group_mv	0
+repaired_avg_scalar_mv	1
+
+statement ok
+DELETE FROM repaired_avg_input WHERE id = 1;
+INSERT INTO repaired_avg_input VALUES (4,3,7);
+UPDATE repaired_avg_input SET x = 9 WHERE id = 4;
+DELETE FROM repaired_avg_input WHERE id = 4;
+
+foreach shape scalar group
+
+statement ok
+PRAGMA refresh('repaired_avg_{shape}_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_avg_{shape}_mv EXCEPT ALL FROM repaired_avg_{shape}_expected)),
+       (SELECT count(*) FROM (FROM repaired_avg_{shape}_expected EXCEPT ALL FROM repaired_avg_{shape}_mv));
+----
+0	0
+
+endloop
+
+query I
+SELECT count(*) FROM repaired_avg_group_mv WHERE negative IS DISTINCT FROM signbit(g);
+----
+0
+
+# The initial negative-zero DISTINCT representative still has support after
+# this batch. Order the reference input so its DISTINCT chooses that sign too.
+statement ok
+SET openivm_distinct_aux_state = true;
+CREATE TABLE repaired_distinct_input(id INT, x DOUBLE);
+INSERT INTO repaired_distinct_input VALUES (1,'-0.0'), (2,'0.0'), (3,'Infinity'), (4,5);
+CREATE MATERIALIZED VIEW repaired_distinct_mv AS
+    SELECT SUM(y) AS s FROM (
+        SELECT CASE WHEN x = 0 THEN signbit(x)::DOUBLE ELSE x END AS y
+        FROM (SELECT DISTINCT x FROM repaired_distinct_input) d
+    ) p;
+CREATE VIEW repaired_distinct_expected AS
+    SELECT SUM(y) AS s FROM (
+        SELECT CASE WHEN x = 0 THEN signbit(x)::DOUBLE ELSE x END AS y
+        FROM (SELECT DISTINCT x FROM (SELECT * FROM repaired_distinct_input ORDER BY id DESC)) d
+    ) p;
+RESET openivm_distinct_aux_state;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'repaired_distinct_mv';
+----
+8
+
+query II
+SELECT count(*) FILTER (WHERE contains(sql, 'openivm_distinct_count_')),
+       count(*) FILTER (WHERE contains(sql, '.`repaired_distinct_input`'))
+FROM openivm_compile_with_facts('repaired_distinct_mv',
+    '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'openivm_repaired');
+----
+1	0
+
+statement ok
+DELETE FROM repaired_distinct_input WHERE id IN (1,3);
+INSERT INTO repaired_distinct_input VALUES (5,'-0.0'), (6,12);
+UPDATE repaired_distinct_input SET x = 9 WHERE id = 6;
+DELETE FROM repaired_distinct_input WHERE id = 6;
+
+statement ok
+PRAGMA refresh('repaired_distinct_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_distinct_mv EXCEPT ALL FROM repaired_distinct_expected)),
+       (SELECT count(*) FROM (FROM repaired_distinct_expected EXCEPT ALL FROM repaired_distinct_mv));
+----
+0	0
+
+statement ok
+DELETE FROM repaired_distinct_input WHERE x = 0;
+INSERT INTO repaired_distinct_input VALUES (7,15);
+UPDATE repaired_distinct_input SET x = 16 WHERE id = 7;
+DELETE FROM repaired_distinct_input WHERE id = 7;
+
+statement ok
+PRAGMA refresh('repaired_distinct_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_distinct_mv EXCEPT ALL FROM repaired_distinct_expected)),
+       (SELECT count(*) FROM (FROM repaired_distinct_expected EXCEPT ALL FROM repaired_distinct_mv));
+----
+0	0
+
+statement ok
+CREATE TABLE repaired_quoted_input("net amount" DOUBLE);
+INSERT INTO repaired_quoted_input VALUES (1);
+CREATE MATERIALIZED VIEW repaired_quoted_mv AS SELECT SUM("net amount") AS s FROM repaired_quoted_input;
+CREATE MATERIALIZED VIEW repaired_exact_mv AS SELECT COUNT(*)::DOUBLE / 0.0 AS s FROM repaired_quoted_input;
+CREATE VIEW repaired_exact_expected AS SELECT COUNT(*)::DOUBLE / 0.0 AS s FROM repaired_quoted_input;
+
+query TI
+SELECT view_sql_name,type FROM openivm_views WHERE view_sql_name IN ('repaired_exact_mv','repaired_quoted_mv')
+ORDER BY view_sql_name;
+----
+repaired_exact_mv	1
+repaired_quoted_mv	1
+
+query II
+SELECT count(*) FILTER (WHERE contains(sql, '`net amount`')),
+       count(*) FILTER (WHERE contains(sql, '"net amount"') OR contains(sql, '"system"'))
+FROM openivm_compile_with_facts('repaired_quoted_mv', '{"target_dialect":"spark","compile_only":true}')
+WHERE contains(sql, 'openivm_repaired');
+----
+1	0
+
+query I
+SELECT count(*) FROM openivm_compile_with_facts('repaired_exact_mv',
+    '{"target_dialect":"duckdb","compile_only":true}')
+WHERE contains(sql, 'openivm_repaired');
+----
+0
+
+statement ok
+INSERT INTO repaired_quoted_input VALUES (2),(3);
+UPDATE repaired_quoted_input SET "net amount" = 4 WHERE "net amount" = 3;
+DELETE FROM repaired_quoted_input WHERE "net amount" = 4;
+
+statement ok
+PRAGMA refresh('repaired_exact_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM repaired_exact_mv EXCEPT ALL FROM repaired_exact_expected)),
+       (SELECT count(*) FROM (FROM repaired_exact_expected EXCEPT ALL FROM repaired_exact_mv));
+----
+0	0
+
+statement ok
+RESET threads;
+
+# A key-derived output cannot authorize adding deltas to a renamed AVG
+# whose formula is absent from the stored aggregate output bindings.
+statement ok
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE orphan_avg_input(g INT, x INT);
+INSERT INTO orphan_avg_input VALUES (1,1),(1,3);
+CREATE MATERIALIZED VIEW orphan_avg_mv AS
+SELECT g, a AS renamed, g + 1 AS k FROM (SELECT g, AVG(x) AS a FROM orphan_avg_input GROUP BY g) s;
+CREATE VIEW orphan_avg_expected AS
+SELECT g, a AS renamed, g + 1 AS k FROM (SELECT g, AVG(x) AS a FROM orphan_avg_input GROUP BY g) s;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'orphan_avg_mv';
+----
+0
+
+statement ok
+INSERT INTO orphan_avg_input VALUES (1,8),(2,90);
+UPDATE orphan_avg_input SET x = 91 WHERE g = 2;
+DELETE FROM orphan_avg_input WHERE g = 2;
+
+statement ok
+PRAGMA refresh('orphan_avg_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM orphan_avg_mv EXCEPT ALL FROM orphan_avg_expected)),
+       (SELECT count(*) FROM (FROM orphan_avg_expected EXCEPT ALL FROM orphan_avg_mv));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_recompute_')),
+       count(*) FILTER (WHERE contains(s.sql, 'openivm_current_'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+WHERE v.view_sql_name = 'orphan_avg_mv';
+----
+1	0
+
+statement ok
+RESET openivm_archive_compiled_sql;

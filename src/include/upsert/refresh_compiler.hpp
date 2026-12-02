@@ -17,6 +17,8 @@
 
 namespace duckdb {
 
+struct RefreshPublicationScope;
+
 using DerivedAggregateOutputRenderer = std::function<string(const string &, const unordered_map<string, string> &)>;
 
 struct GroupRecomputeDeltaSpec {
@@ -33,12 +35,25 @@ struct GroupRecomputeDeltaSpec {
 	string source_key;
 };
 
+struct GroupRecomputeOutputOptions {
+	// Read value-identity types from the existing storage when the data table is created in this refresh.
+	string identity_source;
+	vector<string> data_columns;
+	vector<LogicalType> data_column_types;
+	bool indexed = false;
+	RefreshPublicationScope *publication_scope = nullptr;
+	std::function<string(const string &, const vector<string> &)> render_query;
+};
+
 struct WindowPartitionDeltaSpec {
 	string delta_table;
 	string delta_table_sql;
 	string output_column;
 	string source_column;
 };
+
+enum class NonFiniteRepairGuard { NONE, RETURNING, PROBE };
+using AggregateRepairQueryRenderer = std::function<string(const string &, const string &)>;
 
 struct AggregateGroupsOptions {
 	//! The data table's unique group-key index; without it (DuckLake) keys come from group_column_names.
@@ -67,6 +82,8 @@ struct AggregateGroupsOptions {
 	bool derived_output_expressions_complete = false;
 	vector<string> preserved_side_cols;
 	bool force_group_recompute = false;
+	NonFiniteRepairGuard nonfinite_repair_guard = NonFiniteRepairGuard::NONE;
+	AggregateRepairQueryRenderer render_repair_query;
 	SqlDialect dialect = SqlDialect::DUCKDB;
 };
 
@@ -77,19 +94,30 @@ struct AggregateGroupsOutcome {
 
 string CompileAggregateGroups(const string &view_name, const vector<string> &column_names,
                               const AggregateGroupsOptions &options, AggregateGroupsOutcome *outcome = nullptr);
+bool ScalarAggregateNeedsOutputBindings(const vector<string> &column_names,
+                                        const DerivedAggregateOutputInfo &derived_outputs);
+
+constexpr const char *NONFINITE_REPAIR_FLAG = "openivm_nonfinite_aggregate";
+constexpr const char *NONFINITE_REPAIR_MARKER = "/* openivm_nonfinite_aggregate_repair */";
+
 string CompileSimpleAggregates(const string &view_name, const vector<string> &column_names,
                                const string &view_query_sql = "", bool has_minmax = false,
                                const string &delta_ts_filter = "", const string &catalog_prefix = "",
                                const vector<LogicalType> &column_types = {},
                                const DerivedAggregateOutputInfo &derived_outputs = {},
-                               const DerivedAggregateOutputRenderer &render_derived_output = {});
-string CompileProjectionsFilters(const string &view_name, const vector<string> &column_names,
-                                 const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
-                                 const string &catalog_prefix = "", bool insert_only = false,
-                                 string *appended_rows = nullptr);
-string CompileProjectionDelta(const string &data_table, const string &delta_view, const vector<string> &column_names,
+                               const DerivedAggregateOutputRenderer &render_derived_output = {},
+                               SqlDialect dialect = SqlDialect::DUCKDB,
+                               NonFiniteRepairGuard repair_guard = NonFiniteRepairGuard::NONE,
+                               const AggregateRepairQueryRenderer &render_repair_query = {});
+string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, const string &view_name,
+                                 const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                 const string &delta_ts_filter = "", const string &catalog_prefix = "",
+                                 bool insert_only = false, string *appended_rows = nullptr);
+string CompileProjectionDelta(ClientContext &context, SqlDialect dialect, const string &data_table,
+                              const string &delta_view, const vector<string> &column_names,
                               const vector<LogicalType> &column_types, const string &delta_ts_filter = "",
-                              bool insert_only = false, string *appended_rows = nullptr);
+                              bool insert_only = false, string *appended_rows = nullptr,
+                              bool name_insert_columns = false, const string &net_table = "");
 vector<string> PartitionOutputColumns(const vector<string> &partition_columns);
 
 string CompileWindowRecompute(const string &view_name, const string &view_query_sql, const string &delta_ts_filter = "",
@@ -97,7 +125,8 @@ string CompileWindowRecompute(const string &view_name, const string &view_query_
                               const vector<WindowPartitionDeltaSpec> &partition_delta_specs = {},
                               bool emit_cascade_delta = false, const string &affected_keys_sql = "",
                               const vector<string> &column_names = {}, bool running_window_incremental = false,
-                              bool *uses_running_suffix = nullptr, bool use_data_modifying_ctes = true);
+                              bool *uses_running_suffix = nullptr, bool use_data_modifying_ctes = true,
+                              bool isolate_affected_table = false);
 /// Full recompute, optionally emitting new_bag - old_bag into the view's delta table.
 /// Unscopable group/window refreshes must preserve the requested cascade delta for downstream MVs.
 /// Supply the data table's unique keys to avoid deleting and reinserting surviving indexed keys.
@@ -123,7 +152,11 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              const string &catalog_prefix = "", bool emit_cascade_delta = false,
                              GroupRecomputeAffectedMode affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF,
                              const string &affected_query_sql = "", bool has_source_deletes = true,
-                             SqlDialect dialect = SqlDialect::DUCKDB);
+                             SqlDialect dialect = SqlDialect::DUCKDB, const GroupRecomputeOutputOptions &output = {});
+
+//! Whether an inner join reads a grouped, deduplicated, windowed, or LEFT/RIGHT JOIN input.
+//! ORDER BY/LIMIT inputs already provide signed row changes through CompileTopKDelta.
+bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join);
 
 /// Aux-state DBSP-correct DISTINCT pipeline. v0: single-source view, single SUM
 /// aggregate. Generates a multi-statement SQL batch:
@@ -147,9 +180,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 /// `sum_out` identifies the raw SUM output when metadata has no input lineage.
 string CompileDistinctIncremental(const string &view_name, const RefreshMetadata::DistinctAuxMeta &meta,
                                   const string &delta_source, const string &last_update,
-                                  const vector<string> &column_names, const AggregateGroupsOptions &options,
+                                  const vector<string> &column_names, AggregateGroupsOptions options,
                                   const DerivedAggregateOutputInfo &derived_outputs,
-                                  const std::function<string(const string &)> &render_input_expression = {});
+                                  const std::function<string(const string &)> &render_input_expression,
+                                  const string &selected_input_relation);
 string DistinctSelectionInputSQL(const RefreshMetadata::DistinctAuxMeta &meta, const string &candidate_table);
 string BuildDistinctSelectionCreateSQL(const string &target_table, const RefreshMetadata::DistinctAuxMeta &meta,
                                        const string &candidate_table);
