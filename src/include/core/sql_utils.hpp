@@ -49,6 +49,9 @@ public:
 	                                     const Identifier &schema) {
 		return EntryLookupInfo(lookup, QualifiedName(catalog, schema, lookup.GetEntryIdentifier()));
 	}
+	// The catalog entry of a type at catalog.schema.name, or nullptr.
+	static optional_ptr<CatalogEntry> TryGetEntry(ClientContext &context, CatalogType type, const string &catalog,
+	                                              const string &schema, const string &name);
 	// Visit real relation references, excluding CTE names in their lexical scope.
 	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback);
 	static void RewriteSourceReferences(SQLStatement &statement,
