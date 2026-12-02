@@ -914,7 +914,7 @@ SELECT name,
        bool_or(contains(lower(sql), 'openivm_delta_union_facts_stable')),
        bool_or(contains(lower(sql), 'openivm_delta_union_facts_live'))
 FROM programs
-WHERE contains(lower(sql), 'insert into') AND contains(lower(sql), 'openivm_delta_union_facts_mv')
+WHERE regexp_matches(lower(sql), 'insert into [^ ]*openivm_delta___openivm_mv_')
 GROUP BY name;
 ----
 absent	true	true
