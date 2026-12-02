@@ -1026,6 +1026,11 @@ CREATE MATERIALIZED VIEW window_limited_mv AS
     SELECT id, "p=key" AS pk, score, row_number() OVER (PARTITION BY "p=key" ORDER BY id) AS rn
     FROM (SELECT * FROM window_limited_scores ORDER BY score DESC LIMIT 2) top_scores;
 
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'window_limited_mv';
+----
+5
+
 statement ok
 INSERT INTO window_limited_scores VALUES (4,3,110),(5,4,1);
 UPDATE window_limited_scores SET score=120 WHERE id=4;
@@ -1044,7 +1049,9 @@ SELECT count(*) FROM (
 0
 
 query I
-SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) > 0
+SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current')) = 0
+   AND count(*) FILTER (WHERE contains(sql, 'openivm_changed_partitions')
+                          AND contains(sql, 'openivm_delta_window_limited_scores')) > 0
    AND count(*) FILTER (WHERE contains(sql, 'row_number()')) = 1
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
@@ -1052,10 +1059,11 @@ AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'wind
 ----
 true
 
-# Legacy metadata lacks the result-diff flag. The evicted partition has no source delta.
+# Legacy metadata without the result-diff flag used direct source lineage before input deltas.
+# The evicted partition has no source delta and must be found in the complete current result.
 statement ok
 UPDATE openivm_views SET group_columns = 'pk=p=key',
-    lineage_json = regexp_replace(lineage_json, ',"proven_columns":\[[^]]*\]', '')
+    lineage_json = '{"v":1,"items":[{"k":"window_partition","ops":[{"k":"direct","out":"pk","source":"window_limited_scores","source_col":"p=key"}]}]}'
 WHERE view_sql_name = 'window_limited_mv';
 INSERT INTO window_limited_scores VALUES (6,6,140),(7,7,1);
 UPDATE window_limited_scores SET score=150 WHERE id=6;
@@ -1220,6 +1228,7 @@ statement ok
 CREATE MATERIALIZED VIEW window_binary_legacy_mv AS SELECT * FROM window_binary_winner_expected;
 UPDATE openivm_views
 SET group_columns = 'id=id',
+    default_collation = NULL,
     sql_string = 'SELECT id,label,score,total FROM (
         SELECT id,label,score,sum(score) OVER (PARTITION BY id) AS total,
                row_number() OVER (PARTITION BY label ORDER BY score DESC,id) AS winner
@@ -1893,6 +1902,23 @@ CREATE VIEW window_explicit_collation_expected AS
     FROM (SELECT * FROM window_explicit_collation_source ORDER BY id LIMIT 10) input;
 CREATE MATERIALIZED VIEW window_explicit_collation_mv AS SELECT * FROM window_explicit_collation_expected;
 CREATE MATERIALIZED VIEW window_explicit_collation_child AS SELECT * FROM window_explicit_collation_mv WHERE id > 0;
+CREATE MATERIALIZED VIEW window_explicit_collation_result AS
+    SELECT id,k,label,row_number() OVER (PARTITION BY k ORDER BY id) AS rn
+    FROM (
+        SELECT *,row_number() OVER (PARTITION BY k ORDER BY id) AS input_rank
+        FROM (SELECT * FROM window_explicit_collation_source ORDER BY id LIMIT 10) input
+    ) ranked WHERE input_rank > 0;
+CREATE MATERIALIZED VIEW window_explicit_collation_result_child AS
+    SELECT * FROM window_explicit_collation_result WHERE id > 0;
+
+query II
+SELECT count(*) FILTER (WHERE view_sql_name IN
+           ('window_explicit_collation_mv','window_explicit_collation_result') AND type = 5),
+       count(*) FILTER (WHERE view_sql_name IN
+           ('window_explicit_collation_child','window_explicit_collation_result_child') AND type = 2)
+FROM openivm_views;
+----
+2	2
 
 statement ok
 DELETE FROM window_explicit_collation_source WHERE id=1;
@@ -1902,8 +1928,9 @@ DELETE FROM window_explicit_collation_source WHERE id=4;
 
 statement ok
 PRAGMA refresh('window_explicit_collation_mv');
+PRAGMA refresh('window_explicit_collation_result');
 
-foreach suffix mv child
+foreach suffix mv child result result_child
 
 query I
 SELECT count(*) FROM (
@@ -1918,6 +1945,15 @@ endloop
 
 query I
 SELECT count(*) FILTER (WHERE contains(sql, 'openivm_window_current') AND contains(sql, '"label") COLLATE "binary"')) > 0
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_explicit_collation_result');
+----
+true
+
+query I
+SELECT bool_or(contains(sql, 'openivm_changed_partitions') AND contains(sql, 'openivm_delta_window_explicit_collation_source'))
+       AND NOT bool_or(contains(sql, 'openivm_window_current'))
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'window_explicit_collation_mv');

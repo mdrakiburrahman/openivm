@@ -708,11 +708,12 @@ UPDATE cgr_spellings SET v = 11 WHERE id = 4;
 DELETE FROM cgr_spellings WHERE id IN (1, 4);
 DELETE FROM cgr_spelling_keys WHERE id = 3;
 
-# Exported programs run in the session that requested them.
+# Exported programs compare the non-key spelling byte for byte.
 foreach compile_only true false
 
 query III
-SELECT min(refresh_type), bool_or(contains(sql, 'openivm_current_')), bool_or(contains(sql, 'unhex(hex('))
+SELECT min(refresh_type), bool_or(contains(sql, 'openivm_current_')),
+       bool_or(contains(sql, 'REPLACE (g COLLATE "binary" AS g)') AND contains(sql, 'EXCEPT ALL'))
 FROM openivm_compile_with_facts('cgr_spelling_mv', '{"target_dialect":"duckdb","compile_only":{compile_only}}');
 ----
 6	true	true
@@ -733,7 +734,8 @@ SELECT (SELECT COUNT(*) FROM (FROM cgr_spelling_mv EXCEPT ALL FROM cgr_spelling_
 0	0	0	0
 
 query II
-SELECT bool_or(contains(s.sql, 'openivm_current_')), bool_or(contains(s.sql, 'unhex(hex('))
+SELECT bool_or(contains(s.sql, 'openivm_current_')),
+       bool_or(contains(s.sql, 'REPLACE (g COLLATE "binary" AS g)') AND contains(s.sql, 'EXCEPT ALL'))
 FROM openivm_compiled_programs p JOIN openivm_compiled_statements s USING (view_name, operation, version)
 WHERE p.operation = 'refresh' AND p.view_sql_name = 'cgr_spelling_mv';
 ----

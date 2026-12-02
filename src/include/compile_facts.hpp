@@ -91,6 +91,8 @@ public:
 	// CompileFacts when no slot is present (preserves native-refresh
 	// semantics). Safe to call from any optimizer-rule entry point.
 	static CompileFacts Get(ClientContext &ctx);
+	static void MarkStoredResultDelta(ClientContext &ctx);
+	bool UsesStoredResultDelta() const;
 
 private:
 	ClientContext &ctx;

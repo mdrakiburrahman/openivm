@@ -146,17 +146,9 @@ static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &con
 // Test-only: at `point` of the first attempt, commit openivm_test_concurrent_sql from another
 // connection, as a concurrent client would.
 static void InjectConcurrentCommit(ClientContext &context, const string &point, idx_t attempt) {
-	if (attempt > 0 || !MetadataLocator::TestPoint(context, point)) {
-		return;
+	if (attempt == 0) {
+		MetadataLocator::ConcurrentCommit(context, point);
 	}
-	Value sql;
-	if (!context.TryGetCurrentSetting(Identifier(openivm::TEST_CONCURRENT_SQL_SETTING), sql) || sql.IsNull() ||
-	    sql.ToString().empty()) {
-		throw InvalidInputException("openivm_test_fail_point '%s' requires openivm_test_concurrent_sql", point);
-	}
-	Connection writer(*context.db.get());
-	TransactionalMVLockState::ShareMutationOwner(context, *writer.context);
-	SqlUtils::QueryOrThrow<InvalidInputException>(writer, sql.ToString(), "openivm_test_concurrent_sql failed: %s");
 }
 
 // Test-only: whether a refresh statement inserts into the view's own delta table (delta_<mv>).
@@ -212,7 +204,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	if (split_protocol) {
 		auto state = probe_con.Query(
 		    "SELECT refresh_in_progress" + string(lease.Active() ? ", COALESCE(refresh_epoch, 0)" : "") + " FROM " +
-		    metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE view_name = " + Value(vn).ToSQLString());
+		    metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE " + RefreshMetadata::ViewKeyPredicate(vn));
 		if (state->HasError() || state->RowCount() != 1) {
 			throw CatalogException("Could not read refresh state of '%s': %s", display_name,
 			                       state->HasError() ? state->GetError() : string("view is not registered"));
@@ -268,7 +260,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
 	Connection exec_con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
-	PropagateRefreshCollation(context, *exec_con.context, probe_meta, vn);
+	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
+	ScopedDefaultCollation creation_collation(*exec_con.context, probe_meta.GetRefreshCollation(vn, context));
 	TransactionalMVLockState::ShareMutationOwner(context, *exec_con.context);
 	RefreshMetadata::UseCatalog(context, exec_con, view_catalog_name);
 	bool tx_open = false;
@@ -640,6 +633,9 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			                    SqlUtils::ReplaceAllOccurrences(error, vn, probe_meta.GetViewSQLName(vn)));
 		}
 		if (!after_hook.empty()) {
+			// Hooks are user SQL: they run under the caller's collation, not the view's.
+			ScopedDefaultCollation hook_collation(*exec_con.context,
+			                                      Value(Settings::Get<DefaultCollationSetting>(context)));
 			SqlUtils::QueryOrThrow<InvalidInputException>(exec_con, after_hook, "after-hook for '%s' failed: %s",
 			                                              display_name);
 		}
@@ -708,8 +704,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		if (cross_system && IsSnapshotPublication(*exec_con.context, view_catalog_name, internal_schema_name, vn)) {
 			lease.Require(display_name);
 			auto publication_start = std::chrono::steady_clock::now();
-			auto publication = probe_con.Query("SELECT published_query FROM openivm_views WHERE view_name='" +
-			                                   SqlUtils::EscapeValue(vn) + "'");
+			auto publication = probe_con.Query("SELECT published_query FROM openivm_views WHERE " +
+			                                   RefreshMetadata::ViewKeyPredicate(vn));
 			if (publication->HasError() || publication->RowCount() != 1 ||
 			    publication->Collection().GetValue(0, 0).IsNull()) {
 				throw CatalogException("Could not read snapshot publication query for '%s'", vn);
@@ -756,8 +752,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				// A client whose lease expired mid-refresh bumps the epoch after its late data
 				// commit; then this commit must not clear the interruption marker.
 				meta_post_sql += "SELECT CASE WHEN (SELECT COALESCE(refresh_epoch, 0) FROM " +
-				                 metadata_location.Table(openivm::VIEWS_TABLE) +
-				                 " WHERE view_name = " + Value(vn).ToSQLString() + ") = " + to_string(refresh_epoch) +
+				                 metadata_location.Table(openivm::VIEWS_TABLE) + " WHERE " +
+				                 RefreshMetadata::ViewKeyPredicate(vn) + ") = " + to_string(refresh_epoch) +
 				                 " THEN NULL ELSE error('Another OpenIVM client overran its refresh lease for this "
 				                 "view; the next refresh recomputes it') END AS openivm_epoch_check;\n";
 			}
@@ -777,8 +773,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 						auto poisoned = poison_con.Query(
 						    "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
 						    " SET refresh_in_progress = true, refresh_epoch = COALESCE(refresh_epoch, 0) + 1 "
-						    "WHERE view_name = " +
-						    Value(vn).ToSQLString());
+						    "WHERE " +
+						    RefreshMetadata::ViewKeyPredicate(vn));
 						if (poisoned->HasError()) {
 							poison_error = poisoned->GetError();
 						}
@@ -866,7 +862,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 			// Under a lease the fence refuses this after a takeover, keeping the new
 			// owner's marker.
 			string retraction = "UPDATE " + metadata_location.Table(openivm::VIEWS_TABLE) +
-			                    " SET refresh_in_progress = false WHERE view_name = " + Value(vn).ToSQLString();
+			                    " SET refresh_in_progress = false WHERE " + RefreshMetadata::ViewKeyPredicate(vn);
 			if (lease.Active()) {
 				// A client that overran its lease marks the view and bumps the epoch after its
 				// late data commit, possibly while this client holds the lease. That marker must
@@ -1001,8 +997,8 @@ static bool TrySkipEmptyRefresh(ClientContext &context, RefreshMetadata &metadat
 
 // Custom SQL to run before/after/instead of IVM; both outputs stay empty without a hook.
 static void ReadRefreshHook(Connection &con, const string &view_name, string &hook_sql, string &hook_mode) {
-	auto rows = con.Query("SELECT hook_sql, mode FROM openivm_refresh_hooks WHERE view_name = '" +
-	                      SqlUtils::EscapeValue(view_name) + "'");
+	auto rows = con.Query("SELECT hook_sql, mode FROM openivm_refresh_hooks WHERE " +
+	                      RefreshMetadata::ViewKeyPredicate(view_name));
 	if (!rows->HasError() && rows->RowCount() > 0) {
 		hook_sql = rows->Collection().GetValue(0, 0).ToString();
 		hook_mode = StringUtil::Lower(rows->Collection().GetValue(1, 0).ToString());
@@ -1092,6 +1088,14 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	RefreshLease lease(context, MetadataLocator::Resolve(context, lease_con, view_catalog_name), view_name);
 	// Check for refresh hooks (custom SQL to run before/after/instead of IVM)
 	string hook_sql;
+	// Hooks are user SQL under the caller's collation, re-pinned for each so one hook's SET reaches no other.
+	auto run_hook = [&]() {
+		Value collation(Settings::Get<DefaultCollationSetting>(context));
+		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		auto result = con.Query(hook_sql);
+		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
+		return result;
+	};
 	string hook_mode;
 	ReadRefreshHook(con, view_name, hook_sql, hook_mode);
 	bool has_refresh_hook = !hook_sql.empty();
@@ -1100,10 +1104,9 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	bool staged_after_hook = hook_mode == "after" && has_refresh_hook &&
 	                         (cross_system || AfterHookNeedsStaging(con, hook_sql, view_catalog_name));
 	if (hook_mode == "after" && has_refresh_hook) {
-		auto pending = SqlUtils::QueryOrThrow(con,
-		                                      "SELECT pending_after_hook FROM openivm_views WHERE view_name = '" +
-		                                          SqlUtils::EscapeValue(view_name) + "'",
-		                                      "Cannot read pending after-hook for '%s': %s", display_name());
+		auto pending = SqlUtils::QueryOrThrow(
+		    con, "SELECT pending_after_hook FROM openivm_views WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
+		    "Cannot read pending after-hook for '%s': %s", display_name());
 		pending_after_hook = pending->RowCount() && !pending->Collection().GetValue(0, 0).IsNull() &&
 		                     pending->Collection().GetValue(0, 0).GetValue<bool>();
 		// A repaired hook can change its target catalog while a committed
@@ -1115,7 +1118,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	auto mark_after_hook = [&](bool pending) {
 		SqlUtils::QueryOrThrow(con,
 		                       "UPDATE openivm_views SET pending_after_hook = " + string(pending ? "true" : "false") +
-		                           " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'",
+		                           " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name),
 		                       "Cannot record after-hook state for '%s': %s", display_name());
 	};
 
@@ -1129,7 +1132,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	                                             attached_db_catalog_name, attached_db_schema_name, nullptr);
 	if (!skip_current_node) {
 		if (!hook_sql.empty() && hook_mode == "before") {
-			auto hr = con.Query(hook_sql);
+			auto hr = run_hook();
 			if (hr->HasError()) {
 				if (strict_hooks) {
 					throw InvalidInputException("refresh_pipeline: before-hook for '%s' failed: %s", display_name(),
@@ -1150,7 +1153,7 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 		}
 
 		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace")) {
-			auto hr = con.Query(hook_sql);
+			auto hr = run_hook();
 			if (hr->HasError()) {
 				if (strict_hooks) {
 					throw InvalidInputException("refresh_pipeline: %s-hook for '%s' failed: %s", hook_mode,
@@ -1336,8 +1339,11 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
                                                const string &view_catalog_name, const string &view_schema_name,
                                                const string &view_name, const string &attached_db_catalog_name,
                                                const string &attached_db_schema_name, bool shapes_are_exact,
-                                               MaterializedViewNames &view_names) {
+                                               MaterializedViewNames &view_names, Value &creation_collation) {
 	RefreshMetadata metadata(metadata_con, &context);
+	// The same single read GenerateRefreshSQL would make, shared with it and serving the collation.
+	auto view_record = metadata.LoadView(view_name);
+	creation_collation = metadata.GetRefreshCollation(view_name, context);
 	auto sources = metadata.GetDeltaSources(view_name);
 	auto &lock_state = TransactionalMVLockState::Get(context);
 	DeltaActivityResult conservative_activity;
@@ -1433,7 +1439,7 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	auto program =
 	    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, view_name, false, attached_db_catalog_name,
 	                       attached_db_schema_name, nullptr, nullptr, nullptr, &conservative_activity, nullptr, &facts,
-	                       &metadata_con, nullptr, true, &deferred_cleanup);
+	                       &metadata_con, nullptr, true, &deferred_cleanup, view_record);
 	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes
@@ -1592,6 +1598,8 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 		refresh_order = metadata.CascadeOrder(target.view_name, cascade_mode);
 	}
 
+	// Switch to each view's collation as its statements execute: a hook or concurrent SET GLOBAL may have moved it.
+	auto caller_collation = SessionCollation::Capture(context);
 	string program;
 	unordered_set<string> seen;
 	vector<pair<string, ViewLocation>> ordered_nodes;
@@ -1621,18 +1629,31 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 			hook_before = true;
 		}
 		if (hook_mode != "replace") {
-			program += BuildTransactionalRefreshViewSQL(context, metadata_con, location.catalog_name,
-			                                            location.schema_name, node, target.attached_db_catalog_name,
-			                                            target.attached_db_schema_name, !hook_before, view_names);
-			program += '\n';
+			Value creation_collation;
+			auto node_program =
+			    BuildTransactionalRefreshViewSQL(context, metadata_con, location.catalog_name, location.schema_name,
+			                                     node, target.attached_db_catalog_name, target.attached_db_schema_name,
+			                                     !hook_before, view_names, creation_collation);
+			string toggle;
+			if (hook_before || !caller_collation.is_set || caller_collation.value != creation_collation.ToString()) {
+				auto id = TransactionalMVLockState::Get(context).AddCollationSwitch(creation_collation.ToString());
+				toggle = "SET SESSION " + string(REFRESH_COLLATION_SETTING) + " = " + to_string(id) + ";\n";
+			}
+			program += toggle + node_program + '\n' + toggle;
 		}
-		hook_before = hook_before || !hook_sql.empty();
 		if (!hook_sql.empty() && (hook_mode == "after" || hook_mode == "replace")) {
 			program += hook_sql + ";\n";
+			hook_before = true;
 		}
 	}
 	program += "SELECT true AS Success";
 	return program;
+}
+
+void RefreshCollationSetting(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull() || !TransactionalMVLockState::Get(context).ToggleCollation(parameter.GetValue<uint64_t>())) {
+		throw InvalidInputException("%s is internal to OpenIVM refresh programs", REFRESH_COLLATION_SETTING);
+	}
 }
 
 string TransactionalRefreshQuery(ClientContext &context, const FunctionParameters &parameters) {

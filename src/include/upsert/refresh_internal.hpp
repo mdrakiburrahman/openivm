@@ -13,6 +13,8 @@
 
 #include <chrono>
 
+#include <functional>
+
 namespace duckdb {
 
 // Hidden indexed state companions use a published projection position as their suffix.
@@ -155,8 +157,6 @@ struct ProjectionDeleteRetryPlan {
 
 // Mirrors the caller's session-scoped OpenIVM planning settings onto a fresh connection.
 void PropagateRefreshPlanningSettings(ClientContext &from, ClientContext &to);
-void PropagateRefreshCollation(ClientContext &from, ClientContext &to, RefreshMetadata &metadata,
-                               const string &view_name);
 // Rewrites DuckDB-only casts, now() and IS NOT DISTINCT FROM into Spark-portable SQL.
 string SparkPortableRefreshSQL(string sql);
 string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col);
@@ -164,7 +164,8 @@ bool IsEmptyDeltaPlan(LogicalOperator *op);
 string BuildEmptyDeltaInsert(const string &insert_target, const vector<string> &column_names,
                              const vector<LogicalType> &column_types, SqlDialect dialect = SqlDialect::DUCKDB);
 string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_view_name,
-                                const vector<string> &column_names, const string &delta_ts_filter);
+                                const vector<string> &column_names, const string &delta_ts_filter,
+                                const RowIdentity &identity = {});
 string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect);
 string BuildRefreshStageSQL(const string &table, const string &query, SqlDialect dialect);
 // The caller names the affected stage because the recompute query can reference it.
@@ -220,7 +221,7 @@ string SnapshotDeltaWatermarkSQL(const string &delta_table_sql);
 string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, const string &view_query_sql,
                            const string &ducklake_checkpoints, const vector<string> &upsert_columns,
                            const vector<LogicalType> &upsert_types, bool cross_system, bool caller_transaction,
-                           const string &attached_catalog = "", const string &attached_schema = "",
+                           SqlDialect dialect, const string &attached_catalog = "", const string &attached_schema = "",
                            const string &catalog_prefix = "", const string &metadata_prefix = "",
                            string *out_post_meta = nullptr, vector<string> *deferred_cleanup = nullptr,
                            const vector<string> &delta_metadata_tables = {}, const string &data_catalog = "",
@@ -234,14 +235,15 @@ string BuildFullOuterAffectedGroupRefresh(RefreshMetadata &metadata, const strin
                                           const string &data_table, const string &view_query_sql,
                                           const string &delta_ts_filter, const string &catalog_prefix,
                                           const string &recompute_alias);
-string
-CompileProjectionRefresh(ClientContext &context, RefreshMetadata &metadata, SqlDialect dialect, const string &view_name,
-                         const vector<string> &column_names, const vector<LogicalType> &column_types,
-                         const vector<string> &delta_table_names, const string &data_table,
-                         const string &view_query_sql, const string &delta_ts_filter, const string &catalog_prefix,
-                         bool has_full_outer, bool has_left_join, bool skip_proj_delete, bool insert_only = false,
-                         const vector<string> &active_delta_table_names = {}, bool can_use_runtime_delta_shape = false,
-                         ProjectionDeleteRetryPlan *delete_retry_plan = nullptr, string *appended_rows = nullptr);
+string CompileProjectionRefresh(RefreshMetadata &metadata, const string &view_name, const vector<string> &column_names,
+                                const vector<LogicalType> &column_types, const vector<string> &delta_table_names,
+                                const string &data_table, const string &view_query_sql, const string &delta_ts_filter,
+                                const string &catalog_prefix, bool has_full_outer, bool has_left_join,
+                                bool skip_proj_delete, bool insert_only = false,
+                                const vector<string> &active_delta_table_names = {},
+                                bool can_use_runtime_delta_shape = false,
+                                ProjectionDeleteRetryPlan *delete_retry_plan = nullptr, string *appended_rows = nullptr,
+                                const RowIdentity &identity = {});
 bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection &con, const string &view_name,
                                           const vector<string> &delta_table_names, const string &data_table,
                                           const string &view_query_sql, const string &view_catalog_name,
@@ -313,7 +315,8 @@ string BuildWindowPartitionRefresh(
     const string &attached_db_catalog_name, const string &attached_db_schema_name, bool cross_system, bool has_join,
     optional_ptr<const DeltaActivityResult> activity, bool caller_transaction, bool emit_cascade_delta = false,
     bool running_window_incremental = false, bool *uses_running_suffix = nullptr,
-    RefreshPublicationScope *publication_scope = nullptr, const string &views_metadata_table = "");
+    RefreshPublicationScope *publication_scope = nullptr, const string &views_metadata_table = "",
+    const RowIdentity &identity = {}, const std::function<string()> &window_input_delta_keys = nullptr);
 string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_name, const string &view_schema_name,
                           const string &view_name, bool cross_system, const string &attached_db_catalog_name,
                           const string &attached_db_schema_name, string *out_pre_meta = nullptr,

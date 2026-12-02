@@ -49,6 +49,7 @@ def _lateral_view(sql: str) -> str:
 def spark_to_duckdb(sql: str) -> str:
     sql = _lateral_view(sql.replace("`", '"'))
     sql = sql.replace("sequence(", "generate_series(").replace("array()", "[]::BIGINT[]")
+    sql = re.sub(r"\bexplode\(", "unnest(", sql)
     sql = re.sub(r"\.\* EXCEPT \(", ".* EXCLUDE (", sql)
     sql = re.sub(
         r'\bstruct\((CAST\([^()]+ AS (?:STRING|FLOAT|DOUBLE)\)) AS ("\w+")\)',
@@ -125,6 +126,7 @@ def run_scenario(
     plain_tables=False,
     extra_setup="",
     after_compile_sql=None,
+    expected_view_type=None,
 ):
     """Compile with the deltas of `changed_before_compile` pending, then add those of `changed_after_compile`.
 
@@ -141,6 +143,10 @@ def run_scenario(
         f"{tables_sql(sizes, plain_tables)}\n{extra_setup}\nCREATE MATERIALIZED VIEW mv AS {query};\n"
         + "".join(changes(t) for t in before),
     )
+    if expected_view_type is not None:
+        view_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';")
+        if view_type != str(expected_view_type):
+            raise AssertionError(f"{name}: expected view type {expected_view_type}, got {view_type}")
     native = compile_program(binary, database, "mv", "duckdb", shapes)
     spark = compile_program(binary, database, "mv", "spark", shapes)
     spark_deltas = [sql for sql in spark if is_delta_statement(sql)]
@@ -385,6 +391,60 @@ def main():
         root = Path(temp_dir)
         run_signed_zero_snapshot_companion(binary, root)
         run_nested_zero_snapshot_companion(binary, root)
+        # Spark normalizes signed zeros in grouping keys, including nested values. The last union
+        # is the signed top-k selection and must reach the outer filter with its original payload.
+        nested_zero_topk = (
+            "SELECT id FROM (SELECT id, readings FROM t ORDER BY id LIMIT 1) q "
+            "WHERE CAST(readings AS VARCHAR) LIKE '%-0.0%'"
+        )
+        nested_zero_inserts = """
+INSERT INTO t VALUES (1, ['-0.0'::DOUBLE]), (2, [1.0]), (NULL, NULL);
+UPDATE t SET readings = [2.0] WHERE id = 2;
+DELETE FROM t WHERE id = 2;
+"""
+        run_scenario(
+            binary,
+            root,
+            "topk_nested_signed_zero",
+            {},
+            nested_zero_topk,
+            {},
+            {r"(?is)\bUNION ALL\b(?!.*\bUNION ALL\b).*\bGROUP BY\b": 0},
+            extra_setup="CREATE TABLE t(id INT, readings DOUBLE[]);",
+            after_compile_sql=nested_zero_inserts,
+            expected_view_type=2,
+        )
+        # Reconstruct the old winner with its original sign after the source replaces it with +0.0.
+        run_scenario(
+            binary,
+            root,
+            "topk_nested_signed_zero_retraction",
+            {},
+            nested_zero_topk,
+            {},
+            {r"(?i)ROW_NUMBER\(\) OVER \(PARTITION BY[^\n]*CAST\([^\n]* AS STRING\)": 2},
+            extra_setup="CREATE TABLE t(id INT, readings DOUBLE[]); INSERT INTO t VALUES (1, ['-0.0'::DOUBLE]);",
+            after_compile_sql="""
+DELETE FROM t WHERE id = 1;
+INSERT INTO t VALUES (1, ['0.0'::DOUBLE]), (2, [1.0]), (NULL, NULL);
+UPDATE t SET readings = [2.0] WHERE id = 2;
+DELETE FROM t WHERE id = 2;
+""",
+            expected_view_type=2,
+        )
+        # A scan delta also feeds expressions that observe the sign without a top-k in between.
+        run_scenario(
+            binary,
+            root,
+            "projection_nested_signed_zero",
+            {},
+            "SELECT id, CAST(readings AS VARCHAR) AS label FROM t " "WHERE CAST(readings AS VARCHAR) LIKE '%-0.0%'",
+            {},
+            {r"(?i)ROW_NUMBER\(\) OVER \(PARTITION BY[^\n]*CAST\([^\n]* AS STRING\)": 1},
+            extra_setup="CREATE TABLE t(id INT, readings DOUBLE[]);",
+            after_compile_sql=nested_zero_inserts,
+            expected_view_type=2,
+        )
         # The unchanged dimension is joined once above the shared delta of (a JOIN b).
         run_scenario(
             binary,
