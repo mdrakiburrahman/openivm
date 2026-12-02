@@ -1356,6 +1356,8 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 	if (!table || table->type != TableReferenceType::BASE_TABLE) {
 		return witnesses;
 	}
+	// An untagged backing column can still compare under the native session's collation.
+	const auto collation = dialect == SqlDialect::DUCKDB ? Settings::Get<DefaultCollationSetting>(context) : string();
 	context.RunFunctionInTransaction([&] {
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, table->Cast<BaseTableRef>().GetQualifiedName());
 		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
@@ -1365,7 +1367,11 @@ static string RepresentationWitnesses(ClientContext &context, const string &data
 		for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
 			auto name = SqlUtils::QuoteIdentifier(column.GetName().GetIdentifierName());
 			auto type = column.GetType();
-			auto witness = SqlUtils::ValueIdentitySQL(name, type);
+			if (dialect == SqlDialect::DUCKDB && type.id() == LogicalTypeId::VARCHAR &&
+			    !SqlUtils::ContainsCollatedString(type, collation)) {
+				continue;
+			}
+			auto witness = SqlUtils::ValueIdentitySQL(name, type, collation);
 			if (dialect != SqlDialect::DUCKDB && StringUtil::StartsWith(witness, "openivm_internal_value_key(")) {
 				if (dialect == SqlDialect::SPARK) {
 					auto spark_name = DialectQuoteIdent(column.GetName().GetIdentifierName(), dialect);
