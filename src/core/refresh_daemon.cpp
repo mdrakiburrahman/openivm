@@ -112,18 +112,22 @@ shared_ptr<RefreshDaemon::State> RefreshDaemon::CurrentState() const {
 	return state_;
 }
 
-int64_t RefreshDaemon::GetEffectiveInterval(const string &view_name) const {
-	auto state = CurrentState();
-	return state ? state->GetEffectiveInterval(view_name) : -1;
-}
-
-bool RefreshDaemon::IsRefreshing(const string &view_name) const {
+RefreshDaemon::ViewStatus RefreshDaemon::GetViewStatus(const string &view_name, const Value &last_refresh) const {
+	ViewStatus status;
 	auto state = CurrentState();
 	if (!state) {
-		return false;
+		return status;
 	}
-	std::lock_guard<std::mutex> guard(state->refreshing_mutex);
-	return state->currently_refreshing == view_name;
+	status.effective_interval = state->GetEffectiveInterval(view_name);
+	std::lock_guard<std::mutex> guard(state->status_mutex);
+	status.refreshing = state->currently_refreshing == view_name;
+	auto error = state->failures.find(view_name);
+	// A later successful refresh or a replacement of the view advances its watermark.
+	if (error != state->failures.end() &&
+	    (last_refresh.IsNull() || last_refresh.GetValue<timestamp_t>() <= error->second.reported_at)) {
+		status.last_error = error->second.message;
+	}
+	return status;
 }
 
 void RefreshDaemon::Run(shared_ptr<State> state) {
@@ -171,6 +175,18 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 		RefreshMetadata metadata(con);
 		auto scheduled = metadata.GetScheduledViews();
 		OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Scheduled views: %lu\n", (unsigned long)scheduled.size());
+		{
+			std::lock_guard<std::mutex> guard(state.status_mutex);
+			if (!state.failures.empty()) {
+				std::unordered_set<string> scheduled_keys;
+				for (auto &view : scheduled) {
+					scheduled_keys.insert(SqlUtils::FullName(view.catalog_name, view.schema_name, view.view_name));
+				}
+				for (auto it = state.failures.begin(); it != state.failures.end();) {
+					it = scheduled_keys.count(it->first) ? std::next(it) : state.failures.erase(it);
+				}
+			}
+		}
 
 		// Track views already refreshed this cycle (directly or via cascade) to avoid double work
 		std::unordered_set<string> refreshed_this_cycle;
@@ -210,33 +226,37 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 
 			{
-				std::lock_guard<std::mutex> guard(state.refreshing_mutex);
+				std::lock_guard<std::mutex> guard(state.status_mutex);
 				state.currently_refreshing = view_key;
 			}
 
 			OPENIVM_DEBUG_PRINT("[REFRESH DAEMON] Refreshing '%s'\n", sv.view_name.c_str());
 			auto before = std::chrono::steady_clock::now();
 
-			bool refresh_succeeded = false;
+			string error;
 			try {
 				Connection refresh_con(db);
 				auto result = refresh_con.Query("PRAGMA refresh_options('" + SqlUtils::EscapeValue(sv.catalog_name) +
 				                                "', '" + SqlUtils::EscapeValue(sv.schema_name) + "', '" +
 				                                SqlUtils::EscapeValue(sv.view_name) + "')");
 				if (result->HasError()) {
-					Printer::Print("Warning: auto-refresh of '" + sv.view_name + "' failed: " + result->GetError());
-				} else {
-					refresh_succeeded = true;
+					error = result->GetError();
 				}
 			} catch (std::exception &e) {
-				Printer::Print("Warning: auto-refresh of '" + sv.view_name + "' failed: " + string(e.what()));
+				error = e.what();
 			}
 
 			{
-				std::lock_guard<std::mutex> guard(state.refreshing_mutex);
+				std::lock_guard<std::mutex> guard(state.status_mutex);
 				state.currently_refreshing.clear();
+				if (error.empty()) {
+					state.failures.erase(view_key);
+				} else {
+					state.failures[view_key] = {Timestamp::GetCurrentTimestamp(), error};
+				}
 			}
-			if (!refresh_succeeded) {
+			if (!error.empty()) {
+				Printer::Print("Warning: auto-refresh of '" + sv.view_name + "' failed: " + error);
 				continue;
 			}
 

@@ -425,11 +425,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    // Get the earliest last_update across all delta tables for this view
 		    auto last_update_result = con.Query("SELECT MIN(last_update) FROM " + string(openivm::DELTA_TABLES_TABLE) +
 		                                        " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'");
+		    Value watermark;
+		    if (!last_update_result->HasError() && last_update_result->RowCount() > 0) {
+			    watermark = last_update_result->Collection().GetValue(0, 0);
+		    }
 		    string last_refresh = "NULL";
 		    string next_refresh = "NULL";
-		    if (!last_update_result->HasError() && last_update_result->RowCount() > 0 &&
-		        !last_update_result->Collection().GetValue(0, 0).IsNull()) {
-			    last_refresh = "'" + last_update_result->Collection().GetValue(0, 0).ToString() + "'";
+		    if (!watermark.IsNull()) {
+			    last_refresh = "'" + watermark.ToString() + "'";
 			    if (interval > 0) {
 				    next_refresh = last_refresh + "::TIMESTAMP + INTERVAL '" + to_string(interval) + " seconds'";
 			    }
@@ -440,14 +443,19 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    // Check daemon status
 		    string status = "'idle'";
 		    string effective_interval = interval_str;
+		    string last_error = "NULL::VARCHAR";
 		    auto daemon = RefreshDaemon::Get(*context.db);
-		    if (daemon) {
-			    if (daemon->IsRefreshing(view_key)) {
+		    if (daemon && interval > 0) {
+			    auto scheduled = daemon->GetViewStatus(view_key, watermark);
+			    if (!scheduled.last_error.empty()) {
+				    last_error = Value(scheduled.last_error).ToSQLString();
+				    status = "'failed'";
+			    }
+			    if (scheduled.refreshing) {
 				    status = "'refreshing'";
 			    }
-			    auto eff = daemon->GetEffectiveInterval(view_key);
-			    if (eff > 0) {
-				    effective_interval = to_string(eff);
+			    if (scheduled.effective_interval > 0) {
+				    effective_interval = to_string(scheduled.effective_interval);
 			    }
 		    }
 
@@ -461,7 +469,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 		    return "SELECT " + parameters.values[0].ToSQLString() + " AS view_name, " + interval_str +
 		           " AS refresh_interval, " + last_refresh + " AS last_refresh, " + next_refresh +
 		           " AS next_refresh, " + status + " AS status, " + effective_interval + " AS effective_interval, " +
-		           strategy_str + " AS refresh_strategy;";
+		           strategy_str + " AS refresh_strategy, " + last_error + " AS last_error;";
 	    },
 	    {LogicalType::VARCHAR}));
 
