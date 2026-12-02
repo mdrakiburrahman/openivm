@@ -2408,6 +2408,40 @@ SELECT (FROM chk('wm_mv', 'wm_q'));
 ----
 0
 
+# Accent-equivalent source names with identical timestamps still need two updates.
+statement ok
+CREATE TEMP TABLE wm_before AS SELECT table_name, last_update FROM openivm_delta_tables
+WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'wm_mv');
+INSERT INTO wm_cafe VALUES (6),(7);
+UPDATE wm_cafe SET i = 8 WHERE i = 6;
+INSERT INTO "wm_café" VALUES (9),(NULL);
+DELETE FROM wm_cafe WHERE i = 7;
+CREATE TEMP TABLE wm_equal_timestamp AS SELECT GREATEST(
+    (SELECT MAX(openivm_timestamp) FROM openivm_delta_wm_cafe),
+    (SELECT MAX(openivm_timestamp) FROM "openivm_delta_wm_café")) AS ts;
+UPDATE openivm_delta_wm_cafe SET openivm_timestamp = (SELECT ts FROM wm_equal_timestamp);
+UPDATE "openivm_delta_wm_café" SET openivm_timestamp = (SELECT ts FROM wm_equal_timestamp);
+
+foreach refresh_id 1 2
+
+statement ok
+PRAGMA refresh('wm_mv');
+
+query II
+SELECT (SELECT count(*) FROM (FROM wm_mv EXCEPT ALL FROM wm_q)),
+       (SELECT count(*) FROM (FROM wm_q EXCEPT ALL FROM wm_mv));
+----
+0	0
+
+query I
+SELECT count(*) FROM openivm_delta_tables d JOIN wm_before b USING (table_name)
+WHERE d.view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'wm_mv')
+  AND d.last_update > b.last_update;
+----
+2
+
+endloop
+
 # The hook's helper connection consults the registrations before loading a
 # cached view record. These two source names still denote different tables.
 statement ok
@@ -2653,3 +2687,70 @@ SELECT (SELECT count(*) FROM (SELECT id, hex(g) FROM interrupted_collation_mv
                              EXCEPT ALL SELECT id, hex(g) FROM interrupted_collation_mv));
 ----
 0	0
+
+# Legacy metadata stored raw view names. Accent-equivalent views can share
+# a source while keeping independent positions in its delta log.
+statement ok
+SET openivm_cascade_refresh = 'off';
+CREATE TABLE legacy_watermark_source(i INT);
+INSERT INTO legacy_watermark_source VALUES (1);
+CREATE MATERIALIZED VIEW legacy_watermark_tracking AS SELECT i FROM legacy_watermark_source;
+CREATE TABLE openivm_data_old_cafe AS SELECT i FROM legacy_watermark_source;
+CREATE TABLE "openivm_data_old_café" AS SELECT i FROM legacy_watermark_source;
+CREATE VIEW old_cafe AS SELECT i FROM openivm_data_old_cafe;
+CREATE VIEW "old_café" AS SELECT i FROM "openivm_data_old_café";
+CREATE TABLE openivm_delta_old_cafe(i INT, openivm_multiplicity INTEGER,
+                                   openivm_timestamp TIMESTAMP DEFAULT (make_timestamp(epoch_us(now()))));
+CREATE TABLE "openivm_delta_old_café"(i INT, openivm_multiplicity INTEGER,
+                                    openivm_timestamp TIMESTAMP DEFAULT (make_timestamp(epoch_us(now()))));
+INSERT INTO openivm_views (view_name, sql_string, type, has_minmax, has_join, has_left_join,
+                           has_full_outer, refresh_in_progress, last_update)
+VALUES ('old_cafe', 'SELECT i FROM legacy_watermark_source', 2, false, false, false, false, false, now()),
+       ('old_café', 'SELECT i FROM legacy_watermark_source', 2, false, false, false, false, false, now());
+INSERT INTO openivm_delta_tables
+    (view_name,table_name,last_update,catalog_type,last_refresh_ts,source_catalog,source_schema)
+SELECT v.view_name,d.table_name,d.last_update,d.catalog_type,d.last_refresh_ts,d.source_catalog,d.source_schema
+FROM openivm_delta_tables d CROSS JOIN (VALUES ('old_cafe'),('old_café')) v(view_name)
+WHERE d.view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'legacy_watermark_tracking');
+CREATE TEMP TABLE legacy_watermark_before AS
+SELECT view_name,last_update FROM openivm_delta_tables WHERE starts_with(view_name,'old_');
+
+query II
+SELECT count(*) FILTER (WHERE type = 2), count(*) FROM openivm_views
+WHERE starts_with(view_name, 'old_') OR view_sql_name = 'legacy_watermark_tracking';
+----
+3	3
+
+statement ok
+SET default_collation = 'noaccent';
+INSERT INTO legacy_watermark_source VALUES (2),(3),(NULL);
+UPDATE legacy_watermark_source SET i = 4 WHERE i = 2;
+DELETE FROM legacy_watermark_source WHERE i = 3;
+PRAGMA refresh('old_cafe');
+
+query II
+SELECT (SELECT count(*) FROM (FROM old_cafe EXCEPT ALL FROM legacy_watermark_source)),
+       (SELECT count(*) FROM (FROM legacy_watermark_source EXCEPT ALL FROM old_cafe));
+----
+0	0
+
+query II
+SELECT count(*) FILTER (WHERE d.view_name COLLATE "binary" = 'old_cafe' AND d.last_update > b.last_update),
+       count(*) FILTER (WHERE d.view_name COLLATE "binary" = 'old_café' AND d.last_update <> b.last_update)
+FROM openivm_delta_tables d JOIN legacy_watermark_before b
+ON d.view_name COLLATE "binary" = b.view_name;
+----
+1	0
+
+statement ok
+PRAGMA refresh('old_café');
+
+query II
+SELECT (SELECT count(*) FROM (FROM "old_café" EXCEPT ALL FROM legacy_watermark_source)),
+       (SELECT count(*) FROM (FROM legacy_watermark_source EXCEPT ALL FROM "old_café"));
+----
+0	0
+
+statement ok
+RESET default_collation;
+RESET openivm_cascade_refresh;

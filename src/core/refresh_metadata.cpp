@@ -568,8 +568,8 @@ string RefreshMetadata::AllocateViewKey(const string &catalog, const string &sch
 
 string RefreshMetadata::ResolveViewName(const string &view_name, const string &catalog, const string &schema) {
 	// Public names resolve by location; internal graph edges already contain storage keys.
-	auto exact = con.Query("SELECT view_name FROM " + string(openivm::VIEWS_TABLE) +
-	                       " WHERE view_name = " + Value(view_name).ToSQLString());
+	auto exact =
+	    con.Query("SELECT view_name FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + ViewKeyPredicate(view_name));
 	if (exact->HasError()) {
 		return view_name;
 	}
@@ -593,9 +593,7 @@ string RefreshMetadata::ResolveViewName(const string &view_name, const string &c
 
 bool RefreshMetadata::IsBaseTable(const string &table_name) {
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
-	    con,
-	    "SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " WHERE view_name = '" + SqlUtils::EscapeValue(table_name) +
-	        "'",
+	    con, "SELECT 1 FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + ViewKeyPredicate(table_name),
 	    "Could not read IVM metadata table '%s' for '%s': %s", openivm::VIEWS_TABLE, table_name);
 	return result->RowCount() == 0;
 }
@@ -635,9 +633,9 @@ shared_ptr<const RefreshMetadata::ViewRecord> RefreshMetadata::LoadView(const st
 	// One statement for the row and its sources. canonical_plan_blob is matcher-only and can be large.
 	auto result =
 	    con.Query("SELECT COLUMNS(lambda c: c <> 'canonical_plan_blob'), (SELECT list(d ORDER BY d.table_name) FROM " +
-	              string(openivm::DELTA_TABLES_TABLE) + " d WHERE d.view_name = " + Value(view_name).ToSQLString() +
-	              ") AS " + RECORD_DELTAS_COLUMN + " FROM " + string(openivm::VIEWS_TABLE) +
-	              " v WHERE v.view_name = " + Value(view_name).ToSQLString());
+	              string(openivm::DELTA_TABLES_TABLE) + " d WHERE " + ViewKeyPredicate(view_name, "d.view_name") +
+	              ") AS " + RECORD_DELTAS_COLUMN + " FROM " + string(openivm::VIEWS_TABLE) + " v WHERE " +
+	              ViewKeyPredicate(view_name, "v.view_name"));
 	if (result->HasError() || result->RowCount() != 1) {
 		// Per-column reads report the specific error, or the missing view.
 		OPENIVM_DEBUG_PRINT("[METADATA] No view record for %s: %s\n", view_name.c_str(),
@@ -764,7 +762,7 @@ Value RefreshMetadata::ReadOptionalViewValue(const string &view_name, const stri
 		}
 	}
 	auto result = con.Query("SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
-	                        " WHERE view_name = " + Value(view_name).ToSQLString());
+	                        " WHERE " + ViewKeyPredicate(view_name));
 	if (result->HasError() || result->RowCount() == 0) {
 		return Value();
 	}
@@ -784,8 +782,8 @@ Value RefreshMetadata::ReadViewValue(const string &view_name, const string &colu
 	}
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 	    con,
-	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) +
-	        " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'",
+	    "SELECT " + SqlUtils::QuoteIdentifier(column) + " FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
+	        ViewKeyPredicate(view_name),
 	    "Could not read IVM metadata column '%s' for materialized view '%s': %s", column, view_name);
 	return result->RowCount() == 0 ? Value() : result->Collection().GetValue(0, 0);
 }
@@ -824,8 +822,8 @@ RefreshType RefreshMetadata::GetViewType(const string &view_name) {
 	if (RecordValues(view_name, "", {"type"}, type)) {
 		return ParseViewType(view_name, type[0]);
 	}
-	auto result = con.Query("SELECT type FROM " + string(openivm::VIEWS_TABLE) + " WHERE view_name = '" +
-	                        SqlUtils::EscapeValue(view_name) + "'");
+	auto result =
+	    con.Query("SELECT type FROM " + string(openivm::VIEWS_TABLE) + " WHERE " + ViewKeyPredicate(view_name));
 	if (result->HasError()) {
 		// Read the locus without CurrentLocation, which can itself fail and mask this error.
 		auto locus = con.Query("SELECT current_database(), current_schema()");
@@ -891,8 +889,8 @@ vector<string> RefreshMetadata::GetDeltaTables(const string &view_name) {
 	}
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 	    con,
-	    "SELECT table_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE view_name = '" +
-	        SqlUtils::EscapeValue(view_name) + "' ORDER BY table_name",
+	    "SELECT table_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " + ViewKeyPredicate(view_name) +
+	        " ORDER BY table_name",
 	    "Could not read IVM delta table metadata for materialized view '%s': %s", view_name);
 	vector<string> tables;
 	for (size_t i = 0; i < result->RowCount(); i++) {
@@ -1454,8 +1452,8 @@ RefreshMetadata::StoredViewLocation RefreshMetadata::GetStoredViewLocation(const
 	if (!RecordValues(view_name, "", {"view_catalog", "view_schema"}, values)) {
 		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 		    con,
-		    "SELECT view_catalog, view_schema FROM " + string(openivm::VIEWS_TABLE) + " WHERE view_name = '" +
-		        SqlUtils::EscapeValue(view_name) + "'",
+		    "SELECT view_catalog, view_schema FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
+		        ViewKeyPredicate(view_name),
 		    "Could not read IVM stored location for materialized view '%s': %s", view_name);
 		values.assign(2, Value());
 		for (idx_t column = 0; result->RowCount() > 0 && column < values.size(); column++) {
@@ -1484,7 +1482,7 @@ bool RefreshMetadata::IsMaterializedViewDelta(const DeltaSource &source,
 		// An MV owns its deltas even when no child consumes them.
 		auto result = SqlUtils::QueryOrThrow(
 		    reader,
-		    "SELECT 1 FROM " + views_table + " WHERE view_name=" + Value(owner).ToSQLString() + " AND " +
+		    "SELECT 1 FROM " + views_table + " WHERE " + ViewKeyPredicate(owner) + " AND " +
 		        SqlUtils::IdentifierEqualsSQL("COALESCE(view_catalog, " + Value(location.catalog).ToSQLString() + ")",
 		                                      Value(source.catalog_name).ToSQLString()) +
 		        " AND " +
@@ -1521,8 +1519,8 @@ vector<RefreshMetadata::DeltaSource> RefreshMetadata::GetDeltaSources(const stri
 	if (!record) {
 		auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 		    con,
-		    "SELECT " + StringUtil::Join(COLUMNS, ", ") + " FROM " + string(openivm::DELTA_TABLES_TABLE) +
-		        " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' ORDER BY table_name",
+		    "SELECT " + StringUtil::Join(COLUMNS, ", ") + " FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+		        ViewKeyPredicate(view_name) + " ORDER BY table_name",
 		    "Could not read IVM delta source metadata for materialized view '%s': %s", view_name);
 		rows.assign(result->RowCount(), vector<Value>());
 		for (idx_t row = 0; row < result->RowCount(); row++) {
@@ -2311,8 +2309,8 @@ RefreshMetadata::ResolveDuckLakeSourceIdentity(const string &view_name, const st
 	DuckLakeSourceIdentity identity;
 	auto result = SqlUtils::QueryOrThrow<InvalidInputException>(
 	    con,
-	    "SELECT source_table_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE view_name = '" +
-	        SqlUtils::EscapeValue(view_name) + "' AND " + SourcePredicate(table_name, catalog_name, schema_name),
+	    "SELECT source_table_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " + ViewKeyPredicate(view_name) +
+	        " AND " + SourcePredicate(table_name, catalog_name, schema_name),
 	    "Could not read source_table_id for '%s' of materialized view '%s': %s", table_name, view_name);
 	if (result->RowCount() > 0 && !result->Collection().GetValue(0, 0).IsNull()) {
 		identity.stored_table_id = result->Collection().GetValue(0, 0).GetValue<int64_t>();
@@ -2348,10 +2346,13 @@ string RefreshMetadata::BuildDuckLakeTableIdAtSQL(const string &catalog_name, co
 	return BuildDuckLakeTableAtSQL(catalog_name, schema_name, table_name, snapshot_expr, "t.table_id");
 }
 
+string RefreshMetadata::ViewKeyPredicate(const string &view_name, const string &column, bool duckdb) {
+	return column + (duckdb ? " COLLATE \"binary\"" : "") + " = " + Value(view_name).ToSQLString();
+}
+
 string RefreshMetadata::DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb) {
-	string collation = duckdb ? " COLLATE \"binary\"" : "";
-	return "view_name" + collation + " = " + Value(view_name).ToSQLString() + " AND table_name" + collation + " = " +
-	       Value(table_name).ToSQLString();
+	return ViewKeyPredicate(view_name, "view_name", duckdb) + " AND table_name" +
+	       (duckdb ? " COLLATE \"binary\"" : "") + " = " + Value(table_name).ToSQLString();
 }
 
 string RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,

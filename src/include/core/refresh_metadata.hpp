@@ -386,6 +386,7 @@ public:
 	static string BuildDuckLakeTableIdAtSQL(const string &catalog_name, const string &schema_name,
 	                                        const string &table_name, const string &snapshot_expr);
 	//! The stored keys are already canonical. Application collation must not alias metadata rows.
+	static string ViewKeyPredicate(const string &view_name, const string &column = "view_name", bool duckdb = true);
 	static string DeltaSourceKeyPredicate(const string &view_name, const string &table_name, bool duckdb = true);
 	static string BuildDuckLakeRefreshMetadataSQL(const string &view_name, const string &table_name,
 	                                              const string &snapshot_expr, const string &delta_metadata_table = "",

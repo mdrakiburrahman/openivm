@@ -51,8 +51,8 @@ DeltaSourceState &LoadDeltaWatermark(Connection &con, const string &view_name, T
 	}
 	state.watermark_loaded = true;
 	state.delta_key = SqlUtils::DeltaName(source.name.GetIdentifierName());
-	auto result = con.Query("SELECT last_update, table_name FROM " + string(openivm::DELTA_TABLES_TABLE) +
-	                        " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
+	auto result = con.Query("SELECT last_update, table_name FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+	                        RefreshMetadata::ViewKeyPredicate(view_name) + " AND " +
 	                        RefreshMetadata::SourcePredicate(state.delta_key,
 	                                                         source.ParentCatalog().GetName().GetIdentifierName(),
 	                                                         source.schema.name.GetIdentifierName()));
@@ -234,8 +234,8 @@ static DeltaPlanFragment CreateDuckLakeDeltaNode(ClientContext &context, Connect
 
 	// Reuse the compiler metadata connection, including its transaction-local snapshot.
 	if (!state.has_last_snapshot) {
-		auto snap_result = con.Query("SELECT last_snapshot_id FROM " + string(openivm::DELTA_TABLES_TABLE) +
-		                             " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "' AND " +
+		auto snap_result = con.Query("SELECT last_snapshot_id FROM " + string(openivm::DELTA_TABLES_TABLE) + " WHERE " +
+		                             RefreshMetadata::ViewKeyPredicate(view_name) + " AND " +
 		                             RefreshMetadata::SourcePredicate(table_name, catalog_name, schema_name));
 		if (snap_result->HasError()) {
 			throw Exception(ExceptionType::CATALOG, "IVM: could not read DuckLake snapshot metadata for view '" +

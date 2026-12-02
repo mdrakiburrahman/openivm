@@ -989,7 +989,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto in_progress_sql = [&](bool value) {
 		return "UPDATE " + views_metadata_table + " SET refresh_in_progress = " + (value ? "true" : "false") +
-		       " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "';\n";
+		       " WHERE " +
+		       RefreshMetadata::ViewKeyPredicate(view_name, "view_name",
+		                                         active_facts.target_dialect == SqlDialect::DUCKDB) +
+		       ";\n";
 	};
 	auto build_ducklake_checkpoint = [&](const RefreshMetadata::DeltaSource &source, bool update_identity) {
 		DuckLakeSourceLocation loc;
@@ -1064,8 +1067,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto recovery_start = profile_now();
 	bool recover_with_cascade_delta = false;
 	{
-		auto flag_result = con.Query("SELECT refresh_in_progress FROM " + string(openivm::VIEWS_TABLE) +
-		                             " WHERE view_name = '" + SqlUtils::EscapeValue(view_name) + "'");
+		auto flag_result = con.Query("SELECT refresh_in_progress FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
+		                             RefreshMetadata::ViewKeyPredicate(view_name));
 		bool interrupted = !flag_result->HasError() && flag_result->RowCount() > 0 &&
 		                   !flag_result->Collection().GetValue(0, 0).IsNull() &&
 		                   flag_result->Collection().GetValue(0, 0).GetValue<bool>();
@@ -2347,7 +2350,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		string resolved = catalog_name.empty() ? SqlUtils::QuoteIdentifier(physical_name)
 		                                       : SqlUtils::FullName(catalog_name, delta_schema_name, physical_name);
 		if (batch_watermarks) {
-			// Each row names its source, so UNION keeps them all.
+			// The metadata supplies one row per source, even when their names collate equal.
 			watermark_rows.push_back("SELECT '" + SqlUtils::EscapeValue(dt) + "' AS table_name, MAX(" +
 			                         string(openivm::TIMESTAMP_COL) + ") + INTERVAL '1 microsecond' AS next FROM " +
 			                         resolved);
@@ -2383,9 +2386,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		update_timestamp_query =
 		    "UPDATE " + delta_metadata_table + " AS openivm_m SET last_update = COALESCE(w.next, " +
 		    string(openivm::UTC_NOW_SQL) + "), last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " FROM (" +
-		    StringUtil::Join(watermark_rows, " UNION ") + ") w WHERE openivm_m.view_name = '" +
-		    SqlUtils::EscapeValue(view_name) + "' AND openivm_m.table_name = w.table_name COLLATE \"binary\";\n" +
-		    update_timestamp_query;
+		    StringUtil::Join(watermark_rows, " UNION ALL ") + ") w WHERE " +
+		    RefreshMetadata::ViewKeyPredicate(view_name, "openivm_m.view_name") +
+		    " AND openivm_m.table_name = w.table_name COLLATE \"binary\";\n" + update_timestamp_query;
 	}
 	if (shared_storage) {
 		if (!use_full_recompute) {
