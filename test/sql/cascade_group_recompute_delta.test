@@ -661,7 +661,7 @@ SELECT COUNT(*) FROM (
 
 # The affected diff must replace a visible spelling even if NOCASE equates the old and new rows.
 statement ok
-SET GLOBAL default_collation = 'nocase';
+SET SESSION default_collation = 'nocase';
 SET openivm_archive_compiled_sql = true;
 CREATE TABLE cgr_spellings(id INT, k INT, g VARCHAR, v INT);
 CREATE TABLE cgr_spelling_keys(id INT);
@@ -688,6 +688,21 @@ INSERT INTO cgr_spellings VALUES (2, 1, 'A', 10), (4, 9, 'Z', 10);
 UPDATE cgr_spellings SET v = 11 WHERE id = 4;
 DELETE FROM cgr_spellings WHERE id IN (1, 4);
 DELETE FROM cgr_spelling_keys WHERE id = 3;
+
+# Exported programs run in the session that requested them.
+foreach compile_only true false
+
+query III
+SELECT min(refresh_type), bool_or(contains(sql, 'openivm_current_')), bool_or(contains(sql, 'unhex(hex('))
+FROM openivm_compile_with_facts('cgr_spelling_mv', '{"target_dialect":"duckdb","compile_only":{compile_only}}');
+----
+6	true	true
+
+endloop
+
+statement ok
+RESET SESSION default_collation;
+SET GLOBAL default_collation = 'nocase';
 PRAGMA refresh('cgr_spelling_mv');
 
 query IIII

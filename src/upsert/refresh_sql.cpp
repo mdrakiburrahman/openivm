@@ -712,6 +712,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		view_record = metadata.LoadView(view_name);
 	}
 	if (owned_connection) {
+		// Exported native group-recompute programs run under the caller's collation.
+		if (facts_in && active_facts.target_dialect == SqlDialect::DUCKDB &&
+		    metadata.GetViewType(view_name) == RefreshType::GROUP_RECOMPUTE) {
+			SqlUtils::CopyDefaultCollation(context, planning_context);
+		}
 		PropagateRefreshCollation(context, planning_context, metadata, view_name);
 		RefreshMetadata::RegisterPlanningView(planning_context, view_record);
 	}
