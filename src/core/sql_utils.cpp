@@ -17,6 +17,7 @@
 #include "duckdb/parser/query_node/cte_node.hpp"
 #include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
@@ -438,6 +439,57 @@ void SqlUtils::RewriteSourceReferences(SQLStatement &statement,
 
 void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback) {
 	RewriteSourceReferences(statement, [&](unique_ptr<TableRef> &ref) { callback(ref->Cast<BaseTableRef>()); });
+}
+
+optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+                                                    const optional<QualifiedName> &public_source,
+                                                    const std::function<string(const string &)> &predicate) {
+	auto statement = TryParseSelect(sql);
+	if (!statement) {
+		return {};
+	}
+	SelectNode *source_select = nullptr;
+	idx_t sources = 0, selects = 0, ctes = 0;
+	bool linear = true;
+	const std::function<void(unique_ptr<TableRef> &)> count_sources = [&](unique_ptr<TableRef> &) {
+		sources++;
+	};
+	const std::function<void(QueryNode &)> inspect = [&](QueryNode &node) {
+		if (!linear || node.type != QueryNodeType::SELECT_NODE || !node.modifiers.empty()) {
+			linear = false;
+			return;
+		}
+		auto &select = node.Cast<SelectNode>();
+		if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE || select.sample ||
+		    select.from_table->sample || select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES ||
+		    !select.groups.group_expressions.empty() || select.having) {
+			linear = false;
+			return;
+		}
+		selects++;
+		ctes += node.cte_map.map.size();
+		auto &base = select.from_table->Cast<BaseTableRef>();
+		const auto &name = base.GetQualifiedName();
+		if (base.column_name_alias.empty() && (name == source || (public_source && name == *public_source))) {
+			source_select = &select;
+		}
+	};
+	SourceVisitStatement(*statement, SourceRefVisitor {count_sources, {}, &inspect});
+	// A subquery in a projection, filter or window adds a SELECT outside the CTE chain.
+	if (!linear || sources != 1 || !source_select || selects != ctes + 1) {
+		return {};
+	}
+	auto &base = source_select->from_table->Cast<BaseTableRef>();
+	auto alias = base.alias.empty() ? base.Table().GetIdentifierName() : base.alias.GetIdentifierName();
+	auto filters = Parser::GetBuiltinParser().ParseExpressionList(predicate(alias));
+	D_ASSERT(filters.size() == 1);
+	auto condition = std::move(filters.front());
+	if (source_select->where_clause) {
+		condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+		                                             std::move(source_select->where_clause), std::move(condition));
+	}
+	source_select->where_clause = std::move(condition);
+	return statement->ToString();
 }
 
 bool SqlUtils::HasRowLimit(const string &query_sql) {
@@ -884,9 +936,14 @@ string SqlUtils::DuckLakeTableFunction(const string &function_name, const string
 
 string SqlUtils::DuckLakeChangesSQL(const string &select_list, const string &catalog, const string &schema,
                                     const string &table, int64_t last_snapshot_id, int64_t current_snapshot_id) {
+	// DuckLake's lower bound is inclusive and the watermark has already been consumed.
+	if (last_snapshot_id >= 0 && last_snapshot_id == current_snapshot_id) {
+		return "SELECT " + select_list + " FROM " + FullName(catalog, schema, table) + " WHERE false";
+	}
+	auto start_snapshot_id = last_snapshot_id < 0 ? last_snapshot_id : last_snapshot_id + 1;
 	auto rows = [&](const char *function_name) {
 		return "SELECT " + select_list + " FROM " +
-		       DuckLakeTableFunction(function_name, catalog, schema, table, last_snapshot_id, current_snapshot_id);
+		       DuckLakeTableFunction(function_name, catalog, schema, table, start_snapshot_id, current_snapshot_id);
 	};
 	return rows("ducklake_table_insertions") + " UNION ALL " + rows("ducklake_table_deletions");
 }
