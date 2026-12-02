@@ -1745,7 +1745,7 @@ true	0	0
 query I
 SELECT count(*) > 0
 FROM openivm_compile_with_facts('mv_sp', '{"target_dialect":"spark","compile_only":true}')
-WHERE sql LIKE '%EXCEPT ALL%' AND sql LIKE '%CAST(m AS STRING)%';
+WHERE sql LIKE '%EXCEPT ALL%' AND sql LIKE '%CAST(`m` AS STRING)%';
 ----
 true
 

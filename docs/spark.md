@@ -60,6 +60,13 @@ Result columns: `refresh_type` (INTEGER), `refresh_type_name` (VARCHAR), `stmt_o
 
 For outer-join group recompute, source-delta discovery can construct rows absent from both complete snapshots. DuckDB guards expressions that can fail on those rows with `TRY`. Spark has no generic `TRY`, so guarded variants discover affected groups by comparing the current query result with stored rows. This evaluates the complete view query for key discovery and writes only the affected groups.
 
+Spark outer-join refreshes can create persistent staging tables in the backing
+table's namespace. Each compilation chooses fresh stage names. If a
+split-session execution fails, recover the data and metadata from the failed
+refresh before compiling a new program. Saved SQL carries the original
+watermarks and stage names, so replay can collide with stages left by the failed
+execution.
+
 Facts JSON fields, as parsed in `src/compile_facts.cpp`:
 
 | Field | Meaning |

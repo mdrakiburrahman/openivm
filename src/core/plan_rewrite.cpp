@@ -56,13 +56,19 @@ static vector<unique_ptr<Expression>> OutputColumnRefs(LogicalOperator &op) {
 
 /// Replace LOGICAL_DISTINCT with LOGICAL_AGGREGATE + COUNT(*).
 /// Returns whether a DISTINCT state aggregate replaced `node` itself.
-static bool RewriteDistinct(Binder &binder, unique_ptr<LogicalOperator> &node, unique_ptr<LogicalOperator> &root) {
+static bool RewriteDistinct(Binder &binder, unique_ptr<LogicalOperator> &node, unique_ptr<LogicalOperator> &root,
+                            bool joined_input = false) {
 	// A projection can drop DISTINCT keys or map them to duplicate output rows, so a child's count is
 	// internal state. DISTINCT ON picks winners by ORDER BY, not by full-row multiplicity.
-	if (node->type != LogicalOperatorType::LOGICAL_DISTINCT ||
+	if (joined_input || node->type != LogicalOperatorType::LOGICAL_DISTINCT ||
 	    node->Cast<LogicalDistinct>().distinct_type == DistinctType::DISTINCT_ON) {
+		// An inner join consumes the set itself. Retaining DISTINCT makes its key-only scope visible
+		// to affected-row discovery, with no usage count carried through the join.
+		const bool child_joined_input = joined_input || node->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+		                                (node->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		                                 node->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER);
 		for (auto &child : node->children) {
-			RewriteDistinct(binder, child, root);
+			RewriteDistinct(binder, child, root, child_joined_input);
 		}
 		return false;
 	}
@@ -1643,6 +1649,9 @@ static ColumnBinding AddScopePresence(Binder &binder, unique_ptr<LogicalOperator
 
 static void RewriteOuterJoinSupport(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
                                     bool has_aggregate) {
+	// DISTINCT is rewritten before this pass. A projection key pushed through
+	// its counting aggregate would reference a column absent from the group.
+	has_aggregate = has_aggregate || SpineAggregate(FindAggregateOutputSpine(plan.get()));
 	auto outer_join = FindFirstOuterJoinBindings(plan.get(), has_aggregate);
 	if (!outer_join.found) {
 		return;

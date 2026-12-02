@@ -34,6 +34,8 @@ public:
 	static string NegativeZeroSQL(const string &value, SqlDialect dialect);
 	static string FloatingRepresentativeSQL(const string &value, const string &negative_count,
 	                                        const string &total_count);
+	// Encode floating values for Spark set operations, or restore their original types.
+	static string SparkFloatingValueSQL(const string &value, const LogicalType &type, bool decode = false);
 	static string ValueIdentitySQL(const string &value, const LogicalType &type, const string &default_collation = "");
 	// Whether `type` holds strings, at any nesting depth, that a collation compares (explicit or the default).
 	static bool ContainsCollatedString(const LogicalType &type, const string &default_collation);
@@ -160,6 +162,9 @@ public:
 	// keys first. Matched rows are updated in the target's storage order (see the definition).
 	static string BuildKeyedUpsertSQL(const string &data_table, const string &source, const vector<string> &keys,
 	                                  const vector<string> &columns, SqlDialect dialect = SqlDialect::DUCKDB);
+	static string BuildRecomputedKeySignFixupSQL(const string &data_table, const string &source,
+	                                             const vector<string> &keys, const vector<string> &columns,
+	                                             const vector<LogicalType> &column_types);
 	static string ReplaceAllOccurrences(string haystack, const string &needle, const string &replacement);
 	// Trim whitespace and one trailing ';' so the statement can be embedded as a subquery.
 	static string StripTrailingSemicolon(string sql);

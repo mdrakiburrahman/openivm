@@ -8,7 +8,6 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
@@ -228,26 +227,52 @@ string BuildPublishViewSQL(const string &view_name, const string &prefix, const 
 	string create = dialect == SqlDialect::SPARK ? "CREATE TABLE " : "CREATE TEMP TABLE ";
 	string sql = create + next + " AS " + scoped_query + ";\n";
 	auto weight = quote("openivm_publish_weight");
-	// Keep sign-only and spelling-only changes so downstream expressions observe the new value.
-	D_ASSERT(columns.size() == column_types.size());
-	string group_list = identity.KeyList(columns, column_types, "", quote);
+	// Keep sign-only and spelling-only changes when computing the published delta.
+	vector<string> encoded_columns;
+	vector<string> encoded_keys;
+	vector<string> decoded_columns;
+	string witnesses;
 	idx_t representation_keys = 0;
 	for (idx_t index = 0; index < columns.size(); index++) {
-		if (identity.KeySQL(quoted_columns[index], column_types[index]).empty()) {
-			auto key = SqlUtils::ComparisonIdentitySQL(quoted_columns[index], column_types[index], dialect,
-			                                           identity.collation);
+		const auto &column = quoted_columns[index];
+		const auto &type = column_types[index];
+		if (dialect == SqlDialect::SPARK && !type.IsFloating()) {
+			auto encoded = SqlUtils::SparkFloatingValueSQL(column, type);
+			if (encoded != column) {
+				// Spark normalizes nested floating values in GROUP BY keys and in the returned rows.
+				if (encoded_columns.empty()) {
+					encoded_columns = encoded_keys = decoded_columns = quoted_columns;
+				}
+				encoded_columns[index] = encoded + " AS " + column;
+				encoded_keys[index] = std::move(encoded);
+				decoded_columns[index] = SqlUtils::SparkFloatingValueSQL(column, type, true) + " AS " + column;
+			}
+		}
+		if (identity.KeySQL(column, type).empty()) {
+			auto key = SqlUtils::ComparisonIdentitySQL(column, type, dialect, identity.collation);
 			if (!key.empty()) {
-				group_list += ", " + key;
+				witnesses += ", " + key;
 				representation_keys++;
 			}
 		}
 	}
 	OPENIVM_DEBUG_PRINT("[PUBLISH] Retained %zu representation grouping keys (collation '%s') for %s\n",
 	                    representation_keys, identity.collation.c_str(), view_name.c_str());
-	sql += create + changes + " AS SELECT " + identity.GroupedSelect(columns, column_types, "", quote) + ", SUM(" +
-	       weight + ") AS " + weight + " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
-	       ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " + group_list +
-	       " HAVING SUM(" + weight + ") <> 0;\n";
+	const bool encode = !encoded_columns.empty();
+	auto group_list =
+	    (encode ? StringUtil::Join(encoded_keys, ", ") : identity.KeyList(columns, column_types, "", quote)) +
+	    witnesses;
+	auto group_columns =
+	    encode ? StringUtil::Join(encoded_columns, ", ") : identity.GroupedSelect(columns, column_types, "", quote);
+	auto grouped = "SELECT " + group_columns + ", SUM(" + weight + ") AS " + weight +
+	               " FROM (SELECT *, CAST(-1 AS BIGINT) AS " + weight + " FROM (" + old_query +
+	               ") old_rows UNION ALL SELECT *, CAST(1 AS BIGINT) FROM " + next + ") signed_rows GROUP BY " +
+	               group_list + " HAVING SUM(" + weight + ") <> 0";
+	if (encode) {
+		grouped = "SELECT " + StringUtil::Join(decoded_columns, ", ") + ", " + weight + " FROM (" + grouped +
+		          ") openivm_encoded_rows";
+	}
+	sql += create + changes + " AS " + grouped + ";\n";
 	if (write_delta) {
 		string timestamp = timestamp_sql.empty() ? openivm::UTC_NOW_SQL : timestamp_sql;
 		vector<string> delta_columns;
