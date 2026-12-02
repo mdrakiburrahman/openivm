@@ -1954,16 +1954,21 @@ static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
 void InjectGroupSignCounts(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
 	auto spine = FindAggregateOutputSpine(plan.get());
 	auto *aggregate = SpineAggregate(spine);
-	if (!aggregate || spine.projections.empty()) {
+	// A rewritten DISTINCT publishes its aggregate directly: output i is group i.
+	const bool direct = aggregate && spine.projections.empty() && spine.bottom == aggregate;
+	if (!aggregate || (spine.projections.empty() && !direct)) {
 		return;
 	}
 	auto projections = spine.ProjectionMap();
 	Optimizer optimizer(binder, context);
-	auto &output = *spine.projections.front();
-	const auto output_count = output.expressions.size();
+	const auto output_count = direct ? aggregate->groups.size() : spine.projections.front()->expressions.size();
 	idx_t injected = 0;
 	for (idx_t index = 0; index < output_count; index++) {
-		auto expression = ResolveDerivedOutputPassThrough(*output.expressions[index], projections);
+		BoundColumnRefExpression group_ref(LogicalType::SQLNULL,
+		                                   ColumnBinding(aggregate->group_index, ProjectionIndex(index)));
+		auto expression =
+		    direct ? &group_ref
+		           : ResolveDerivedOutputPassThrough(*spine.projections.front()->expressions[index], projections);
 		if (!expression || expression->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 			continue;
 		}
