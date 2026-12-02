@@ -45,7 +45,7 @@ query I
 SELECT EXISTS (
     SELECT 1
     FROM openivm_compile_with_facts('rely_mv', '{"target_dialect":"duckdb","compile_only":true}')
-    WHERE stmt_kind = 'data' AND sql LIKE '%openivm_delta_rely_dim%'
+    WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, 'openivm_delta_rely_dim')
 );
 ----
 true
@@ -53,7 +53,7 @@ true
 # A per-call FK still prunes the insert-only parent without creating metadata.
 query II
 SELECT min(refresh_type),
-       count(*) FILTER (WHERE stmt_kind = 'data' AND contains(sql, 'openivm_delta_rely_dim'))
+       count(*) FILTER (WHERE stmt_kind = 'data' AND starts_with(sql, 'WITH') AND contains(sql, 'openivm_delta_rely_dim'))
 FROM openivm_compile_with_facts('rely_mv',
     '{"target_dialect":"duckdb","compile_only":true,"delta_shape":{"rely_fact":"GENERAL","rely_dim":"INSERT_ONLY"},
       "fk_relations":[{"child_table":"rely_fact","child_columns":["product_id"],
