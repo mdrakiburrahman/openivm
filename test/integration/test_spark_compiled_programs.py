@@ -397,6 +397,11 @@ def main():
             "SELECT id FROM (SELECT id, readings FROM t ORDER BY id LIMIT 1) q "
             "WHERE CAST(readings AS VARCHAR) LIKE '%-0.0%'"
         )
+        nested_zero_inserts = """
+INSERT INTO t VALUES (1, ['-0.0'::DOUBLE]), (2, [1.0]), (NULL, NULL);
+UPDATE t SET readings = [2.0] WHERE id = 2;
+DELETE FROM t WHERE id = 2;
+"""
         run_scenario(
             binary,
             root,
@@ -406,11 +411,7 @@ def main():
             {},
             {r"(?is)\bUNION ALL\b(?!.*\bUNION ALL\b).*\bGROUP BY\b": 0},
             extra_setup="CREATE TABLE t(id INT, readings DOUBLE[]);",
-            after_compile_sql="""
-INSERT INTO t VALUES (1, ['-0.0'::DOUBLE]), (2, [1.0]), (NULL, NULL);
-UPDATE t SET readings = [2.0] WHERE id = 2;
-DELETE FROM t WHERE id = 2;
-""",
+            after_compile_sql=nested_zero_inserts,
             expected_view_type=2,
         )
         # Reconstruct the old winner with its original sign after the source replaces it with +0.0.
@@ -429,6 +430,20 @@ INSERT INTO t VALUES (1, ['0.0'::DOUBLE]), (2, [1.0]), (NULL, NULL);
 UPDATE t SET readings = [2.0] WHERE id = 2;
 DELETE FROM t WHERE id = 2;
 """,
+            expected_view_type=2,
+        )
+        # A scan delta also feeds expressions that observe the sign without a top-k in between.
+        run_scenario(
+            binary,
+            root,
+            "projection_nested_signed_zero",
+            {},
+            "SELECT id, CAST(readings AS VARCHAR) AS label FROM t "
+            "WHERE CAST(readings AS VARCHAR) LIKE '%-0.0%'",
+            {},
+            {r"(?i)ROW_NUMBER\(\) OVER \(PARTITION BY[^\n]*CAST\([^\n]* AS STRING\)": 1},
+            extra_setup="CREATE TABLE t(id INT, readings DOUBLE[]);",
+            after_compile_sql=nested_zero_inserts,
             expected_view_type=2,
         )
         # The unchanged dimension is joined once above the shared delta of (a JOIN b).
