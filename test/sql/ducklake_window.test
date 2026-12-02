@@ -280,15 +280,28 @@ CREATE TABLE dl.window_compact_src (
 
 statement ok
 INSERT INTO dl.window_compact_src VALUES
+    (0, 'A', 1, 99, 99),
     (1, 'A', 10, 20, 100),
     (1, 'A', 9, 21, 101),
     (2, 'A', 8, 19, 102),
     (3, 'A', 11, 23, 103),
     (1, 'B', 30, 40, 200),
-    (2, 'B', 29, 39, 201);
+    (2, 'B', 29, 39, 201),
+    (1, 'C', 41, 46, 300),
+    (1, NULL, 11, 21, 400);
 
 statement ok
-CREATE MATERIALIZED VIEW dl.mv_window_compact AS
+SET openivm_cascade_refresh = 'off';
+SET openivm_archive_compiled_sql = true;
+CREATE SCHEMA dl.window_upstream;
+SET openivm_internal_schema = 'window_internal';
+CREATE MATERIALIZED VIEW dl.window_upstream.window_compact_src AS SELECT * FROM dl.main.window_compact_src;
+RESET openivm_internal_schema;
+
+foreach source_schema main window_upstream
+
+statement ok
+CREATE MATERIALIZED VIEW dl.mv_window_compact_{source_schema} AS
 WITH cumulative AS (
     SELECT
         event_day,
@@ -298,7 +311,8 @@ WITH cumulative AS (
         payload,
         min(low_value) OVER w AS running_low,
         max(high_value) OVER w AS running_high
-    FROM dl.window_compact_src
+    FROM dl.{source_schema}.window_compact_src AS market
+    WHERE market.event_day > 0
     WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
 ), flagged AS (
     SELECT
@@ -320,9 +334,44 @@ SELECT
 FROM flagged;
 
 query T
-SELECT window_order_columns FROM openivm_views WHERE view_name = '__openivm_mv_646c_6d61696e_6d765f77696e646f775f636f6d70616374_';
+SELECT window_order_columns FROM openivm_views WHERE view_sql_name = 'mv_window_compact_{source_schema}';
 ----
 event_day=event_day
+
+endloop
+
+statement ok
+CREATE VIEW window_compact_expected AS
+WITH cumulative AS (
+    SELECT
+        event_day,
+        symbol,
+        low_value,
+        high_value,
+        payload,
+        min(low_value) OVER w AS running_low,
+        max(high_value) OVER w AS running_high
+    FROM dl.window_compact_src AS market
+    WHERE market.event_day > 0
+    WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
+), flagged AS (
+    SELECT
+        *,
+        CASE WHEN low_value = running_low THEN event_day END AS low_day_flag,
+        CASE WHEN high_value = running_high THEN event_day END AS high_day_flag
+    FROM cumulative
+)
+SELECT
+    event_day,
+    symbol,
+    low_value,
+    high_value,
+    payload,
+    running_low,
+    running_high,
+    max(low_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_low_day,
+    max(high_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_high_day
+FROM flagged;
 
 # Batch conflicting INSERT, UPDATE, and DELETE operations—including multiple
 # operations on the same logical key—before one refresh.
@@ -339,7 +388,8 @@ DELETE FROM dl.window_compact_src WHERE symbol = 'A' AND event_day = 4;
 statement ok
 INSERT INTO dl.window_compact_src VALUES
     (4, 'A', 6, 26, 106),
-    (2, 'B', 28, 41, 202);
+    (2, 'B', 28, 41, 202),
+    (2, NULL, 10, 22, 401);
 
 statement ok
 UPDATE dl.window_compact_src SET low_value = 7, payload = 112
@@ -350,69 +400,50 @@ DELETE FROM dl.window_compact_src
 WHERE symbol = 'A' AND event_day = 1 AND payload = 100;
 
 statement ok
-PRAGMA refresh('mv_window_compact');
+PRAGMA refresh('dl.window_upstream.window_compact_src');
 
 query I
-SELECT contains(content, 'openivm_window_changed___openivm_mv_646c_6d61696e_6d765f77696e646f775f636f6d70616374_')::INT
-FROM read_text('__TEST_DIR__/openivm_upsert_queries___openivm_mv_646c_6d61696e_6d765f77696e646f775f636f6d70616374_.sql');
+SELECT count(*) FROM (
+    (FROM dl.window_upstream.window_compact_src EXCEPT ALL FROM dl.main.window_compact_src)
+    UNION ALL
+    (FROM dl.main.window_compact_src EXCEPT ALL FROM dl.window_upstream.window_compact_src)
+);
+----
+0
+
+foreach source_schema main window_upstream
+
+statement ok
+PRAGMA refresh('dl.mv_window_compact_{source_schema}');
+
+query I
+SELECT count(*)
+FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'mv_window_compact_{source_schema}' AND operation = 'refresh'
+  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
+  AND contains(sql, 'openivm_window_source_keys') AND version = (
+      SELECT max(p.version) FROM openivm_compiled_programs p
+      WHERE p.view_name = openivm_views.view_name AND p.operation = 'refresh'
+  );
 ----
 1
 
 query I
-WITH expected AS (
-    WITH cumulative AS (
-        SELECT event_day, symbol, low_value, high_value, payload,
-               min(low_value) OVER w AS running_low,
-               max(high_value) OVER w AS running_high
-        FROM dl.window_compact_src
-        WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
-    ), flagged AS (
-        SELECT *,
-               CASE WHEN low_value = running_low THEN event_day END AS low_day_flag,
-               CASE WHEN high_value = running_high THEN event_day END AS high_day_flag
-        FROM cumulative
-    )
-    SELECT event_day, symbol, low_value, high_value, payload,
-           running_low, running_high,
-           max(low_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_low_day,
-           max(high_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_high_day
-    FROM flagged
-)
 SELECT count(*) FROM (
-    SELECT * FROM dl.mv_window_compact
-    EXCEPT ALL
-    SELECT * FROM expected
+    (FROM dl.mv_window_compact_{source_schema} EXCEPT ALL FROM window_compact_expected)
+    UNION ALL
+    (FROM window_compact_expected EXCEPT ALL FROM dl.mv_window_compact_{source_schema})
 );
 ----
 0
 
-query I
-WITH expected AS (
-    WITH cumulative AS (
-        SELECT event_day, symbol, low_value, high_value, payload,
-               min(low_value) OVER w AS running_low,
-               max(high_value) OVER w AS running_high
-        FROM dl.window_compact_src
-        WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
-    ), flagged AS (
-        SELECT *,
-               CASE WHEN low_value = running_low THEN event_day END AS low_day_flag,
-               CASE WHEN high_value = running_high THEN event_day END AS high_day_flag
-        FROM cumulative
-    )
-    SELECT event_day, symbol, low_value, high_value, payload,
-           running_low, running_high,
-           max(low_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_low_day,
-           max(high_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_high_day
-    FROM flagged
-)
-SELECT count(*) FROM (
-    SELECT * FROM expected
-    EXCEPT ALL
-    SELECT * FROM dl.mv_window_compact
-);
-----
-0
+endloop
+
+statement ok
+CREATE TEMP TABLE compact_previous_snapshots AS
+SELECT view_name, last_snapshot_id
+FROM openivm_delta_tables JOIN openivm_views USING (view_name)
+WHERE starts_with(view_sql_name, 'mv_window_compact_');
 
 # A second mixed batch verifies that the compact physical layout remains valid
 # for the next refresh rather than deferring work into the following batch.
@@ -430,63 +461,146 @@ INSERT INTO dl.window_compact_src VALUES
     (3, 'B', 26, 43, 204);
 
 statement ok
-PRAGMA refresh('mv_window_compact');
+PRAGMA refresh('dl.window_upstream.window_compact_src');
 
 query I
-WITH expected AS (
-    WITH cumulative AS (
-        SELECT event_day, symbol, low_value, high_value, payload,
-               min(low_value) OVER w AS running_low,
-               max(high_value) OVER w AS running_high
-        FROM dl.window_compact_src
-        WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
-    ), flagged AS (
-        SELECT *,
-               CASE WHEN low_value = running_low THEN event_day END AS low_day_flag,
-               CASE WHEN high_value = running_high THEN event_day END AS high_day_flag
-        FROM cumulative
-    )
-    SELECT event_day, symbol, low_value, high_value, payload,
-           running_low, running_high,
-           max(low_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_low_day,
-           max(high_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_high_day
-    FROM flagged
-)
 SELECT count(*) FROM (
-    SELECT * FROM dl.mv_window_compact
-    EXCEPT ALL
-    SELECT * FROM expected
+    (FROM dl.window_upstream.window_compact_src EXCEPT ALL FROM dl.main.window_compact_src)
+    UNION ALL
+    (FROM dl.main.window_compact_src EXCEPT ALL FROM dl.window_upstream.window_compact_src)
+);
+----
+0
+
+foreach source_schema main window_upstream
+
+statement ok
+PRAGMA refresh('dl.mv_window_compact_{source_schema}');
+
+# The change feed's bounds are inclusive. Exclude the last consumed snapshot
+# so an earlier large batch cannot inflate the current recompute scope.
+query I
+SELECT len(regexp_extract_all(s.sql, ', ' || (prev.last_snapshot_id + 1) || ', [0-9]+[)]'))
+FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+JOIN compact_previous_snapshots prev ON prev.view_name = v.view_name
+WHERE v.view_sql_name = 'mv_window_compact_{source_schema}' AND s.operation = 'refresh'
+  AND starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected_')
+  AND s.version = (SELECT max(p.version) FROM openivm_compiled_programs p
+                   WHERE p.view_name = v.view_name AND p.operation = 'refresh');
+----
+2
+
+query I
+SELECT count(*)
+FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'mv_window_compact_{source_schema}' AND operation = 'refresh'
+  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
+  AND contains(sql, 'openivm_window_source_keys') AND version = (
+      SELECT max(p.version) FROM openivm_compiled_programs p
+      WHERE p.view_name = openivm_views.view_name AND p.operation = 'refresh'
+  );
+----
+1
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.mv_window_compact_{source_schema} EXCEPT ALL FROM window_compact_expected)
+    UNION ALL
+    (FROM window_compact_expected EXCEPT ALL FROM dl.mv_window_compact_{source_schema})
+);
+----
+0
+
+endloop
+
+# Let the name of the projected STRUCT collide with the source table alias.
+# The generated subquery must still read the outer struct as its partition key.
+statement ok
+CREATE TABLE dl.window_alias_src (id INTEGER, k STRUCT(k INTEGER), v INTEGER);
+INSERT INTO dl.window_alias_src VALUES (1, {'k': 1}, 5), (2, {'k': 2}, 8);
+
+statement ok
+CREATE MATERIALIZED VIEW dl.window_alias_mv AS
+    SELECT s.k AS s, id, v,
+           sum(v) OVER (PARTITION BY s.k ORDER BY id) AS running
+    FROM dl.window_alias_src AS s;
+
+statement ok
+CREATE VIEW window_alias_expected AS
+    SELECT k AS s, id, v,
+           sum(v) OVER (PARTITION BY k ORDER BY id) AS running
+    FROM dl.window_alias_src;
+
+statement ok
+INSERT INTO dl.window_alias_src VALUES (3, {'k': 1}, 7), (4, {'k': 3}, 11);
+UPDATE dl.window_alias_src SET v = 6 WHERE id = 1;
+DELETE FROM dl.window_alias_src WHERE id = 4;
+
+statement ok
+PRAGMA refresh('dl.window_alias_mv');
+
+query I
+SELECT count(*) FROM (
+    (FROM dl.window_alias_mv EXCEPT ALL FROM window_alias_expected)
+    UNION ALL
+    (FROM window_alias_expected EXCEPT ALL FROM dl.window_alias_mv)
 );
 ----
 0
 
 query I
-WITH expected AS (
-    WITH cumulative AS (
-        SELECT event_day, symbol, low_value, high_value, payload,
-               min(low_value) OVER w AS running_low,
-               max(high_value) OVER w AS running_high
-        FROM dl.window_compact_src
-        WINDOW w AS (PARTITION BY symbol ORDER BY event_day)
-    ), flagged AS (
-        SELECT *,
-               CASE WHEN low_value = running_low THEN event_day END AS low_day_flag,
-               CASE WHEN high_value = running_high THEN event_day END AS high_day_flag
-        FROM cumulative
-    )
-    SELECT event_day, symbol, low_value, high_value, payload,
-           running_low, running_high,
-           max(low_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_low_day,
-           max(high_day_flag) OVER (PARTITION BY symbol ORDER BY event_day) AS running_high_day
-    FROM flagged
-)
+SELECT count(*) FROM openivm_compiled_statements JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'window_alias_mv' AND operation = 'refresh'
+  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_window_recompute_')
+  AND contains(sql, 'openivm_window_source_keys');
+----
+1
+
+# Force a refresh at the consumed watermark without any intervening write.
+query I
+SELECT (last_snapshot_id = (SELECT id FROM dl.current_snapshot()))::INTEGER
+FROM openivm_delta_tables JOIN openivm_views USING (view_name)
+WHERE view_sql_name = 'window_alias_mv';
+----
+1
+
+statement ok
+SET openivm_skip_empty_deltas = false;
+
+statement ok
+PRAGMA refresh('dl.window_alias_mv');
+
+statement ok
+RESET openivm_skip_empty_deltas;
+
+statement ok
+SET VARIABLE window_equal_scope = (
+    SELECT split_part(s.sql, ' AS' || chr(10), 2)
+    FROM openivm_compiled_statements s JOIN openivm_views v USING (view_name)
+    WHERE v.view_sql_name = 'window_alias_mv' AND s.operation = 'refresh'
+      AND starts_with(s.sql, 'CREATE OR REPLACE TEMP TABLE openivm_old_affected_')
+    ORDER BY s.version DESC LIMIT 1
+);
+
+query IIT
+SELECT contains(getvariable('window_equal_scope'), 'WHERE false')::INTEGER,
+       count(*), typeof(first(s))
+FROM query(getvariable('window_equal_scope'));
+----
+1	0	STRUCT(k INTEGER)
+
+query I
 SELECT count(*) FROM (
-    SELECT * FROM expected
-    EXCEPT ALL
-    SELECT * FROM dl.mv_window_compact
+    (FROM dl.window_alias_mv EXCEPT ALL FROM window_alias_expected)
+    UNION ALL
+    (FROM window_alias_expected EXCEPT ALL FROM dl.window_alias_mv)
 );
 ----
 0
+
+statement ok
+RESET openivm_archive_compiled_sql;
+RESET openivm_cascade_refresh;
 
 statement ok
 CREATE TABLE dl.window_composite_src (

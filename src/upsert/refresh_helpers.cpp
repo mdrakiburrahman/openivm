@@ -1732,6 +1732,17 @@ vector<GroupRecomputeDeltaSpec> BuildGroupRecomputeDeltaSpecs(RefreshMetadata &m
 	return delta_specs;
 }
 
+optional<QualifiedName> ResolvePublicRefreshSource(RefreshMetadata &metadata, const string &source_name,
+                                                   const string &catalog_name, const string &schema_name) {
+	auto owner = PublishedSourceViewName(source_name);
+	if (owner == source_name || metadata.GetViewQuery(owner).empty()) {
+		return {};
+	}
+	auto location = metadata.GetStoredViewLocation(owner, catalog_name, schema_name);
+	return QualifiedName(Identifier(location.catalog_name), Identifier(location.schema_name),
+	                     Identifier(metadata.GetViewSQLName(owner)));
+}
+
 openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &view_name, string &view_query_sql,
                                                 const vector<RefreshMetadata::DeltaSource> &delta_sources,
                                                 const string &view_catalog_name, const string &view_schema_name,
@@ -1770,11 +1781,9 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &v
 		add_location(base_name, {catalog_name, schema_name});
 		// Legacy original-SQL definitions can name a public parent MV while their delta
 		// metadata names its physical publication/backing relation in the internal schema.
-		auto owner = PublishedSourceViewName(base_name);
-		if (owner != base_name && !metadata.GetViewQuery(owner).empty()) {
-			auto public_name = metadata.GetViewSQLName(owner);
-			auto public_location = metadata.GetStoredViewLocation(owner, catalog_name, schema_name);
-			add_location(public_name, {public_location.catalog_name, public_location.schema_name});
+		if (auto public_source = ResolvePublicRefreshSource(metadata, base_name, catalog_name, schema_name)) {
+			add_location(public_source->Name().GetIdentifierName(),
+			             {public_source->Catalog().GetIdentifierName(), public_source->Schema().GetIdentifierName()});
 		}
 	}
 	Parser parser(*con.context);
