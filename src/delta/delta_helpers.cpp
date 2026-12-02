@@ -9,6 +9,9 @@
 #include "core/refresh_metadata.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/function/window/rows_functions.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
@@ -17,12 +20,14 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "storage/ducklake_scan.hpp"
 #include "storage/ducklake_table_entry.hpp"
@@ -141,6 +146,47 @@ unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optim
 	return nullptr;
 }
 
+static unique_ptr<LogicalOperator> CompactSparkFloatingRows(ClientContext &context, Binder &binder,
+                                                            unique_ptr<LogicalOperator> delta_node,
+                                                            vector<unique_ptr<Expression>> partitions,
+                                                            unique_ptr<BoundAggregateExpression> sum) {
+	OPENIVM_DEBUG_PRINT("[CompactDelta] Preserving Spark floating payloads through window compaction\n");
+	// Spark can normalize floating group outputs. Keep the representative input row and only aggregate its weight.
+	auto row_number = GetBuiltinWindowFunction(context, RowNumberFun::Name, {})->Bind(context);
+	row_number->OrderByMutable().emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+	                                          partitions.back()->Copy());
+	for (const auto &partition : partitions) {
+		row_number->PartitionsMutable().push_back(partition->Copy());
+	}
+	row_number->WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+	row_number->WindowEndMutable() = WindowBoundary::CURRENT_ROW_ROWS;
+	row_number->SetAlias(Identifier("openivm_row_number"));
+	auto net =
+	    make_uniq<BoundWindowExpression>(sum->GetReturnType(), make_uniq<BoundAggregateFunction>(sum->Function()),
+	                                     nullptr, std::move(sum->BindInfoMutable()));
+	net->GetChildrenMutable() = std::move(sum->GetChildrenMutable());
+	net->PartitionsMutable() = std::move(partitions);
+	net->OrderByMutable().push_back(row_number->OrderBy().front().Copy());
+	net->WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+	net->WindowEndMutable() = WindowBoundary::UNBOUNDED_FOLLOWING;
+	net->SetAlias(Identifier(openivm::MULTIPLICITY_COL));
+
+	auto window_index = binder.GenerateTableIndex();
+	auto window = make_uniq<LogicalWindow>(window_index);
+	window->expressions.push_back(std::move(net));
+	window->expressions.push_back(std::move(row_number));
+	window->children.push_back(std::move(delta_node));
+	window->ResolveOperatorTypes();
+	auto first = BoundComparisonExpression::Create(
+	    ExpressionType::COMPARE_EQUAL,
+	    make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(window_index, ProjectionIndex(1))),
+	    make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+	auto filter = make_uniq<LogicalFilter>(std::move(first));
+	filter->children.push_back(std::move(window));
+	filter->ResolveOperatorTypes();
+	return std::move(filter);
+}
+
 DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> delta_node,
                                    TableIndex output_table_index, ColumnBinding mul_binding) {
 	auto input_bindings = delta_node->GetColumnBindings();
@@ -150,10 +196,9 @@ DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, uniqu
 	}
 	idx_t base_col_count = input_bindings.size() - 1;
 
-	vector<unique_ptr<Expression>> aggregates;
-	aggregates.push_back(MakeAggregate(context, "sum",
-	                                   make_uniq<BoundColumnRefExpression>(input_types[base_col_count], mul_binding),
-	                                   openivm::MULTIPLICITY_COL));
+	auto sum =
+	    MakeAggregate(context, "sum", make_uniq<BoundColumnRefExpression>(input_types[base_col_count], mul_binding),
+	                  openivm::MULTIPLICITY_COL);
 	vector<unique_ptr<Expression>> groups;
 	// The <= mutant includes the multiplicity aggregate itself as a grouping key.
 	for (idx_t i = 0; i < base_col_count; i++) { // mull-ignore: cxx_lt_to_le
@@ -163,15 +208,31 @@ DeltaPlanFragment CompactDeltaNode(ClientContext &context, Binder &binder, uniqu
 	// under NOCASE), interval components ('1 month' and '30 days') and such values nested in composite types. Group
 	// by their identity too, so compaction never cancels a delete of one against an insert of the other.
 	Optimizer optimizer(binder, context);
+	const bool spark = openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::SPARK;
+	bool spark_floating = false;
 	for (idx_t i = 0; i < base_col_count; i++) {
-		auto identity = MakeValueIdentityExpression(
-		    context, optimizer, make_uniq<BoundColumnRefExpression>(input_types[i], input_bindings[i]));
+		const auto &type = input_types[i];
+		auto value = make_uniq<BoundColumnRefExpression>(type, input_bindings[i]);
+		const bool spark_floating_column =
+		    spark && TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
+		spark_floating |= spark_floating_column;
+		auto identity = spark_floating_column && type.IsNested()
+		                    ? BoundCastExpression::AddCastToType(context, std::move(value), LogicalType::VARCHAR)
+		                    : MakeValueIdentityExpression(context, optimizer, std::move(value));
 		if (identity) {
 			groups.push_back(std::move(identity));
 		}
 	}
-	auto aggregate = MakeGroupedAggregate(binder, std::move(groups), std::move(aggregates), std::move(delta_node));
-	const auto aggregate_mul_index = aggregate->groups.size();
+	idx_t aggregate_mul_index = groups.size();
+	unique_ptr<LogicalOperator> aggregate;
+	if (spark_floating) {
+		aggregate_mul_index = input_types.size();
+		aggregate = CompactSparkFloatingRows(context, binder, std::move(delta_node), std::move(groups), std::move(sum));
+	} else {
+		vector<unique_ptr<Expression>> aggregates;
+		aggregates.push_back(std::move(sum));
+		aggregate = MakeGroupedAggregate(binder, std::move(groups), std::move(aggregates), std::move(delta_node));
+	}
 
 	auto agg_bindings = aggregate->GetColumnBindings();
 	auto agg_types = aggregate->types;
