@@ -21,6 +21,71 @@ LOAD sqlite_scanner;
 statement ok
 ATTACH '__TEST_DIR__/ducklake_aggregate.db' AS dl (TYPE ducklake);
 
+# A standalone scalar aggregate updates the backing row and replaces its
+# published row in one lake snapshot, so readers never see an empty result.
+statement ok
+CREATE TABLE dl.atomic_source(id INT, amount INT);
+INSERT INTO dl.atomic_source VALUES (1, 10), (2, 20), (3, NULL);
+CREATE MATERIALIZED VIEW dl.atomic_total AS SELECT SUM(amount) AS total FROM dl.atomic_source;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'atomic_total';
+----
+1
+
+statement ok
+UPDATE dl.atomic_source SET amount = 11 WHERE id = 1;
+DELETE FROM dl.atomic_source WHERE id = 1;
+INSERT INTO dl.atomic_source VALUES (1, 17), (4, 100);
+DELETE FROM dl.atomic_source WHERE id = 4;
+CREATE TEMP TABLE publish_before AS SELECT id FROM dl.current_snapshot();
+
+statement ok
+PRAGMA refresh('dl.atomic_total');
+
+query III
+SELECT id - (SELECT id FROM publish_before),
+       (SELECT count(*) FROM (FROM dl.atomic_total EXCEPT ALL SELECT SUM(amount) FROM dl.atomic_source)),
+       (SELECT count(*) FROM (SELECT SUM(amount) FROM dl.atomic_source EXCEPT ALL FROM dl.atomic_total))
+FROM dl.current_snapshot();
+----
+1	0	0
+
+# A commit after publication still belongs to the source delta. The refresh must
+# retry before its watermark can advance past that commit.
+statement ok
+INSERT INTO dl.atomic_source VALUES (5, 8), (6, 9), (NULL, 10);
+UPDATE dl.atomic_source SET amount = 11 WHERE id = 5;
+DELETE FROM dl.atomic_source WHERE id = 6;
+SET openivm_profile_refresh = true;
+SET openivm_test_concurrent_sql = 'INSERT INTO dl.atomic_source VALUES (7, 12); UPDATE dl.atomic_source SET amount = 6 WHERE id = 5; DELETE FROM dl.atomic_source WHERE id = 2';
+SET openivm_test_fail_point = 'concurrent_commit_after_data';
+PRAGMA refresh('dl.atomic_total');
+RESET openivm_test_fail_point;
+RESET openivm_test_concurrent_sql;
+
+query III
+SELECT (SELECT count(DISTINCT refresh_id) FROM openivm_refresh_profile
+        WHERE view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'atomic_total')),
+       (SELECT count(*) FROM (FROM dl.atomic_total EXCEPT ALL SELECT SUM(amount) FROM dl.atomic_source)),
+       (SELECT count(*) FROM (SELECT SUM(amount) FROM dl.atomic_source EXCEPT ALL FROM dl.atomic_total));
+----
+2	0	0
+
+statement ok
+RESET openivm_profile_refresh;
+DELETE FROM dl.atomic_source WHERE id = 7;
+INSERT INTO dl.atomic_source VALUES (2, 1), (7, 3), (8, NULL);
+UPDATE dl.atomic_source SET amount = 4 WHERE id = 7;
+DELETE FROM dl.atomic_source WHERE id = 8;
+PRAGMA refresh('dl.atomic_total');
+
+query II
+SELECT (SELECT count(*) FROM (FROM dl.atomic_total EXCEPT ALL SELECT SUM(amount) FROM dl.atomic_source)),
+       (SELECT count(*) FROM (SELECT SUM(amount) FROM dl.atomic_source EXCEPT ALL FROM dl.atomic_total));
+----
+0	0
+
 # ==========================================
 # SUM + COUNT grouped aggregate
 # ==========================================
