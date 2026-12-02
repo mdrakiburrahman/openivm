@@ -36,6 +36,8 @@ struct GroupRecomputeDeltaSpec {
 };
 
 struct GroupRecomputeOutputOptions {
+	// Read value-identity types from the existing storage when the data table is created in this refresh.
+	string identity_source;
 	vector<string> data_columns;
 	vector<LogicalType> data_column_types;
 	bool indexed = false;
@@ -137,6 +139,10 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
                              GroupRecomputeAffectedMode affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF,
                              const string &affected_query_sql = "", bool has_source_deletes = true,
                              SqlDialect dialect = SqlDialect::DUCKDB, const GroupRecomputeOutputOptions &output = {});
+
+//! Whether an inner join reads a grouped, deduplicated, windowed, or LEFT/RIGHT JOIN input.
+//! ORDER BY/LIMIT inputs already provide signed row changes through CompileTopKDelta.
+bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join);
 
 /// Aux-state DBSP-correct DISTINCT pipeline. v0: single-source view, single SUM
 /// aggregate. Generates a multi-statement SQL batch:

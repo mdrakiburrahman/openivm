@@ -736,14 +736,30 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string data_table_bare = IncrementalTableNames::DataTableName(view_name);
 	bool shared_storage = target_is_native && SharesNativePublicationStorage(context, internal_catalog_name,
 	                                                                         internal_schema_name, view_name);
+	if (shared_storage && active_facts.target_dialect != SqlDialect::DUCKDB) {
+		throw NotImplementedException("Shared native publication requires DuckDB refresh SQL");
+	}
+	RefreshType view_query_type = metadata.GetViewType(view_name);
+	auto view_query_sql = metadata.GetViewQuery(view_name);
+	if (view_query_sql.empty()) {
+		throw ParserException("View not found! Please call IVM with a materialized view.");
+	}
+	// Older views can share storage even though their join needs a scoped recompute.
+	const bool split_shared_storage = shared_storage && view_query_type == RefreshType::SIMPLE_PROJECTION &&
+	                                  metadata.HasJoin(view_name) &&
+	                                  HasDerivedProjectionJoinInput(view_query_sql, false);
+	shared_storage &= !split_shared_storage;
 	if (shared_storage) {
-		if (active_facts.target_dialect != SqlDialect::DUCKDB) {
-			throw NotImplementedException("Shared native publication requires DuckDB refresh SQL");
-		}
 		data_table_bare = PublishedViewName(view_name);
 	}
 	string data_table = internal_catalog_prefix + SqlUtils::QuoteIdentifier(data_table_bare);
-	RefreshType view_query_type = metadata.GetViewType(view_name);
+	string split_storage_sql;
+	if (split_shared_storage) {
+		const auto published_data = internal_catalog_prefix + SqlUtils::QuoteIdentifier(PublishedViewName(view_name));
+		split_storage_sql = "DROP VIEW " + data_table + ";\nCREATE TABLE " + data_table + " AS SELECT * EXCLUDE (" +
+		                    openivm::PUBLISHED_ORDINAL_COL + ") FROM " + published_data + ";\n";
+		OPENIVM_DEBUG_PRINT("[UPSERT] Separating maintenance storage for derived join '%s'\n", view_name.c_str());
+	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] Looking up delta view '%s' in catalog '%s.%s'\n",
 	                    SqlUtils::DeltaName(view_name).c_str(), view_catalog_name.c_str(), view_schema_name.c_str());
 	optional_ptr<TableCatalogEntry> delta_view_catalog_entry;
@@ -769,9 +785,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    (view_query_type == RefreshType::WINDOW_PARTITION ||
 		     (view_query_type == RefreshType::SIMPLE_PROJECTION &&
 		      Settings::Get<DefaultCollationSetting>(context).empty()))) {
+			const auto stored_data_name = split_shared_storage ? PublishedViewName(view_name) : data_table_bare;
 			const auto &entry = Catalog::GetEntry<TableCatalogEntry>(
 			    planning_context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                                    Identifier(data_table_bare)));
+			                                    Identifier(stored_data_name)));
 			for (const auto &column : entry.GetColumns().Logical()) {
 				if (SqlUtils::IsCollatedString(column.Type(), "")) {
 					collated_data_types.emplace(column.Name().GetIdentifierName(), column.Type());
@@ -779,10 +796,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 		}
 		con.Rollback();
-	}
-	auto view_query_sql = metadata.GetViewQuery(view_name);
-	if (view_query_sql.empty()) {
-		throw ParserException("View not found! Please call IVM with a materialized view.");
 	}
 	OPENIVM_DEBUG_PRINT("[UPSERT] View: %s, Type: %d, Query: %s\n", view_name.c_str(), (int)view_query_type,
 	                    view_query_sql.c_str());
@@ -1075,8 +1088,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 		});
 	};
-	// Recompute the whole view. A recovery also clears the interruption marker; under the split protocol
-	// the marker stays durable until the recomputed state and its watermarks have both committed.
+	// Recompute the whole view, separating legacy storage before writing to it. Recovery clears the
+	// interruption marker once the recomputed state and its watermarks have both committed.
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
 		if (!view_time_travel_pins.Empty() && active_facts.target_dialect != SqlDialect::DUCKDB) {
@@ -1103,7 +1116,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		} else if (recovering) {
 			query += "\n" + in_progress_sql(false);
 		}
-		return query;
+		return split_storage_sql + query;
 	};
 	auto recovery_start = profile_now();
 	bool recover_with_cascade_delta = false;
@@ -1468,17 +1481,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                             internal_catalog_prefix, emit_cascade, affected_mode, affected_query,
 		                             has_source_deletes, active_facts.target_dialect, output);
 	};
-	auto compile_outer_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
-	                                   bool indexed = false) {
-		// Primary outer-join deltas do not name every NULL-extended row. The
-		// source-delta variants can discover both the matched and padded keys.
+	auto compile_join_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
+	                                  bool indexed = false) {
+		// The join's primary delta cannot name every changed key through a derived input.
+		// Compile the affected variants and skip primary delta production.
 		refresh_plan.refresh_type = RefreshType::GROUP_RECOMPUTE;
 		use_transient_mv_delta = false;
-		// Spark's split statements use the portable snapshot companion below.
-		const bool force_raw_delta =
-		    dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && active_facts.force_view_delta_cascade;
-		emit_cascade_delta_for_recompute = force_raw_delta && active_facts.target_dialect == SqlDialect::DUCKDB;
-		has_downstream |= force_raw_delta;
+		// Emit both affected row images for native raw consumers. A set difference would
+		// cancel SQL-equal values that a downstream expression can distinguish.
+		const bool projection = dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION;
+		has_downstream |= projection && active_facts.force_view_delta_cascade;
+		emit_cascade_delta_for_recompute =
+		    projection && has_downstream && active_facts.target_dialect == SqlDialect::DUCKDB;
 		bool scope_publication = !emit_cascade_delta_for_recompute &&
 		                         active_facts.target_dialect == SqlDialect::DUCKDB && !publication_query.empty() &&
 		                         !global_publication && std::all_of(keys.begin(), keys.end(), [&](const string &key) {
@@ -1486,6 +1500,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                                publication_columns.end();
 		                         });
 		GroupRecomputeOutputOptions output;
+		if (split_shared_storage) {
+			output.identity_source = internal_catalog_prefix + SqlUtils::QuoteIdentifier(PublishedViewName(view_name));
+		}
 		output.indexed = indexed;
 		output.publication_scope = scope_publication ? &retained_publication_scope : nullptr;
 		if (indexed || active_facts.target_dialect == SqlDialect::SPARK) {
@@ -1549,7 +1566,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			bool indexed = index_delta_view_catalog_entry && active_facts.target_dialect == SqlDialect::DUCKDB;
 			auto affected_mode = has_unstripped_having ? GroupRecomputeAffectedMode::CURRENT_DIFF
 			                                           : GroupRecomputeAffectedMode::SOURCE_DELTA;
-			upsert_query = compile_outer_recompute(group_cols, affected_mode, indexed);
+			upsert_query = compile_join_recompute(group_cols, affected_mode, indexed);
 			break;
 		}
 		bool having_insert_only = having_merge && aggregate_insert_only;
@@ -1740,10 +1757,13 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                                      true, shared_projection_net);
 			break;
 		}
-		if (source_has_left_join && !has_left_join && !has_full_outer &&
-		    !LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names)) {
-			upsert_query = compile_outer_recompute(SqlUtils::WithoutMultiplicity(column_names),
-			                                       GroupRecomputeAffectedMode::SOURCE_DELTA);
+		bool derived_input =
+		    split_shared_storage ||
+		    (metadata.HasJoin(view_name) && HasDerivedProjectionJoinInput(view_query_sql, source_has_left_join));
+		if (derived_input || (source_has_left_join && !has_left_join && !has_full_outer &&
+		                      !LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names))) {
+			upsert_query = compile_join_recompute(SqlUtils::WithoutMultiplicity(column_names),
+			                                      GroupRecomputeAffectedMode::SOURCE_DELTA);
 		} else if (!has_full_outer && !has_left_join &&
 		           TryBuildDuckLakeProjectionKeyRefresh(metadata, con, view_name, delta_table_names, data_table,
 		                                                view_query_sql, view_catalog_name, view_schema_name,
@@ -2160,7 +2180,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	    aggregate_outcome.handled_cascade_delta || emit_cascade_delta_for_recompute;
 	bool split_safe_full_refresh_cascade =
 	    dispatch_refresh_type == RefreshType::FULL_REFRESH && active_facts.target_dialect == SqlDialect::SPARK;
-	bool split_safe_snapshot_cascade = false;
+	bool snapshot_cascade_is_netted = false;
 	auto build_snapshot_companion = [&]() {
 		auto dialect = active_facts.target_dialect;
 		auto rows = BuildSignedRowLists(column_names, "", "", dialect);
@@ -2195,8 +2215,26 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				user_cols = StringUtil::Join(encoded, ", ");
 				decoded_cols = StringUtil::Join(decoded, ", ");
 			}
-			split_safe_snapshot_cascade = true;
+		} else if (dialect == SqlDialect::DUCKDB) {
+			const auto collation = Settings::Get<DefaultCollationSetting>(context);
+			for (idx_t i = 0; i < column_names.size(); i++) {
+				const auto &name = column_names[i];
+				if (name == openivm::MULTIPLICITY_COL) {
+					continue;
+				}
+				const auto type = collated_data_types.find(name);
+				auto witness = SqlUtils::ValueIdentitySQL(
+				    SqlUtils::QuoteIdentifier(name), type == collated_data_types.end() ? column_types[i] : type->second,
+				    collation);
+				if (!witness.empty()) {
+					if (decoded_cols.empty()) {
+						decoded_cols = user_cols;
+					}
+					user_cols += ", " + witness;
+				}
+			}
 		}
+		snapshot_cascade_is_netted = true;
 		auto difference = [&](const string &positive, const string &negative) {
 			string query = "(SELECT " + user_cols + " FROM " + positive + " EXCEPT ALL SELECT " + user_cols + " FROM " +
 			               negative + ")";
@@ -2413,9 +2451,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 	}
 	if (has_downstream) {
-		// The Spark snapshot difference is already netted and keeps floating representations.
+		// The snapshot difference already nets rows by their value identity.
 		if (skip_empty_enabled && !recompute_handles_own_cascade_delta && !split_safe_full_refresh_cascade &&
-		    !split_safe_snapshot_cascade) {
+		    !snapshot_cascade_is_netted) {
 			compact_delta_view_query =
 			    BuildCompactDeltaViewSQL(view_name, delta_view_name, column_names, delta_ts_filter);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compact delta-view query:\n%s\n", compact_delta_view_query.c_str());
@@ -2600,9 +2638,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		*out_post_meta = meta_post_sql;
 	}
 	auto build_program = [&](const string &upsert) {
-		string data_sql = transient_delta_preamble + pre_companion + delta_query + "\n" + companion_query + "\n" +
-		                  upsert + "\n" + post_companion + publication_sql + compact_delta_view_query +
-		                  delete_from_view_query + "\n";
+		string data_sql = split_storage_sql + transient_delta_preamble + pre_companion + delta_query + "\n" +
+		                  companion_query + "\n" + upsert + "\n" + post_companion + publication_sql +
+		                  compact_delta_view_query + delete_from_view_query + "\n";
 		if (use_full_recompute) {
 			data_sql = publish_shared_full_refresh(std::move(data_sql));
 		}
