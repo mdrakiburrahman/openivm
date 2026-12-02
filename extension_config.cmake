@@ -15,9 +15,18 @@ duckdb_extension_statically_link(icu)
 # no previously installed extension is available. Only vcpkg-enabled builds
 # have DuckLake's roaring dependency; the PostgreSQL and tidy jobs do not.
 if(VCPKG_BUILD AND NOT CLANG_TIDY)
-    duckdb_extension_load(ducklake
-        SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/third_party/lpts/third_party/ducklake
-    )
+    if(DUCKDB_VERSION_NUMBER VERSION_GREATER_EQUAL "2.0.1")
+        # DuckDB 2.0.1 can plan a batch COPY for DuckLake writes. Use the
+        # matching DuckLake revision, which handles both COPY operators.
+        duckdb_extension_load(ducklake
+            GIT_URL https://github.com/duckdb/ducklake.git
+            GIT_TAG 1f386d5185002281360be5b51771da273a72f1d5
+        )
+    else()
+        duckdb_extension_load(ducklake
+            SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/third_party/lpts/third_party/ducklake
+        )
+    endif()
 endif()
 
 # Any extra extensions that should be built
