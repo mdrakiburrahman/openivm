@@ -5,6 +5,8 @@
 #include "compile_facts.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
+#include "core/parser_plan_helpers.hpp"
+#include "core/plan_rewrite.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
 #include "core/time_travel_pins.hpp"
@@ -331,10 +333,19 @@ protected:
 	}
 };
 
+static void AddRepairScanGuard(AstNode &node, const string &guard) {
+	if (auto scan = dynamic_cast<AstGetNode *>(&node)) {
+		scan->table_filters.push_back(guard);
+	}
+	for (auto &child : node.children) {
+		AddRepairScanGuard(*child, guard);
+	}
+}
+
 static string RenderStoredViewQueryForDialect(Connection &con, const string &view_query_sql,
                                               const vector<string> &output_names, SqlDialect dialect,
                                               const openivm::TimeTravelPins &time_travel_pins,
-                                              bool infer_spark_case_null_type = false) {
+                                              bool infer_spark_case_null_type = false, const string &scan_guard = "") {
 	string rendered;
 	con.context->RunFunctionInTransaction([&]() {
 		auto &context = *con.context;
@@ -355,10 +366,35 @@ static string RenderStoredViewQueryForDialect(Connection &con, const string &vie
 		auto ast = LogicalPlanToAst(context, plan, dialect,
 		                            dialect == SqlDialect::DUCKDB ? SnapshotResolver() : time_travel_pins.Resolver(),
 		                            CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
+		if (!scan_guard.empty()) {
+			AddRepairScanGuard(*ast, scan_guard);
+		}
 		auto cte_list = AstToCteList(*ast, dialect);
 		rendered = cte_list->ToQuery(true, output_names);
 	});
 	return SqlUtils::StripTrailingSemicolon(rendered);
+}
+
+static DerivedAggregateOutputInfo BindStoredScalarOutputs(Connection &con, const string &view_query_sql,
+                                                          const vector<string> &output_names,
+                                                          const string &current_catalog) {
+	DerivedAggregateOutputInfo outputs;
+	con.context->RunFunctionInTransaction([&]() {
+		auto statement = SqlUtils::TryParseSelect(view_query_sql);
+		if (!statement) {
+			return;
+		}
+		auto &context = *con.context;
+		Planner planner(context);
+		planner.CreatePlan(std::move(statement));
+		InlineCtesIfPresent(context, *planner.binder, planner.plan);
+		planner.plan->ResolveOperatorTypes();
+		if (planner.plan->GetColumnBindings().size() == output_names.size()) {
+			auto facts = BuildCreateMVPlanFacts(planner.plan.get(), current_catalog);
+			outputs = ExtractDerivedAggregateOutputs(context, *planner.plan, facts, output_names, {});
+		}
+	});
+	return outputs;
 }
 
 struct TrackedSourceInput {
@@ -617,7 +653,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
                           RefreshCostEstimate *out_adaptive_estimate, const openivm::CompileFacts *facts_in,
                           Connection *metadata_connection, ProjectionDeleteRetryPlan *delete_retry_plan,
                           bool write_query_file, vector<string> *deferred_cleanup,
-                          shared_ptr<const RefreshMetadata::ViewRecord> view_record) {
+                          shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair) {
 	// Cross-system programs journal refresh_in_progress only through these outputs.
 	if (cross_system && (!out_pre_meta || !out_post_meta)) {
 		throw InternalException("OpenIVM cross-system refresh compilation requires pre/post metadata outputs");
@@ -1406,6 +1442,22 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	refresh_plan.delta_flags = fast_paths;
 	auto agg_types = metadata.GetAggregateTypes(view_name);
 	auto derived_output_info = metadata.GetDerivedAggregateOutputs(view_name);
+	string scalar_outputs_metadata_sql;
+	if (dispatch_refresh_type == RefreshType::SIMPLE_AGGREGATE && !has_minmax &&
+	    ScalarAggregateNeedsOutputBindings(column_names, derived_output_info)) {
+		auto columns = SqlUtils::WithoutMultiplicity(column_names);
+		derived_output_info = BindStoredScalarOutputs(con, view_query_sql, columns, default_db);
+		if (!derived_output_info.complete || ScalarAggregateNeedsOutputBindings(columns, derived_output_info)) {
+			throw BinderException("Could not resolve legacy scalar aggregate outputs for '%s'", view_name);
+		}
+		OPENIVM_DEBUG_PRINT("[UPSERT] Recovered bound scalar aggregate outputs for %s\n", view_name.c_str());
+		if (!active_facts.compile_only && view_record && view_record->view.count("derived_aggregate_outputs_json")) {
+			scalar_outputs_metadata_sql =
+			    "UPDATE " + views_metadata_table + " SET derived_aggregate_outputs_json = " +
+			    Value(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info)).ToSQLString() +
+			    " WHERE view_name = " + Value(view_name).ToSQLString() + ";\n";
+		}
+	}
 	DerivedAggregateOutputRenderer render_derived_output;
 	if (active_facts.target_dialect != SqlDialect::DUCKDB && !derived_output_info.outputs.empty()) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Rendering %zu derived aggregate outputs in the target dialect\n",
@@ -1530,6 +1582,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	    !source_has_full_outer && !group_cols.empty() && !group_recompute_sources.empty()) {
 		aggregate_recompute_delta_specs = build_group_recompute_specs();
 	}
+	auto repair_guard = NonFiniteRepairGuard::NONE;
+	if (guard_nonfinite_repair && !active_facts.compile_only && active_facts.target_dialect == SqlDialect::DUCKDB) {
+		// Only use RETURNING on native backing data. DuckLake writes do not support it.
+		repair_guard =
+		    direct_native_refresh || target_is_native ? NonFiniteRepairGuard::RETURNING : NonFiniteRepairGuard::PROBE;
+	}
+
+	AggregateRepairQueryRenderer render_repair_query;
+	if (active_facts.target_dialect != SqlDialect::DUCKDB) {
+		render_repair_query = [&](const string &query, const string &scan_guard) {
+			return RenderStoredViewQueryForDialect(con, query, SqlUtils::WithoutMultiplicity(column_names),
+			                                       active_facts.target_dialect, view_time_travel_pins,
+			                                       /*infer_spark_case_null_type=*/false, scan_guard);
+		};
+	}
 
 	auto aggregate_options = [&](bool aggregate_has_minmax, bool aggregate_insert_only_flag) {
 		AggregateGroupsOptions options;
@@ -1553,6 +1620,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.derived_output_expressions_complete = derived_output_info.complete;
 		options.column_types = column_types;
 		options.dialect = active_facts.target_dialect;
+		options.nonfinite_repair_guard = repair_guard;
+		options.render_repair_query = render_repair_query;
 		return options;
 	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
@@ -1811,7 +1880,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		} else {
 			upsert_query = CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
 			                                       internal_catalog_prefix, column_types, derived_output_info,
-			                                       render_derived_output);
+			                                       render_derived_output, active_facts.target_dialect, repair_guard,
+			                                       render_repair_query);
 		}
 		break;
 	}
@@ -1921,9 +1991,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					                                        active_facts.target_dialect, {});
 				};
 			}
-			upsert_query =
-			    CompileDistinctIncremental(view_name, aux_meta, source_input.delta_sql, source_input.last_update,
-			                               column_names, options, derived_output_info, render_input_expression);
+			upsert_query = CompileDistinctIncremental(view_name, aux_meta, source_input.delta_sql,
+			                                          source_input.last_update, column_names, std::move(options),
+			                                          derived_output_info, render_input_expression, input_relation);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: "
 			                    "DISTINCT_INCREMENTAL (%zu distinct cols, "
 			                    "%zu group cols, sum_arg=%s, sum_out=%s)\n",
@@ -2626,7 +2696,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// remove only rows consumed by all views. Cross-catalog cleanup remains deferred
 	// until commit by BuildDeltaCleanupSQL.
 	string meta_post_sql = update_timestamp_query + snapshot_update_query + "\n" + delete_from_delta_table_query +
-	                       (direct_native_refresh ? "" : in_progress_sql(false));
+	                       scalar_outputs_metadata_sql + (direct_native_refresh ? "" : in_progress_sql(false));
 	OPENIVM_DEBUG_PRINT("[UPSERT] Source delta cleanup follows consumer watermark updates for '%s'\n",
 	                    view_name.c_str());
 	if (active_facts.target_dialect == SqlDialect::SPARK) {

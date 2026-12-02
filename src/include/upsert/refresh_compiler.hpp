@@ -52,6 +52,9 @@ struct WindowPartitionDeltaSpec {
 	string source_column;
 };
 
+enum class NonFiniteRepairGuard { NONE, RETURNING, PROBE };
+using AggregateRepairQueryRenderer = std::function<string(const string &, const string &)>;
+
 struct AggregateGroupsOptions {
 	//! The data table's unique group-key index; without it (DuckLake) keys come from group_column_names.
 	optional_ptr<CatalogEntry> unique_index;
@@ -79,6 +82,8 @@ struct AggregateGroupsOptions {
 	bool derived_output_expressions_complete = false;
 	vector<string> preserved_side_cols;
 	bool force_group_recompute = false;
+	NonFiniteRepairGuard nonfinite_repair_guard = NonFiniteRepairGuard::NONE;
+	AggregateRepairQueryRenderer render_repair_query;
 	SqlDialect dialect = SqlDialect::DUCKDB;
 };
 
@@ -89,12 +94,21 @@ struct AggregateGroupsOutcome {
 
 string CompileAggregateGroups(const string &view_name, const vector<string> &column_names,
                               const AggregateGroupsOptions &options, AggregateGroupsOutcome *outcome = nullptr);
+bool ScalarAggregateNeedsOutputBindings(const vector<string> &column_names,
+                                        const DerivedAggregateOutputInfo &derived_outputs);
+
+constexpr const char *NONFINITE_REPAIR_FLAG = "openivm_nonfinite_aggregate";
+constexpr const char *NONFINITE_REPAIR_MARKER = "/* openivm_nonfinite_aggregate_repair */";
+
 string CompileSimpleAggregates(const string &view_name, const vector<string> &column_names,
                                const string &view_query_sql = "", bool has_minmax = false,
                                const string &delta_ts_filter = "", const string &catalog_prefix = "",
                                const vector<LogicalType> &column_types = {},
                                const DerivedAggregateOutputInfo &derived_outputs = {},
-                               const DerivedAggregateOutputRenderer &render_derived_output = {});
+                               const DerivedAggregateOutputRenderer &render_derived_output = {},
+                               SqlDialect dialect = SqlDialect::DUCKDB,
+                               NonFiniteRepairGuard repair_guard = NonFiniteRepairGuard::NONE,
+                               const AggregateRepairQueryRenderer &render_repair_query = {});
 string CompileProjectionsFilters(ClientContext &context, SqlDialect dialect, const string &view_name,
                                  const vector<string> &column_names, const vector<LogicalType> &column_types,
                                  const string &delta_ts_filter = "", const string &catalog_prefix = "",
@@ -166,9 +180,10 @@ bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join);
 /// `sum_out` identifies the raw SUM output when metadata has no input lineage.
 string CompileDistinctIncremental(const string &view_name, const RefreshMetadata::DistinctAuxMeta &meta,
                                   const string &delta_source, const string &last_update,
-                                  const vector<string> &column_names, const AggregateGroupsOptions &options,
+                                  const vector<string> &column_names, AggregateGroupsOptions options,
                                   const DerivedAggregateOutputInfo &derived_outputs,
-                                  const std::function<string(const string &)> &render_input_expression = {});
+                                  const std::function<string(const string &)> &render_input_expression,
+                                  const string &selected_input_relation);
 string DistinctSelectionInputSQL(const RefreshMetadata::DistinctAuxMeta &meta, const string &candidate_table);
 string BuildDistinctSelectionCreateSQL(const string &target_table, const RefreshMetadata::DistinctAuxMeta &meta,
                                        const string &candidate_table);

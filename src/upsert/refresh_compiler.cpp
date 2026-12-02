@@ -1580,6 +1580,91 @@ static unordered_map<string, string> DetectIndexedStateColumns(const vector<stri
 	return result;
 }
 
+static string NonFiniteAggregatePredicate(const vector<string> &columns,
+                                          const std::function<string(const string &)> &value, SqlDialect dialect) {
+	vector<string> tests;
+	for (auto &column : columns) {
+		auto expression = value(column);
+		if (dialect == SqlDialect::DUCKDB) {
+			tests.push_back("NOT isfinite(" + expression + ")");
+		} else if (dialect == SqlDialect::POSTGRES) {
+			tests.push_back("((" + expression + ") = CAST('NaN' AS DOUBLE PRECISION) OR abs(" + expression +
+			                ") = CAST('Infinity' AS DOUBLE PRECISION))");
+		} else {
+			tests.push_back("(isnan(" + expression + ") OR abs(" + expression + ") = CAST('Infinity' AS DOUBLE))");
+		}
+	}
+	return StringUtil::Join(tests, " OR ");
+}
+
+static string NonFiniteAggregatePredicate(const vector<string> &columns, const string &alias, SqlDialect dialect) {
+	return NonFiniteAggregatePredicate(
+	    columns, [&](const string &column) { return alias + DialectQuoteIdent(column, dialect); }, dialect);
+}
+
+static string CompileNonFiniteAggregateRepair(const string &data_table, const string &view_query_sql,
+                                              const string &delta, const string &timestamp_filter,
+                                              const vector<string> &columns, const vector<string> &keys,
+                                              const vector<string> &floating_states, NonFiniteRepairGuard guard,
+                                              SqlDialect dialect, const AggregateRepairQueryRenderer &render_query,
+                                              const unordered_map<string, string> &repaired_outputs = {}) {
+	if (floating_states.empty() || view_query_sql.empty()) {
+		return "";
+	}
+	auto key_match = [&](const string &left, const string &right) {
+		if (keys.empty()) {
+			return string("true");
+		}
+		return StringUtil::Join(keys, keys.size(), " AND ", [&](const string &key) {
+			auto name = DialectQuoteIdent(key, dialect);
+			return left + "." + name + " IS NOT DISTINCT FROM " + right + "." + name;
+		});
+	};
+	vector<string> assignments;
+	for (auto &column : columns) {
+		if (std::find(keys.begin(), keys.end(), column) == keys.end() && column != openivm::MULTIPLICITY_COL) {
+			auto name = DialectQuoteIdent(column, dialect);
+			auto output = repaired_outputs.find(column);
+			assignments.push_back(name + " = " +
+			                      (output == repaired_outputs.end() ? "openivm_repaired." + name : output->second));
+		}
+	}
+	// The materialized delta includes retractions caused by join membership.
+	auto affected = "SELECT 1 FROM " + delta + " openivm_changed WHERE " + key_match("openivm_bad", "openivm_changed");
+	if (!timestamp_filter.empty()) {
+		affected += " AND (" + timestamp_filter + ")";
+	}
+	auto bad_state = NonFiniteAggregatePredicate(floating_states, "openivm_bad.", dialect);
+	auto affected_bad_rows =
+	    " FROM " + data_table + " openivm_bad WHERE (" + bad_state + ") AND EXISTS (" + affected + ")";
+	auto affected_bad = "SELECT 1" + affected_bad_rows;
+	string query;
+	if (guard == NonFiniteRepairGuard::PROBE) {
+		query = "SELECT EXISTS (" + affected_bad + ") AS " + NONFINITE_REPAIR_FLAG + ";\n";
+	}
+	if (guard != NonFiniteRepairGuard::NONE) {
+		query += string(NONFINITE_REPAIR_MARKER) + "\n";
+	}
+	string scope_cte, scan_guard;
+	if (dialect != SqlDialect::DUCKDB && render_query) {
+		// Exports execute as SQL statements. Use the same runtime scope to guard source scans and repair rows.
+		auto scope_columns = keys.empty() ? "1" : StringUtil::Join(keys, keys.size(), ", ", [&](const string &key) {
+			return "openivm_bad." + DialectQuoteIdent(key, dialect);
+		});
+		scope_cte = "WITH openivm_repair_scope AS (SELECT " + scope_columns + affected_bad_rows + ") ";
+		scan_guard = "EXISTS (SELECT 1 FROM openivm_repair_scope)";
+		affected_bad = "SELECT 1 FROM openivm_repair_scope openivm_bad WHERE true";
+		OPENIVM_DEBUG_PRINT("[UPSERT] Guarded compiled non-finite repair scans\n");
+	}
+	auto repair_source =
+	    SqlUtils::StripTrailingSemicolon(render_query ? render_query(view_query_sql, scan_guard) : view_query_sql);
+	return query + "MERGE INTO " + data_table + " openivm_target USING (" + scope_cte +
+	       "SELECT openivm_fresh.* FROM (" + repair_source + ") openivm_fresh WHERE EXISTS (" + affected_bad + " AND " +
+	       key_match("openivm_fresh", "openivm_bad") + ")) openivm_repaired ON " +
+	       key_match("openivm_target", "openivm_repaired") + " WHEN MATCHED THEN UPDATE SET " +
+	       StringUtil::Join(assignments, ", ") + ";\n";
+}
+
 // SQL equality merges -0.0 and +0.0 into one group, and neither the incremental MERGE nor the
 // keyed upsert rewrites a matched key. Keep a stored zero key's sign while that sign has support and
 // flip it once its last supporting row disappears. Only groups in the delta can lose support, which
@@ -1840,7 +1925,20 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		                    view_name.c_str());
 	}
 	if (has_orphan_derived || has_computed_over_derived) {
-		needs_group_recompute = true;
+		// Metadata can contain a formula for one projection while omitting a
+		// renamed AVG. Every output needs a known aggregate or finalizer.
+		bool all_outputs_bound = false;
+		if (use_derived_output_merge) {
+			unordered_set<string> bound_outputs;
+			for (auto &input : options.aggregate_inputs) {
+				bound_outputs.insert(SqlUtils::QuoteIdentifier(input.output_column));
+			}
+			all_outputs_bound = std::all_of(aggregates.begin(), aggregates.end(), [&](const string &column) {
+				return bound_outputs.count(column) || decomp.derived_cols.count(column) ||
+				       quoted_derived_output_expressions.count(column);
+			});
+		}
+		needs_group_recompute |= !all_outputs_bound;
 	}
 
 	// has_minmax=true is set by TWO unrelated conditions in the classifier:
@@ -2108,6 +2206,29 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		}
 	}
 
+	vector<string> floating_states;
+	for (idx_t i = 0; i < column_names.size() && i < options.column_types.size(); i++) {
+		auto &name = column_names[i];
+		auto column = SqlUtils::QuoteIdentifier(name);
+		auto aggregate = col_agg_type.find(column);
+		bool extremum = aggregate != col_agg_type.end() && (aggregate->second == "min" || aggregate->second == "max");
+		if (options.column_types[i].IsFloating() && !keys_set.count(name) &&
+		    !quoted_derived_output_expressions.count(column) && !derived_cols.count(column) &&
+		    updated_column_expressions.count(name) && !extremum) {
+			floating_states.push_back(name);
+		}
+	}
+	auto defer_nonfinite_finalization = [&](const unordered_map<string, string> &values, const string &expression) {
+		if (floating_states.empty() || options.view_query_sql.empty()) {
+			return expression;
+		}
+		auto nonfinite = NonFiniteAggregatePredicate(
+		    floating_states, [&](const string &column) { return values.at(column); }, options.dialect);
+		// The repair evaluates the output against fresh state. Do not evaluate
+		// expressions such as casts against the transient NaN from signed updates.
+		return "CASE WHEN " + nonfinite + " THEN NULL ELSE " + expression + " END";
+	};
+
 	// Delta evaluates the selected MERGE action. Reuse its lookup when the key
 	// needs no stored representative or outer-join state.
 	const bool finalize_in_actions = options.spark_merge_actions && insert_only && !has_match_count &&
@@ -2142,7 +2263,8 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				auto derived = quoted_derived_output_expressions.find(column);
 				if (derived != quoted_derived_output_expressions.end()) {
 					auto expression = render_finalized(derived->second, updated_column_expressions, group_count);
-					projections.push_back(expression + " AS " + column);
+					projections.push_back(defer_nonfinite_finalization(updated_column_expressions, expression) +
+					                      " AS " + column);
 				}
 			}
 			// DuckDB may evaluate INSERT expressions for matched rows. Use the
@@ -2167,8 +2289,12 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		if (derived != quoted_derived_output_expressions.end()) {
 			update_set += column + " = ";
 			if (finalize_in_actions) {
-				update_set += render_finalized(derived->second, updated_column_expressions, group_count);
-				insert_vals += render_finalized(derived->second, inserted_column_expressions, inserted_count);
+				update_set += defer_nonfinite_finalization(
+				    updated_column_expressions,
+				    render_finalized(derived->second, updated_column_expressions, group_count));
+				insert_vals += defer_nonfinite_finalization(
+				    inserted_column_expressions,
+				    render_finalized(derived->second, inserted_column_expressions, inserted_count));
 			} else {
 				update_set += "d." + column;
 				insert_vals += "d." + column;
@@ -2324,11 +2450,30 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		insert_condition = " AND COALESCE(d." + count_star_anchor + ", 0) <> 0";
 	}
 	string key_insert_values = SqlUtils::JoinQualifiedQuotedColumns(keys, "d");
+	unordered_map<string, string> repaired_outputs;
+	if (!floating_states.empty() && !quoted_derived_output_expressions.empty()) {
+		unordered_map<string, string> inputs;
+		for (auto &name : column_names) {
+			auto prefix = keys_set.count(name) ? "openivm_target." : "openivm_repaired.";
+			inputs[name] = prefix + DialectQuoteIdent(name, options.dialect);
+		}
+		for (auto &output : quoted_derived_output_expressions) {
+			repaired_outputs[aggregate_raw_names.at(output.first)] = render_finalized(output.second, inputs, "");
+		}
+	}
+	auto repair = CompileNonFiniteAggregateRepair(data_table, options.view_query_sql, delta_view, delta_ts_filter,
+	                                              column_names, keys, floating_states, options.nonfinite_repair_guard,
+	                                              options.dialect, options.render_repair_query, repaired_outputs);
+	string returning;
+	if (!repair.empty() && options.nonfinite_repair_guard == NonFiniteRepairGuard::RETURNING) {
+		returning = " RETURNING (" + NonFiniteAggregatePredicate(floating_states, "v.", options.dialect) + ") AS " +
+		            NONFINITE_REPAIR_FLAG;
+	}
 	string merge_query = "WITH refresh_cte AS (\n" + cte_body + ")\n" + "MERGE INTO " + data_table + " v USING " +
 	                     merge_source + " d\nON " + on_clause + delete_empty_groups +
 	                     "\nWHEN MATCHED THEN UPDATE SET " + update_set + "\nWHEN NOT MATCHED" + insert_condition +
-	                     " THEN INSERT (" + insert_cols + ") VALUES (" + key_insert_values + ", " + insert_vals +
-	                     ");\n" + sign_fixup;
+	                     " THEN INSERT (" + insert_cols + ") VALUES (" + key_insert_values + ", " + insert_vals + ")" +
+	                     returning + ";\n" + sign_fixup;
 
 	string upsert_query = merge_query + "\n";
 	bool rowid_available = std::none_of(column_names.begin(), column_names.end(), [](const string &column) {
@@ -2349,6 +2494,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		               " FROM " + matched + " d WHERE d." + target_rowid + " IS NULL;\n" + "DROP TABLE " + matched +
 		               ";\n";
 	}
+	upsert_query += repair;
 	if (insert_only && options.cascade_delta_specs && options.inline_cascade_delta) {
 		// The inline companion emitted by refresh_sql.cpp is a compact aggregate-delta
 		// encoding (-1 NULL marker + positive delta). That is enough for downstream SUM/COUNT,
@@ -2362,7 +2508,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 		                                                  view_name + "_merge", /*persistent_scratch=*/true);
 		upsert_query = "DELETE FROM " + delta_view + " WHERE " + marker_predicate +
 		               (delta_ts_filter.empty() ? "" : " AND " + delta_ts_filter) + ";\n" + signed_delta.snapshot +
-		               merge_query + "\n" + signed_delta.publish;
+		               merge_query + "\n" + repair + signed_delta.publish;
 	}
 
 	if (!count_cols.empty() && !merge_removes_empty_groups) {
@@ -2372,11 +2518,46 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 	return upsert_query;
 }
 
+bool ScalarAggregateNeedsOutputBindings(const vector<string> &column_names,
+                                        const DerivedAggregateOutputInfo &derived_outputs) {
+	if (std::none_of(column_names.begin(), column_names.end(),
+	                 [](const string &name) { return StringUtil::StartsWith(name, openivm::SUM_COL_PREFIX); })) {
+		return false;
+	}
+	case_insensitive_set_t bound_names;
+	if (derived_outputs.complete) {
+		for (auto &input : derived_outputs.inputs) {
+			bound_names.insert(input.output_column);
+		}
+		for (auto &output : derived_outputs.outputs) {
+			bound_names.insert(output.output_column);
+		}
+	}
+	const string *unbound = nullptr;
+	for (auto &name : column_names) {
+		if (!IncrementalTableNames::IsInternalColumn(name) && !bound_names.count(name)) {
+			if (unbound) {
+				return true;
+			}
+			unbound = &name;
+		}
+	}
+	if (!unbound) {
+		return false;
+	}
+	// Legacy metadata omitted direct decomposed outputs. A single unresolved column can
+	// use the one matching pair of helpers; multiple pairs can also have swapped aliases.
+	auto decomp = DetectDerivedAggColumns(column_names);
+	return decomp.derived_cols.size() != 1 || !decomp.derived_cols.count(*unbound);
+}
+
 string CompileSimpleAggregates(const string &view_name, const vector<string> &column_names,
                                const string &view_query_sql, bool has_minmax, const string &delta_ts_filter,
                                const string &catalog_prefix, const vector<LogicalType> &column_types,
                                const DerivedAggregateOutputInfo &derived_outputs,
-                               const DerivedAggregateOutputRenderer &render_derived_output) {
+                               const DerivedAggregateOutputRenderer &render_derived_output, SqlDialect dialect,
+                               NonFiniteRepairGuard repair_guard,
+                               const AggregateRepairQueryRenderer &render_repair_query) {
 	string data_table = catalog_prefix + SqlUtils::QuoteIdentifier(IncrementalTableNames::DataTableName(view_name));
 	unordered_set<string> derived_columns;
 	if (derived_outputs.complete) {
@@ -2419,6 +2600,12 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 	auto &d_sum = decomp.sum_cols;
 	auto &d_sum_sq = decomp.sum_sq_cols;
 	auto &d_count = decomp.count_cols;
+	if (derived_outputs.complete) {
+		for (auto &input : derived_outputs.inputs) {
+			// A real additive output can have the same name as a decomposed helper's suffix.
+			d_derived.erase(input.output_column);
+		}
+	}
 
 	// Single CTE consolidates all delta columns in one pass.
 	string cte = "WITH openivm_delta AS (\n  SELECT ";
@@ -2430,21 +2617,22 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 			continue; // skip multiplicity and derived columns (AVG, STDDEV, VARIANCE)
 		}
 		string column = SqlUtils::QuoteIdentifier(raw_col);
+		string delta_column = SqlUtils::QuoteIdentifier("d_" + raw_col);
 		if (!first) {
 			cte += ",\n    ";
 			update_set += ",\n  ";
 		}
 		first = false;
 		// Z-set bag-aware sum: weight w∈ℤ scales the column value before SUM.
-		cte += "SUM(" + mul + " * " + column + ") AS d_" + column;
+		cte += "SUM(" + mul + " * " + column + ") AS " + delta_column;
 		auto sum_count = sum_null_count_cols.find(column);
 		if (sum_count == sum_null_count_cols.end()) {
-			update_set +=
-			    column + " = COALESCE(" + column + ", 0) + COALESCE((SELECT d_" + column + " FROM openivm_delta), 0)";
+			update_set += column + " = COALESCE(" + column + ", 0) + COALESCE((SELECT " + delta_column +
+			              " FROM openivm_delta), 0)";
 		} else {
 			string count_col = sum_count->second;
 			string updated_sum =
-			    "COALESCE(" + column + ", 0) + COALESCE((SELECT d_" + column + " FROM openivm_delta), 0)";
+			    "COALESCE(" + column + ", 0) + COALESCE((SELECT " + delta_column + " FROM openivm_delta), 0)";
 			string updated_count =
 			    "COALESCE(" + count_col + ", 0) + COALESCE((SELECT d_" + count_col + " FROM openivm_delta), 0)";
 			update_set += column + " = " + BuildNullableSum(updated_sum, updated_count);
@@ -2454,11 +2642,28 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 
 	string result = first ? "" : cte + "UPDATE " + data_table + " SET\n  " + update_set + ";\n";
 
+	// Only the additive state can lose information during the signed update.
+	vector<string> floating_states;
+	for (idx_t i = 0; i < column_names.size() && i < column_types.size(); i++) {
+		auto &name = column_names[i];
+		if (column_types[i].IsFloating() && !d_derived.count(name) && !derived_columns.count(name)) {
+			floating_states.push_back(name);
+		}
+	}
+	auto repair = CompileNonFiniteAggregateRepair(data_table, view_query_sql, delta_view, delta_ts_filter, column_names,
+	                                              {}, floating_states, repair_guard, dialect, render_repair_query);
+	if (!repair.empty() && repair_guard == NonFiniteRepairGuard::RETURNING && !result.empty()) {
+		result.insert(result.rfind(';'), " RETURNING (" + NonFiniteAggregatePredicate(floating_states, "", dialect) +
+		                                     ") AS " + NONFINITE_REPAIR_FLAG);
+	}
+	result += repair;
+
 	// Recompute derived columns (AVG, STDDEV/VARIANCE) from updated hidden columns
 	for (auto &entry : d_sum) {
 		auto &alias = entry.first;
 		auto &sum_col = entry.second;
-		if (!d_count.count(alias) || derived_columns.count(alias)) {
+		if (!d_derived.count(alias) || derived_columns.count(alias) ||
+		    std::find(column_names.begin(), column_names.end(), alias) == column_names.end()) {
 			continue;
 		}
 		string count_col = d_count[alias];
@@ -2469,10 +2674,11 @@ string CompileSimpleAggregates(const string &view_name, const vector<string> &co
 			bool is_pop = decomp.is_population.count(alias) && decomp.is_population.at(alias);
 			bool do_sqrt = decomp.needs_sqrt.count(alias) && decomp.needs_sqrt.at(alias);
 			string formula = BuildGuardedVarianceFormula(sum_col, sum_sq_col, count_col, is_pop, do_sqrt);
-			result += "UPDATE " + data_table + " SET " + alias + " = " + formula + ";\n";
+			result += "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias) + " = " + formula + ";\n";
 		} else {
 			// AVG: recompute from sum/count
-			result += "UPDATE " + data_table + " SET " + alias + " = " + BuildAvgFormula(sum_col, count_col) + ";\n";
+			result += "UPDATE " + data_table + " SET " + SqlUtils::QuoteIdentifier(alias) + " = " +
+			          BuildAvgFormula(sum_col, count_col) + ";\n";
 		}
 	}
 	if (!derived_columns.empty()) {

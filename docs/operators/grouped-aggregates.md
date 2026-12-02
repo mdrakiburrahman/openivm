@@ -42,15 +42,15 @@ when necessary and finalizes the output after combining the old state and delta.
 Group cardinality is tracked separately, so deleting a group still removes it
 even when its projected count contains a constant.
 
-Computed floating SUM inputs retain a finite subtotal and separate NaN/positive-
-infinity/negative-infinity counts. Removing the last non-finite input can then
-restore a finite result. These inputs add three count states and predicates to
-the aggregate; ordinary integer SUM inputs keep their existing state.
+The normal floating SUM update applies the signed delta. If a changed group
+has a non-finite aggregate or intermediate sum after that update, refresh
+recomputes that group before publishing it. This allows plain SUM, AVG, and
+variance to recover a finite result when the last non-finite input is deleted.
+Supported computed SUM expressions can maintain finite subtotals and separate
+NaN, positive-infinity, and negative-infinity counts.
 
-Grouped finalization joins the affected deltas to stored MV state before MERGE;
-it does not rescan the source tables. Scalar aggregates update their raw state
-and then finalize the single output row. Plain AVG and variance outputs retain
-their existing specialized finalization.
+Grouped finalization joins the affected deltas to stored MV state before MERGE.
+Scalar aggregates update their raw state and then finalize the single output row.
 
 With `openivm_distinct_aux_state=true`, supported SUM outputs over an inner
 DISTINCT use the same finalization for grouped and scalar aggregates. The aux
