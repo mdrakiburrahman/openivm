@@ -442,6 +442,7 @@ void SqlUtils::VisitSourceReferences(SQLStatement &statement, const std::functio
 }
 
 optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+                                                    const optional<QualifiedName> &public_source,
                                                     const std::function<string(const string &)> &predicate) {
 	auto statement = TryParseSelect(sql);
 	if (!statement) {
@@ -468,7 +469,8 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 		selects++;
 		ctes += node.cte_map.map.size();
 		auto &base = select.from_table->Cast<BaseTableRef>();
-		if (base.GetQualifiedName() == source && base.column_name_alias.empty()) {
+		const auto &name = base.GetQualifiedName();
+		if (base.column_name_alias.empty() && (name == source || (public_source && name == *public_source))) {
 			source_select = &select;
 		}
 	};

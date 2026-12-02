@@ -55,6 +55,7 @@ public:
 	// Add a proven predicate at the base scan of a linear SELECT/CTE chain.
 	// Return no SQL when the scoped source or query shape is ambiguous.
 	static optional<string> TryAddSingleSourceFilter(const string &sql, const QualifiedName &source,
+	                                                 const optional<QualifiedName> &public_source,
 	                                                 const std::function<string(const string &)> &predicate);
 	// Whether any query node of the SELECT has a LIMIT, OFFSET or LIMIT PERCENT; true when it does not parse.
 	static bool HasRowLimit(const string &query_sql);

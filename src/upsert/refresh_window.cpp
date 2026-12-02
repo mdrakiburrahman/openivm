@@ -792,17 +792,21 @@ static string BuildSingleSourceDuckLakeWindowRefresh(
 			auto affected = "temp.main." + AffectedPartitionsTempTable(view_name);
 			// The key proof covers every window, so untouched keys contribute no
 			// rows to any affected partition. Filter before running the windows.
-			filtered_query = SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, [&](const string &alias) {
-				string keys_alias = "openivm_window_source_keys";
-				if (StringUtil::CIEquals(alias, keys_alias)) {
-					keys_alias += "_";
-				}
-				string source_key = ApplyWindowKeyCollation(SqlUtils::QuoteIdentifier(alias) + "." +
-				                                                SqlUtils::QuoteIdentifier(key.second),
-				                                            output.KeyCollation(key.first));
-				return "EXISTS (SELECT 1 FROM " + affected + " AS " + keys_alias + " WHERE " +
-				       output.PartitionKey(key.first, keys_alias + ".") + " IS NOT DISTINCT FROM " + source_key + ")";
-			});
+			auto public_source =
+			    ResolvePublicRefreshSource(metadata, loc.table_name, loc.catalog_name, loc.schema_name);
+			filtered_query =
+			    SqlUtils::TryAddSingleSourceFilter(view_query_sql, source, public_source, [&](const string &alias) {
+				    string keys_alias = "openivm_window_source_keys";
+				    if (StringUtil::CIEquals(alias, keys_alias)) {
+					    keys_alias += "_";
+				    }
+				    string source_key = ApplyWindowKeyCollation(SqlUtils::QuoteIdentifier(alias) + "." +
+				                                                    SqlUtils::QuoteIdentifier(key.second),
+				                                                output.KeyCollation(key.first));
+				    return "EXISTS (SELECT 1 FROM " + affected + " AS " + keys_alias + " WHERE " +
+				           output.PartitionKey(key.first, keys_alias + ".") + " IS NOT DISTINCT FROM " + source_key +
+				           ")";
+			    });
 			OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION %s source partition filter for '%s'\n",
 			                    filtered_query ? "added" : "skipped", view_name.c_str());
 		}
