@@ -66,12 +66,13 @@ DuckLakeTableActivity ProbeDuckLakeSnapshotActivity(RefreshMetadata &metadata, C
 		return activity;
 	}
 
-	auto has_inserts =
-	    !result->Collection().GetValue(0, 0).IsNull() && result->Collection().GetValue(0, 0).GetValue<bool>();
-	auto has_deletes =
-	    !result->Collection().GetValue(1, 0).IsNull() && result->Collection().GetValue(1, 0).GetValue<bool>();
-	auto has_structural =
-	    !result->Collection().GetValue(2, 0).IsNull() && result->Collection().GetValue(2, 0).GetValue<bool>();
+	auto flag = [&](idx_t col) {
+		auto value = result->Collection().GetValue(col, 0);
+		return !value.IsNull() && value.GetValue<bool>();
+	};
+	auto has_inserts = flag(0);
+	auto has_deletes = flag(1);
+	auto has_structural = flag(2);
 	activity.ok = true;
 	activity.has_changes = has_inserts || has_deletes || has_structural;
 	activity.has_deletes = has_deletes || has_structural;
@@ -193,22 +194,11 @@ static DeltaActivityResult::Source DescribeStandardDeltaSource(RefreshMetadata &
 }
 
 static bool IsInsertOnlyDeltaSummary(const DeltaActivityResult &summary, const vector<string> &delta_table_names) {
-	if (summary.requires_full_refresh) {
+	if (summary.requires_full_refresh || summary.any_has_deletes) {
 		return false;
 	}
-	if (summary.any_has_deletes) {
-		return false;
-	}
-	if (!summary.has_join && delta_table_names.size() <= 1) {
-		return true;
-	}
-	if (summary.all_ducklake) {
-		return true;
-	}
-	if (summary.tables_with_changes <= 1 && delta_table_names.size() > 1) {
-		return true;
-	}
-	return false;
+	return (!summary.has_join && delta_table_names.size() <= 1) || summary.all_ducklake ||
+	       (summary.tables_with_changes <= 1 && delta_table_names.size() > 1);
 }
 
 DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connection &con, const string &view_name,
