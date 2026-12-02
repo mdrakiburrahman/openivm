@@ -1039,10 +1039,17 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	}
 
 	if (analysis.found_distinct && !distinct_at_top && analysis.found_aggregation) {
-		// Inner DISTINCT under an aggregate: with openivm_distinct_aux_state and a single source,
-		// DISTINCT_INCREMENTAL keeps per-tuple counts and emits ±1 only when a count crosses zero
-		// (DBSP distinct(R)=sgn(R[t])); otherwise GROUP_RECOMPUTE re-evaluates the touched groups.
-		// The flag is read from the caller's context: the fresh `con` has no session settings.
+		// Inner DISTINCT under an aggregate. Two paths:
+		//   - `openivm_distinct_aux_state = true` AND single-source body → DISTINCT_INCREMENTAL.
+		//     Maintains per-DISTINCT-tuple count auxiliary state; on refresh emits ±1
+		//     only on count transitions across zero (DBSP distinct(R)=sgn(R[t])). Strictly
+		//     fewer rows reach the parent aggregate's MERGE than GROUP_RECOMPUTE.
+		//   - Otherwise → GROUP_RECOMPUTE: re-evaluate only the outer GROUP BY keys touched
+		//     by source deltas. Correctness-equivalent fallback; multi-source views stay
+		//     there until the aux-state path can substitute each source independently.
+		// Read the flag from the user's ClientContext (`context`), not the local
+		// `con` — the local connection is a fresh one and doesn't inherit the
+		// caller's session settings.
 		if (SqlUtils::GetBoolSetting(context, "openivm_distinct_aux_state", false) &&
 		    facts.source_table_info.size() == 1) {
 			if (!ExtractInnerDistinct(local_view_query, distinct_extracted_cols)) {
@@ -1829,10 +1836,15 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	const string files_path = SqlUtils::GetStringSetting(context, "openivm_files_path");
 	const bool has_files_path = !files_path.empty();
 	// --- Compiled DDL (MV creation, delta tables, delta view) ---
-	// The data table stores all columns, including openivm_* ones. DuckLake MVs keep data/delta tables in
-	// DuckLake and metadata in the default catalog; CREATE/REFRESH split those writes because one transaction
-	// cannot commit across both. The DDL executor's fresh connection starts in the default catalog, so USE
-	// precedes CREATE TABLE AS for unqualified names (e.g. `FROM WAREHOUSE` under `USE dl.main`).
+	// Physical data table stores all columns (including openivm_* internal cols).
+	// DuckLake-targeted MVs store the data/delta tables in DuckLake and keep only
+	// OpenIVM metadata in the physical default catalog. CREATE/REFRESH split metadata
+	// writes from DuckLake data writes because DuckDB cannot commit one transaction
+	// across both catalogs.
+	// The view_query may contain unqualified base-table references (e.g. `FROM WAREHOUSE`
+	// when the user wrote the MV under `USE dl.main`). The DDL executor's fresh
+	// Connection starts in the physical-default catalog, so apply USE before CREATE
+	// TABLE AS so those unqualified names resolve in the MV's catalog.
 	add_profile_marker("create_mv_initial_load", "sources=" + to_string(table_names.size()) +
 	                                                 "; generated_query_bytes=" + to_string(view_query.size()));
 	// A linear projection can publish its already-computed signed maintenance

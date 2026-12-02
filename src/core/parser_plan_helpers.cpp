@@ -2158,8 +2158,9 @@ vector<string> DeriveScalarDelimKeyColumnNames(const CreateMVPlanFacts &facts, c
 		}
 	}
 	if (group_names.empty() && !output_names.empty() && !IncrementalTableNames::IsInternalColumn(output_names[0])) {
-		// Scalar correlated subqueries project the duplicate-eliminated outer keys first; fall back to
-		// that shape when projection rewrites hid the binding aliases.
+		// Scalar correlated subqueries normally project the duplicate-eliminated outer keys
+		// first. Use that shape as a fallback if binding aliases were hidden by projection
+		// rewrites.
 		group_names.push_back(output_names[0]);
 	}
 	return group_names;
@@ -2470,9 +2471,11 @@ string DeriveDirectSourceGroupKey(const CreateMVPlanFacts &facts, const vector<s
 		return "";
 	}
 	auto *root = SelectRoot(facts.root);
-	// Inductive invariant: output partition k reads only source partition k. Selection/projection preserve it;
-	// aggregation must group by k; joins must equate k on both arms. Global aggregates, windows and cross-key
-	// joins fail. Requiring the original source name at the output avoids new lineage metadata.
+	// Inductive invariant: output partition k reads only source partition k.
+	// Selection/projection preserve it; aggregation must group by k; joins must
+	// equate k on both arms. Global aggregates, windows and cross-key joins fail.
+	// Requiring the original source name at the output avoids new lineage
+	// metadata.
 	auto outputs = root->GetColumnBindings();
 	for (idx_t i = 0; i < outputs.size() && i < output_names.size(); i++) {
 		if (IncrementalTableNames::IsInternalColumn(output_names[i])) {

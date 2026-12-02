@@ -57,10 +57,12 @@ public:
 // Refresh attempts per PRAGMA while DuckLake sources keep changing underneath them.
 static constexpr idx_t MAX_CONCURRENT_SOURCE_ATTEMPTS = 3;
 
-// Every attached DuckLake catalog's snapshot, taken before a refresh attempt compiles. If no source table
-// changed after it, every DuckLake read of the attempt saw the pinned state, so the pin (or a later snapshot
-// with the same source state) is the watermark to store. Only source tables are checked, so the refresh's
-// own commits do not count.
+// The DuckLake snapshot of every attached DuckLake catalog, taken before a refresh attempt
+// compiles. Every DuckLake read of the attempt sees that snapshot or a later one. When no
+// source table changed after it, all those reads saw the pinned state, so the pinned
+// snapshot (or a later one with the same source state) is the watermark to store. Commits of
+// the refresh itself (MV data, its delta and aux tables) are excluded by checking source
+// tables only.
 struct DuckLakeSourcePins {
 	struct Source {
 		DuckLakeSourceLocation loc;
@@ -105,9 +107,11 @@ static DuckLakeSourcePins PinDuckLakeSources(Connection &con, RefreshMetadata &m
 	return pins;
 }
 
-// Throws ConcurrentSourceChangeException unless every DuckLake source is unchanged (and verifiable) since its
-// pin. Returns, per catalog, the snapshot through which sources were checked: as valid a watermark as the
-// pin, and past the refresh's own commits to its backing, delta and aux tables.
+// Throws ConcurrentSourceChangeException unless every DuckLake source is unchanged since
+// its pinned snapshot. A source that cannot be verified counts as changed. Returns, per
+// source catalog, the snapshot through which the sources were checked: no source changed
+// between the pin and it, so it is as valid a watermark as the pin, and it skips the
+// refresh's own commits to its backing, delta and aux tables.
 static unordered_map<string, int64_t> RequireUnchangedSources(ClientContext &context, const DuckLakeSourcePins &pins,
                                                               const string &display_name) {
 	Connection con(*context.db.get());
@@ -249,8 +253,11 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	// split protocol can retract its interruption marker.
 	bool data_may_be_committed = false;
 	bool archive_handled = false;
-	// Every exception path rolls back an open exec_con transaction explicitly: relying on the Connection
-	// destructor can leak uncommitted writes into the WAL (e.g. when Query itself throws, not via HasError()).
+	// Track whether we're inside an open exec_con transaction so any exception path can
+	// rollback cleanly. Without explicit rollback, a throw mid-transaction relies on the
+	// Connection destructor, which can leak uncommitted writes into the WAL under some
+	// failure modes (e.g. rebinding errors thrown by Query itself, not reported as
+	// HasError()). Rollback-then-throw keeps the WAL clean and leaves the DB valid.
 	Connection exec_con(*context.db.get());
 	SqlUtils::CopySessionSetting(context, *exec_con.context, "TimeZone");
 	// The program runs under the view's creation-time collation; GenerateRefreshSQL plans under it too.
@@ -365,12 +372,18 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		                 "sql_bytes=" + to_string(sql.size()) + ", meta_pre_bytes=" + to_string(meta_pre_sql.size()) +
 		                     ", meta_post_bytes=" + to_string(meta_post_sql.size()));
 
-		// Generated SQL nests deeply for multi-table joins and CTEs.
+		// IVM-generated SQL can nest deeply for multi-table joins + CTEs. Keep the
+		// established guard while rejecting unexpectedly recursive generated plans.
 		Settings::Set<MaxExpressionDepthSetting>(*exec_con.context, SetScope::SESSION, Value::UBIGINT(10000));
-		// The SQL is already decorrelated; the deliminator can overflow on very deep expansions. The option is
-		// global, so it is scoped to this refresh rather than SET (which would affect every later query).
+		// The generated refresh SQL already contains an explicit decorrelated plan. DuckDB's
+		// deliminator can recurse through very deep stress-query CTE/subquery expansions and
+		// overflow in the optimizer before the refresh query runs.
+		// disabled_optimizers is a global option: scope it to this refresh instead of a SET, which
+		// would leave it disabled for every later query of the database.
 		ScopedDisabledOptimizers disabled_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
-		// Physical insertion order is not part of the MV contract; skip order-preservation buffers.
+		// Refreshes update relational MV state; physical insertion order is not part of
+		// the contract. Let DuckDB avoid large order-preservation buffers for big
+		// INSERT/CREATE TABLE style refresh plans.
 		Settings::Set<PreserveInsertionOrderSetting>(*exec_con.context, SetScope::SESSION, Value::BOOLEAN(false));
 		// The archive lives in the metadata location exec_con selected (catalog and schema).
 		string archive_catalog;
@@ -603,9 +616,13 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 				exec_con.Rollback();
 				tx_open = false;
 			}
-			// Not an InternalException, which invalidates the database: the rolled-back refresh is recoverable
-			// (e.g. a conflict on a shared delta table). Query excerpts describe the generated program, not the
-			// user's SQL, and can truncate storage keys before SQL-name substitution is possible.
+			// Use a regular Exception (not InternalException) — a failed refresh is
+			// recoverable (e.g. transaction-conflict on a shared delta table from two
+			// parallel refreshes). InternalException causes DuckDB to flag the whole
+			// database as invalidated, forcing a restart. We've already rolled back, so
+			// the DB is in a clean state; the next refresh attempt should succeed.
+			// Native query excerpts describe the generated program, not the user's SQL,
+			// and can truncate storage keys before SQL-name substitution is possible.
 			auto error = result->GetError();
 			auto excerpt = error.find("\n\nLINE ");
 			if (excerpt != string::npos) {
@@ -1487,11 +1504,15 @@ static string RefreshQuery(ClientContext &context, const FunctionParameters &par
 	}
 	if (context.transaction.IsAutoCommit()) {
 		MutationLockGuard mutation_guard(context);
-		// TODO: Replace query-pragma expansion with a native refresh operator owning compilation, execution and
-		// lock lifetime in one caller transaction. The expansion transaction can release ClientContextState locks
-		// before the returned program completes, letting a concurrent parent/child refresh cause an MVCC conflict,
-		// so autocommit calls keep the locked helper executor. Explicit caller transactions use the program below
-		// so their DML, MV changes, metadata, and rollback remain atomic.
+		// TODO: Replace query-pragma expansion with a native refresh operator/table
+		// function that owns compilation, execution, and lock lifetime in one caller
+		// transaction. Query pragmas are expanded through a preprocessing transaction;
+		// its transaction-end callback can release ClientContextState locks before the
+		// returned multi-statement program has fully completed. That boundary permits a
+		// concurrent parent/child refresh to enter early and produce an MVCC update
+		// conflict. Until refresh has a native execution boundary, retain the established
+		// locked helper executor for autocommit calls. Explicit caller transactions use
+		// the program below so their DML, MV changes, metadata, and rollback remain atomic.
 		RefreshViewsLocked(context, parameters, pipeline);
 		return "SELECT true AS Success";
 	}

@@ -518,9 +518,14 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		             : "CREATE TEMP TABLE " + affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
 	}
 	if (!upsert_keys.empty() && !recompute_temp_table.empty()) {
-		// Upsert form for indexed data tables: materialize the affected groups' recomputed rows once, delete
-		// the groups that no longer produce a row, then upsert the survivors, so no non-NULL key is deleted and
-		// re-inserted in one transaction. NULL-containing keys never conflict and are removed explicitly first.
+		// Upsert form, for data tables carrying a UNIQUE index. Materialize the recomputed rows for
+		// the affected groups ONCE (the recompute is the expensive part), then:
+		//   1. delete only the affected groups that no longer produce a row (a group can disappear
+		//      entirely, e.g. when every preserved-side row for it is deleted), and
+		//   2. upsert the survivors.
+		// The two key sets are disjoint for non-NULL keys, so those are not deleted and re-inserted
+		// in the same transaction. NULL-containing keys do not conflict in the UNIQUE index and must
+		// be removed explicitly before the upsert to avoid duplicate groups.
 		string keep_match = SqlUtils::BuildNullSafeKeyPredicate(upsert_keys, "openivm_keep.", target_alias + ".");
 		string nullable_key = SqlUtils::BuildAnyNullPredicate(upsert_keys, target_alias + ".");
 		result += BuildRefreshStageSQL(

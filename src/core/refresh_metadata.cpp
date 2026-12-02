@@ -363,7 +363,6 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 	auto run = [&](const string &sql) {
 		SqlUtils::QueryOrThrow(con, sql, "%s");
 	};
-	// The native catalog operation, as metadata replay uses for its shadows (see the migration below).
 	auto drop_table = [&](const string &schema, const string &table) {
 		con.context->RunFunctionInTransaction([&]() {
 			DropInfo drop;
@@ -393,10 +392,12 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 				throw CatalogException("could not create %s", target_name);
 			}
 			run("INSERT INTO " + target_name + " BY NAME SELECT * FROM " + source_name);
-			// This migration owns the old control table. SQL DROP would re-enter source cleanup while both
-			// registries exist in this transaction, and discovery would mistake that state for ambiguity.
-			// The preceding INSERT registered this catalog's write transaction; native dependency checks
-			// and rollback still apply to the drop.
+			// This migration owns the old control table. SQL DROP would re-enter
+			// source cleanup while both registries exist in this transaction, and
+			// discovery would mistake that intermediate state for ambiguity. Use
+			// the native catalog operation, as metadata replay does for its shadows.
+			// The preceding INSERT registered this catalog's write transaction;
+			// native dependency checks and rollback still apply to the drop.
 			drop_table(legacy, table);
 			OPENIVM_DEBUG_PRINT("[METADATA] Moved control table %s to %s\n", source_name.c_str(), target_name.c_str());
 		}
@@ -2292,8 +2293,12 @@ void RefreshMetadata::RecordRefreshHistory(const string &view_name, const string
 
 vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(const string &view_name,
                                                                                 const string &method, idx_t limit) {
-	// 'full' reads the recompute columns; any other method reads the incremental ones, into which the cost
-	// model writes the chosen non-full strategy's costs, so the regression learns that path's weights.
+	// Select the cost components for the given method:
+	// - 'full': use recompute_compute_est, recompute_replace_est
+	// - 'incremental' / 'group_recompute' / 'window_partition' (anything else):
+	//   use incremental_compute_est, incremental_upsert_est. The cost model writes the chosen
+	//   strategy's compute/upsert cost into those columns at refresh time, so the
+	//   regression learns weights specific to whichever non-full path the view uses.
 	bool is_full = (method == "full");
 	string col1 = is_full ? "recompute_compute_est" : "incremental_compute_est";
 	string col2 = is_full ? "recompute_replace_est" : "incremental_upsert_est";

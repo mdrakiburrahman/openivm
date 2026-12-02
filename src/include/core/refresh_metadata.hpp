@@ -117,21 +117,36 @@ public:
 	string GetViewSQLName(const string &view_key);
 	string AllocateViewKey(const string &catalog, const string &schema, const string &name);
 
-	// True if the table is NOT a tracked materialized view, i.e. a base table whose deltas are captured.
+	// Returns true if the given table name is NOT a tracked materialized view.
+	// (i.e., it's a base table that should have its deltas captured)
 	bool IsBaseTable(const string &table_name);
-	// The stored SQL query of a materialized view; empty if not found.
+
+	// Get the stored SQL query for a materialized view.
+	// Returns empty string if not found.
 	string GetViewQuery(const string &view_name);
+
+	// Get the IVM type for a materialized view.
 	RefreshType GetViewType(const string &view_name);
-	// MIN/MAX aggregates (require group-recompute).
+
+	// Check if the view uses MIN/MAX aggregates (requires group-recompute).
 	bool HasMinMax(const string &view_name);
-	// LEFT/RIGHT JOIN.
+
+	// Check if the view involves a LEFT/RIGHT JOIN.
 	bool HasLeftJoin(const string &view_name);
+
+	// Check if the view involves any join operator.
 	bool HasJoin(const string &view_name);
+
+	// Check if the view involves a FULL OUTER JOIN.
 	bool HasFullOuter(const string &view_name);
-	// The FULL OUTER JOIN condition column names ("left_col,right_col").
+
+	// Get the join condition column names for FULL OUTER JOIN ("left_col,right_col").
 	string GetFullOuterJoinCols(const string &view_name);
+
+	// Get delta table names associated with a view.
 	vector<string> GetDeltaTables(const string &view_name);
-	// The last_update watermark of one delta table entry.
+
+	// Get the last_update timestamp for a specific delta table entry.
 	string GetLastUpdate(const string &view_name, const string &table_name);
 	Value GetLastUpdateValue(const string &view_name, const string &table_name);
 
@@ -256,7 +271,8 @@ public:
 	// Get refresh_interval in seconds for a view. Returns -1 if not set (manual only).
 	int64_t GetRefreshInterval(const string &view_name);
 
-	// Every view with a non-null refresh_interval: its stored identity, schedule and last refresh watermark.
+	// Get all views with a non-null refresh_interval.
+	// Returns the stored relation identity plus its schedule and last refresh watermark.
 	struct ScheduledView {
 		string metadata_catalog;
 		string metadata_schema;
@@ -316,7 +332,8 @@ public:
 	DerivedAggregateOutputInfo GetDerivedAggregateOutputs(const string &view_name);
 	static string DerivedAggregateOutputsToJson(const DerivedAggregateOutputInfo &info);
 
-	// The HAVING predicate extracted into the user-facing view; empty when none was (e.g. HAVING in a CTE).
+	// Get the HAVING predicate extracted into the user-facing view. Empty means no
+	// predicate was extracted, which can happen when HAVING is nested inside a CTE.
 	string GetHavingPredicate(const string &view_name);
 
 	struct GroupRecomputeSourceOccurrence {
@@ -332,13 +349,18 @@ public:
 
 	// --- DuckLake support ---
 
-	// A base table entry's catalog type ('duckdb' or 'ducklake').
+	// Get the catalog type for a base table entry ('duckdb' or 'ducklake').
 	string GetCatalogType(const string &view_name, const string &table_name);
+
+	// Check if a base table entry is backed by DuckLake.
 	bool IsDuckLakeTable(const string &view_name, const string &table_name);
+
 	bool IsDuckLakeCatalog(const string &catalog_name);
 	bool IsNativeCatalog(const string &catalog_name);
+
 	int64_t GetCurrentDuckLakeSnapshot(const string &catalog_name);
-	// The DuckLake snapshot ID at last refresh; -1 if not set.
+
+	// Get the DuckLake snapshot ID at last refresh. Returns -1 if not set.
 	int64_t GetLastSnapshotId(const string &view_name, const string &table_name);
 
 	struct DuckLakeSourceIdentity {
@@ -374,6 +396,7 @@ public:
 	                          double incremental_upsert_est, double recompute_compute_est, double recompute_replace_est,
 	                          int64_t actual_duration_ms, idx_t max_history = 20);
 
+	// Refresh history entry for regression fitting.
 	struct RefreshHistoryEntry {
 		double compute_est; // incremental_compute_est or recompute_compute_est (depending on method)
 		double upsert_est;  // incremental_upsert_est or recompute_replace_est
@@ -427,7 +450,8 @@ public:
 		}
 	};
 
-	// False if the column is NULL (view isn't DISTINCT_INCREMENTAL) or parsing fails.
+	// Read the JSON-encoded distinct-aux metadata. Returns false if the column is NULL
+	// (view isn't DISTINCT_INCREMENTAL) or parsing fails.
 	bool GetDistinctAuxMeta(const string &view_name, DistinctAuxMeta &out);
 	static string DistinctAuxMetaToJson(const DistinctAuxMeta &meta);
 
