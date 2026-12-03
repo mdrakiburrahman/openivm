@@ -6,18 +6,22 @@ Based on the [OpenIVM paper](https://dl.acm.org/doi/10.1145/3626246.3654743) (SI
 
 ## Quick start
 
-This is the first release of OpenIVM. We have tested it extensively and provide
-it as is under the [MIT license](LICENSE). Production use is at your own risk.
+This is the first release of OpenIVM. We have extensively tested and
+[benchmarked](https://github.com/openivm/ivm-bench) it. We provide it as is under
+the [MIT license](LICENSE). Production use is at your own risk.
 We aim to publish a bug-fix release by the end of 2026. [Issues and feature requests](https://github.com/openivm/openivm/issues)
 are welcome.
 
-Follow the [source build guide](docs/build/building.md) to build the DuckDB v2.0.0
-CLI with OpenIVM. From the repository root, start the built CLI, which already loads
-OpenIVM.
+Once the community build is available, install and load OpenIVM in DuckDB v2.0.1.
 
-```sh
-./build/release/duckdb
+```sql
+INSTALL openivm FROM community;
+LOAD openivm;
 ```
+
+The [community submission](https://github.com/duckdb/community-extensions/pull/3862)
+is pending. To try OpenIVM now or build it yourself, follow the
+[source build guide](docs/build/building.md).
 
 Run the following SQL in the DuckDB prompt.
 
@@ -26,13 +30,15 @@ Run the following SQL in the DuckDB prompt.
 CREATE TABLE sales (region VARCHAR, product VARCHAR, amount INT);
 INSERT INTO sales VALUES ('US', 'Widget', 100), ('EU', 'Gadget', 200);
 
-CREATE OR REPLACE MATERIALIZED VIEW regional_totals REFRESH EVERY '5 minutes' AS
-    SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM sales GROUP BY region;
+CREATE MATERIALIZED VIEW regional_totals AS
+    SELECT region, SUM(amount) AS total, COUNT(*) AS cnt
+    FROM sales
+    GROUP BY region;
 
 -- Insert new data
 INSERT INTO sales VALUES ('US', 'Bolt', 50), ('JP', 'Gear', 300);
 
--- Refresh manually at any time
+-- Refresh the view after the insert
 PRAGMA refresh('regional_totals');
 
 SELECT * FROM regional_totals ORDER BY region;
@@ -45,32 +51,16 @@ Run these statements at the prompt, from a SQL file, or in one multi-statement D
 client call. DuckDB executes the preceding `CREATE MATERIALIZED VIEW` and `INSERT`
 before it expands `PRAGMA refresh`.
 
-A background daemon maintains views with `REFRESH EVERY` while the DuckDB
-database is open. OpenIVM may support trigger-based refresh in the future.
-DuckLake currently lacks table triggers. See [automatic refresh](docs/refresh/automatic-refresh.md).
-
 For native DuckDB source tables, use connections with OpenIVM loaded for inserts,
 updates, and deletes so it can capture the changes. See the [build and setup
 guide](docs/build/building.md#6-use-an-existing-duckdb-database).
 
 Base table schema changes (`ADD`, `DROP`, `RENAME COLUMN`) are propagated by OpenIVM. Delta tables are synced, referenced renames update MV metadata, and referenced drops are blocked with an error. See [schema evolution](docs/internals/schema-evolution.md).
 
-## SQL syntax
-
-```sql
-CREATE [OR REPLACE] MATERIALIZED VIEW [catalog.][schema.]name [REFRESH EVERY '<interval>'] AS <query>;
-ALTER MATERIALIZED VIEW [catalog.][schema.]name SET REFRESH EVERY '<interval>';
-ALTER MATERIALIZED VIEW [catalog.][schema.]name SET REFRESH MANUAL;
-DROP MATERIALIZED VIEW [IF EXISTS] [catalog.][schema.]name [CASCADE];
-```
-
-`DROP MATERIALIZED VIEW` is an alias for `DROP VIEW`; both remove the MV, its internal
-tables and metadata. `CREATE MATERIALIZED VIEW IF NOT EXISTS` is not supported.
-See [parser](docs/internals/parser.md) and [limitations](docs/limitations.md).
-
 ## Data pipelines and DuckLake
 
-Materialized views can be stacked into pipelines, including over [DuckLake](https://ducklake.select/) tables. DuckLake's snapshot-based time travel enables delta computation through native change tracking, avoiding storage duplication. See [DuckLake IVM integration](docs/ducklake.md). 
+Materialized views can be stacked into pipelines, including over [DuckLake](https://ducklake.select/) tables. DuckLake's snapshot-based time travel enables delta computation through native change tracking, avoiding storage duplication. See [DuckLake IVM integration](docs/ducklake.md).
+
 ```sql
 INSTALL ducklake;
 LOAD ducklake;
@@ -79,7 +69,8 @@ ATTACH ':memory:' AS dl (TYPE ducklake);
 CREATE TABLE dl.orders (id INT, product VARCHAR, region VARCHAR, amount INT);
 INSERT INTO dl.orders VALUES (1, 'Widget', 'US', 500), (2, 'Gadget', 'EU', 200), (3, 'Widget', 'EU', 800);
 
--- First MV: aggregate by product
+-- REFRESH EVERY schedules refreshes through a background daemon.
+-- First materialized view groups orders by product.
 CREATE MATERIALIZED VIEW dl.product_totals REFRESH EVERY '5 minutes' AS
     SELECT product, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.orders GROUP BY product;
 
@@ -93,7 +84,33 @@ SET openivm_cascade_refresh = 'upstream';    -- refreshing top_products first re
 SET openivm_cascade_refresh = 'both';        -- refresh in both directions
 SET openivm_cascade_refresh = 'off';         -- no cascade, each view refreshes independently
 ```
+
+Scheduled refreshes run while the DuckDB database is open. OpenIVM may support
+trigger-based refresh in the future. DuckLake currently lacks table triggers.
+See [automatic refresh](docs/refresh/automatic-refresh.md).
+
 Note: without cascading refresh, views refreshing independently may see stale upstream data — results are consistent but not fresh until the next ordered refresh. See [pipelines](docs/refresh/pipelines.md).
+
+## SQL syntax
+
+```sql
+CREATE [OR REPLACE] MATERIALIZED VIEW [catalog.][schema.]name
+    [REFRESH EVERY '<interval>']
+    AS <query>;
+
+ALTER MATERIALIZED VIEW [catalog.][schema.]name
+    SET REFRESH EVERY '<interval>';
+
+ALTER MATERIALIZED VIEW [catalog.][schema.]name
+    SET REFRESH MANUAL;
+
+DROP MATERIALIZED VIEW [IF EXISTS] [catalog.][schema.]name
+    [CASCADE];
+```
+
+`DROP MATERIALIZED VIEW` aliases `DROP VIEW`. Both remove the view, its internal
+tables, and its metadata. See [parser syntax](docs/internals/parser.md) and
+[limitations](docs/limitations.md) for details.
 
 ## Supported operators
 
