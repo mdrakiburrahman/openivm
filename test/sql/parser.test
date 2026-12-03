@@ -1287,7 +1287,55 @@ DROP TABLE extractor_left;
 statement ok
 DROP TABLE extractor_right;
 
-# Parse MV syntax through DuckDB's grammar, with the legacy override disabled.
+# Automatic PEG activation preserves the configured grammar selection.
+statement ok
+SET active_grammar_extensions=[];
+SET allow_parser_override_extension='fallback';
+
+statement ok
+CREATE TABLE peg_auto_source(k INT);
+INSERT INTO peg_auto_source VALUES (1);
+CREATE MATERIALIZED VIEW peg_auto AS SELECT k FROM peg_auto_source;
+DROP MATERIALIZED VIEW peg_auto;
+CREATE MATERIALIZED VIEW peg_auto AS SELECT k + 1 AS k FROM peg_auto_source;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'peg_auto';
+----
+2
+
+query T
+SELECT current_setting('active_grammar_extensions')::VARCHAR;
+----
+[]
+
+# Later statements in the same batch see the new parser setting.
+statement error
+SET allow_parser_override_extension='default';
+DROP MATERIALIZED VIEW peg_auto;
+----
+Cannot drop MATERIALIZED VIEW yet
+
+statement error
+DROP MATERIALIZED VIEW peg_auto;
+----
+Cannot drop MATERIALIZED VIEW yet
+
+query I
+SELECT k FROM peg_auto;
+----
+2
+
+query T
+SELECT current_setting('active_grammar_extensions')::VARCHAR;
+----
+[]
+
+statement ok
+DROP VIEW peg_auto;
+DROP TABLE peg_auto_source;
+
+# Parse MV syntax through DuckDB's grammar, with automatic activation disabled.
 statement ok
 SET active_grammar_extensions=['openivm'];
 SET allow_parser_override_extension='default';

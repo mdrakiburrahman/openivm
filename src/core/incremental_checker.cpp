@@ -1,10 +1,12 @@
 #include "core/incremental_checker.hpp"
+#include "core/openivm_debug.hpp"
 #include "core/spark_expression_marker.hpp"
 #include "core/vector_utils.hpp"
 
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/enums/on_entry_not_found.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -12,7 +14,9 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -238,6 +242,37 @@ static bool AnyExpression(vector<unique_ptr<Expression>> &expressions,
 	return false;
 }
 
+static optional<bool> TimestampLiteralVolatility(const BoundFunctionExpression &cast) {
+	if (cast.GetReturnType() != LogicalType::TIMESTAMP_TZ || !BoundCastExpression::IsCast(cast)) {
+		return {};
+	}
+	auto &child = BoundCastExpression::Child(cast);
+	if (child.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return {};
+	}
+	auto &value = child.Cast<BoundConstantExpression>().GetValue();
+	if (value.type() != LogicalType::VARCHAR || value.IsNull()) {
+		return {};
+	}
+	auto &literal = StringValue::Get(value);
+	timestamp_t timestamp;
+	string_t timezone {};
+	bool has_offset = false;
+	if (Timestamp::TryConvertTimestampTZ(literal.data(), literal.size(), timestamp, true, has_offset, timezone) !=
+	    TimestampCastResult::SUCCESS) {
+		return {};
+	}
+	if (has_offset) {
+		return false;
+	}
+	if (timestamp.IsFinite() && timezone.Empty()) {
+		// DuckDB 2.0.0 can report this cast as consistent even though it reads TimeZone.
+		OPENIVM_DEBUG_PRINT("[INCREMENTAL CHECKER] Timestamp literal depends on the session time zone\n");
+		return true;
+	}
+	return {};
+}
+
 bool IsVolatileExpression(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -248,6 +283,9 @@ bool IsVolatileExpression(const Expression &expr) {
 	if (StringUtil::StartsWith(name, "__internal_compress") || StringUtil::StartsWith(name, "__internal_decompress") ||
 	    name == "error") {
 		return false;
+	}
+	if (auto timestamp_volatility = TimestampLiteralVolatility(bound)) {
+		return *timestamp_volatility;
 	}
 	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
 }

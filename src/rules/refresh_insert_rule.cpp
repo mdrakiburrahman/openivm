@@ -5,6 +5,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/parser_plan_helpers.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
@@ -272,29 +273,71 @@ static idx_t FindExpressionBindingIndex(LogicalOperator &child, const Expression
 	return FindBindingIndex(child.GetColumnBindings(), expression.Cast<BoundColumnRefExpression>().Binding());
 }
 
-// The target-table scan feeding an UPDATE/DELETE through projections only.
-// Joins (e.g. UPDATE ... FROM) can repeat target rows, and a residual filter
-// would make the scan read added columns for rows the DML never touches.
-static optional_ptr<LogicalGet> FindTargetScan(LogicalOperator &op, TableCatalogEntry &table) {
+struct TargetScan {
+	optional_ptr<LogicalGet> get;
+	optional_ptr<LogicalComparisonJoin> join;
+	bool residual_filter = false;
+};
+
+// Projections and filters preserve the target scan's one-row-per-row-id property.
+static TargetScan FindTargetScan(LogicalOperator &op, TableCatalogEntry &table) {
+	TargetScan scan;
 	reference<LogicalOperator> current(op);
-	while (current.get().type == LogicalOperatorType::LOGICAL_PROJECTION && current.get().children.size() == 1) {
+	while (current.get().children.size() == 1 && (current.get().type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	                                              current.get().type == LogicalOperatorType::LOGICAL_FILTER)) {
+		scan.residual_filter |= current.get().type == LogicalOperatorType::LOGICAL_FILTER;
 		current = *current.get().children[0];
 	}
+	if (current.get().type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		scan.join = &current.get().Cast<LogicalComparisonJoin>();
+	}
 	if (current.get().type != LogicalOperatorType::LOGICAL_GET) {
-		return nullptr;
+		return scan;
 	}
 	auto &get = current.get().Cast<LogicalGet>();
-	if (get.GetTable().get() != &table || !get.children.empty() || !get.projected_input.empty()) {
-		return nullptr;
+	if (get.GetTable().get() == &table && get.children.empty() && get.projected_input.empty()) {
+		scan.get = &get;
 	}
-	for (auto &column_id : get.GetColumnIds()) {
-		// A struct-pushdown or retyped scan column is not the stored value.
-		if (!column_id.IsVirtualColumn() &&
-		    (column_id.HasChildren() || column_id.HasType() || column_id.IsPushdownExtract())) {
-			return nullptr;
+	return scan;
+}
+
+static bool UpdateJoinHasUniqueMatches(LogicalComparisonJoin &join, TableCatalogEntry &table) {
+	if (join.join_type != JoinType::INNER) {
+		return false;
+	}
+	const auto target_on_left = bool(FindTargetScan(*join.children[0], table).get);
+	const auto target_on_right = bool(FindTargetScan(*join.children[1], table).get);
+	if (target_on_left == target_on_right) {
+		return false;
+	}
+	auto *lookup = join.children[target_on_left ? 1 : 0].get();
+	while (lookup->type == LogicalOperatorType::LOGICAL_FILTER) {
+		lookup = lookup->children[0].get();
+	}
+	if (lookup->type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = lookup->Cast<LogicalGet>();
+	auto &ids = get.GetColumnIds();
+	column_binding_set_t keys;
+	// A bare integral equality key keeps the scan's primary-key identity.
+	for (auto &condition : join.conditions) {
+		if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+			continue;
+		}
+		auto &key = target_on_left ? condition.GetRHS() : condition.GetLHS();
+		if (!key.GetReturnType().IsIntegral() || key.GetReturnType().HasAlias() ||
+		    key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			continue;
+		}
+		auto &ref = key.Cast<BoundColumnRefExpression>();
+		auto binding = ref.Binding();
+		if (ref.Depth() == 0 && binding.table_index == get.table_index && binding.column_index < ids.size() &&
+		    !ids[binding.column_index].HasType() && !ids[binding.column_index].IsPushdownExtract()) {
+			keys.insert(binding);
 		}
 	}
-	return &get;
+	return !keys.empty() && ScanHasPrimaryKey(get, keys);
 }
 
 static optional_idx FindScannedColumn(LogicalGet &get, idx_t logical_index) {
@@ -312,6 +355,13 @@ static optional_idx FindScannedColumn(LogicalGet &get, idx_t logical_index) {
 // each added column for every vector holding a single target, which loses to
 // the fetch for sparse targets, and estimates cannot bound how sparse they are.
 static bool ScannedPreimageIsCheap(LogicalGet &get, TableCatalogEntry &table) {
+	for (auto &column_id : get.GetColumnIds()) {
+		// A struct-pushdown or retyped scan column is not the stored value.
+		if (!column_id.IsVirtualColumn() &&
+		    (column_id.HasChildren() || column_id.HasType() || column_id.IsPushdownExtract())) {
+			return false;
+		}
+	}
 	if (!get.table_filters.HasFilters()) {
 		return true;
 	}
@@ -384,13 +434,13 @@ static bool IsIdentityPrefix(const vector<ProjectionIndex> &projection_ids) {
 
 // Capture fetches each UPDATE/DELETE preimage by row id unless its input is a
 // plain target scan that can carry the whole row cheaply.
-static void CaptureScannedPreimages(LogicalTransactionalDeltaCapture &capture) {
+static void CaptureScannedPreimages(LogicalTransactionalDeltaCapture &capture, const TargetScan &scan) {
 	auto &child = *capture.children[0];
-	auto get = FindTargetScan(child, capture.base_table);
+	auto get = scan.get;
 	// Capture consumes its input by position (row id, output count). Completing a
 	// scan's projection list resets it to scan order, so a scan feeding capture
 	// directly must already output a prefix of that order.
-	if (!get || !ScannedPreimageIsCheap(*get, capture.base_table) ||
+	if (!get || scan.residual_filter || !ScannedPreimageIsCheap(*get, capture.base_table) ||
 	    (&child == get.get() && !IsIdentityPrefix(get->projection_ids))) {
 		OPENIVM_DEBUG_PRINT("[INSERT RULE] '%s' capture fetches preimages by row id\n",
 		                    capture.base_table.name.GetIdentifierName().c_str());
@@ -702,23 +752,27 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 			// RETURNING columns follow it.
 			D_ASSERT(!delete_op.expressions.empty());
 			auto row_id_index = FindExpressionBindingIndex(*delete_op.children[0], *delete_op.expressions[0]);
-			CaptureScannedPreimages(WrapOperator(
-			    delete_op.children[0],
-			    make_uniq<LogicalTransactionalDeltaCapture>(delete_op.table, *delta_table, DeltaCaptureMode::DELETE,
-			                                                vector<unique_ptr<Expression>> {}, vector<PhysicalIndex> {},
-			                                                optional_idx(row_id_index))));
+			auto scan = FindTargetScan(*delete_op.children[0], delete_op.table);
+			CaptureScannedPreimages(
+			    WrapOperator(delete_op.children[0], make_uniq<LogicalTransactionalDeltaCapture>(
+			                                            delete_op.table, *delta_table, DeltaCaptureMode::DELETE,
+			                                            vector<unique_ptr<Expression>> {}, vector<PhysicalIndex> {},
+			                                            optional_idx(row_id_index))),
+			    scan);
 			OPENIVM_DEBUG_PRINT("[INSERT RULE] transactional DELETE delta capture for '%s'\n", table->name.c_str());
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_UPDATE: {
 			auto &update = dml->Cast<LogicalUpdate>();
 			ResolveUpdateDefaults(input, update);
+			auto scan = FindTargetScan(*update.children[0], update.table);
 			if (!update.update_is_del_and_insert &&
-			    std::any_of(update.columns.begin(), update.columns.end(), [&](PhysicalIndex column) {
-				    return SqlUtils::EqualityCanHideValueIdentity(update.table.GetColumns().GetColumn(column).Type());
-			    })) {
-				// DuckDB can skip SQL-equal storage updates: proposed SET values need
-				// not be the persisted postimages (e.g. -0.0 -> +0.0 or 1 month -> 30 days).
+			    ((!scan.get && (!scan.join || !UpdateJoinHasUniqueMatches(*scan.join, update.table))) ||
+			     std::any_of(update.columns.begin(), update.columns.end(), [&](PhysicalIndex column) {
+				     return SqlUtils::EqualityCanHideValueIdentity(update.table.GetColumns().GetColumn(column).Type());
+			     }))) {
+				// Joins can update a row more than once, and DuckDB can skip SQL-equal
+				// writes. In both cases capture the postimage actually stored by the sink.
 				WrapOperator(*dml_owner, make_uniq<LogicalTransactionalActionDeltaCapture>(update.table, *delta_table));
 				OPENIVM_DEBUG_PRINT("[INSERT RULE] native UPDATE postimage capture for '%s'\n", table->name.c_str());
 				break;
@@ -729,10 +783,12 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 				update_expressions.push_back(update.expressions[index]->Copy());
 			}
 			auto row_id_index = update.children[0]->GetColumnBindings().size() - 1;
-			CaptureScannedPreimages(WrapOperator(
-			    update.children[0], make_uniq<LogicalTransactionalDeltaCapture>(
-			                            update.table, *delta_table, DeltaCaptureMode::UPDATE,
-			                            std::move(update_expressions), update.columns, optional_idx(row_id_index))));
+			CaptureScannedPreimages(
+			    WrapOperator(update.children[0],
+			                 make_uniq<LogicalTransactionalDeltaCapture>(
+			                     update.table, *delta_table, DeltaCaptureMode::UPDATE, std::move(update_expressions),
+			                     update.columns, optional_idx(row_id_index))),
+			    scan);
 			OPENIVM_DEBUG_PRINT("[INSERT RULE] transactional UPDATE delta capture for '%s'\n", table->name.c_str());
 			break;
 		}

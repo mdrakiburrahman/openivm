@@ -1827,8 +1827,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# DuckDB 2 rejects ambiguous updates. The failed statement must roll back
-# source writes and capture, leaving the existing MV valid.
+# Probe the native MERGE result. Capture must reflect exactly the committed source writes.
 statement ok
 CREATE TABLE merge_duplicate_src (id INTEGER PRIMARY KEY, v INTEGER);
 
@@ -1843,6 +1842,35 @@ CREATE TABLE merge_duplicate_changes AS
 SELECT i AS id, x AS v
 FROM range(2500) r(i), (VALUES (1), (2)) values_table(x);
 
+statement ok
+CREATE TABLE merge_duplicate_control (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO merge_duplicate_control SELECT * FROM merge_duplicate_src;
+
+statement maybe
+MERGE INTO merge_duplicate_control
+USING merge_duplicate_changes
+ON merge_duplicate_control.id = merge_duplicate_changes.id
+WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
+----
+MERGE INTO command cannot affect the same target row more than once.
+
+statement ok
+SET VARIABLE duplicate_merge_applied = (SELECT count(*) FROM merge_duplicate_control WHERE v IN (1, 2));
+
+statement ok
+SET VARIABLE duplicate_merge_behavior =
+  CASE WHEN getvariable('duplicate_merge_applied') = 0 THEN ['reject'] ELSE ['allow'] END;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'merge_duplicate_mv';
+----
+2
+
+foreach behavior <variable:duplicate_merge_behavior>
+
+onlyif behavior=reject
 statement error
 MERGE INTO merge_duplicate_src
 USING merge_duplicate_changes
@@ -1851,15 +1879,28 @@ WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
 ----
 MERGE INTO command cannot affect the same target row more than once.
 
-query I
-SELECT count(*) FROM merge_duplicate_src WHERE v <> 0;
-----
-0
+onlyif behavior=allow
+statement ok
+MERGE INTO merge_duplicate_src
+USING merge_duplicate_changes
+ON merge_duplicate_src.id = merge_duplicate_changes.id
+WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
+
+endloop
 
 query I
-SELECT count(*) FROM openivm_delta_merge_duplicate_src;
+SELECT count(*) = 2500
+   AND count(*) FILTER (WHERE v = 0) = 2500 - getvariable('duplicate_merge_applied')
+   AND count(*) FILTER (WHERE v IN (1, 2)) = getvariable('duplicate_merge_applied')
+FROM merge_duplicate_src;
 ----
-0
+true
+
+query I
+SELECT count(*) = 2 * getvariable('duplicate_merge_applied')
+FROM openivm_delta_merge_duplicate_src;
+----
+true
 
 statement ok
 PRAGMA refresh('merge_duplicate_mv');
@@ -1878,6 +1919,117 @@ SELECT count(*) FROM (
     SELECT * FROM merge_duplicate_src
     EXCEPT ALL
     SELECT * FROM merge_duplicate_mv
+);
+----
+0
+
+# A complete lookup primary key guarantees at most one update per target row.
+statement ok
+CREATE TABLE unique_update_src (id INTEGER PRIMARY KEY, bucket INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO unique_update_src VALUES (1, 1, 0), (2, NULL, 0), (3, 1, 0);
+
+statement ok
+CREATE TABLE unique_update_lookup (id INTEGER, bucket INTEGER, v INTEGER, PRIMARY KEY (id, bucket));
+
+statement ok
+INSERT INTO unique_update_lookup VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30), (3, 1, 40), (3, 2, 50);
+
+statement ok
+CREATE MATERIALIZED VIEW unique_update_mv AS SELECT * FROM unique_update_src;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'unique_update_mv';
+----
+2
+
+query TT
+EXPLAIN (FORMAT JSON) UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.bucket = u.bucket AND t.id <= 2;
+----
+physical_plan	<REGEX>:[\s\S]*OPENIVM_TRANSACTIONAL_DELTA_CAPTURE[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.id = 3;
+----
+physical_plan	<REGEX>:[\s\S]*OPENIVM_ACTION_DELTA_CAPTURE[\s\S]*
+
+statement ok
+UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.bucket = u.bucket AND t.id <= 2;
+
+statement ok
+UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.id = 3;
+
+statement ok
+INSERT INTO unique_update_src VALUES (4, 1, 60);
+UPDATE unique_update_src SET v = 70 WHERE id = 4;
+DELETE FROM unique_update_src WHERE id = 4;
+
+statement ok
+PRAGMA refresh('unique_update_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM unique_update_mv EXCEPT ALL SELECT * FROM unique_update_src)
+    UNION ALL
+    (SELECT * FROM unique_update_src EXCEPT ALL SELECT * FROM unique_update_mv)
+);
+----
+0
+
+# Duplicate matches can offer different values for a replacement primary key.
+statement ok
+CREATE TABLE update_duplicate_key_src (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO update_duplicate_key_src SELECT i, i * 7 FROM range(2500) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW update_duplicate_key_mv AS SELECT id, v FROM update_duplicate_key_src;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'update_duplicate_key_mv';
+----
+2
+
+statement ok
+UPDATE update_duplicate_key_src AS t SET id = t.id + 10000 * u.v
+FROM merge_duplicate_changes AS u WHERE t.id = u.id;
+
+query I
+SELECT count(*) = 2500 AND bool_and(id = v // 7 + 10000 OR id = v // 7 + 20000)
+FROM update_duplicate_key_src;
+----
+true
+
+query I
+WITH expected AS (
+    SELECT i AS id, i * 7 AS v, -1 AS openivm_multiplicity FROM range(2500) r(i)
+    UNION ALL
+    SELECT id, v, 1 FROM update_duplicate_key_src
+), captured AS (
+    SELECT id, v, openivm_multiplicity FROM openivm_delta_update_duplicate_key_src
+)
+SELECT count(*) FROM (
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM captured)
+    UNION ALL
+    (SELECT * FROM captured EXCEPT ALL SELECT * FROM expected)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('update_duplicate_key_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM update_duplicate_key_mv EXCEPT ALL SELECT * FROM update_duplicate_key_src)
+    UNION ALL
+    (SELECT * FROM update_duplicate_key_src EXCEPT ALL SELECT * FROM update_duplicate_key_mv)
 );
 ----
 0
@@ -1966,7 +2118,7 @@ SELECT i, i % 10, i, {'a': i % 13, 'b': 'b' || (i % 5)}, 'n' || i FROM range(500
 statement ok
 CREATE TABLE scan_pre_lookup (id INTEGER, w INTEGER);
 
-# Duplicate lookup keys: UPDATE ... FROM keeps the first match for a target row.
+# Duplicate lookup keys: capture the value DuckDB actually writes for each target row.
 statement ok
 INSERT INTO scan_pre_lookup SELECT i % 40, i FROM range(80) r(i);
 

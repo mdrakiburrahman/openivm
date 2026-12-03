@@ -5,12 +5,14 @@
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/peg/compiled_grammar.hpp"
+#include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "lpts_parser.hpp"
@@ -19,7 +21,20 @@ namespace duckdb {
 
 namespace {
 
+static bool MaterializedViewGrammarEnabled(const ParserOptions &options) {
+	if (!options.context ||
+	    Settings::Get<AllowParserOverrideExtensionSetting>(*options.context) != AllowParserOverride::DEFAULT_OVERRIDE) {
+		return true;
+	}
+	auto &selected = ClientConfig::GetConfig(*options.context).active_grammar_extensions;
+	return std::any_of(selected.begin(), selected.end(),
+	                   [](const string &name) { return StringUtil::CIEquals(name, "openivm"); });
+}
+
 static arena_ptr<TransformResultValue> TransformMaterializedViewDropType(PEGTransformer &transformer, ParseResult &) {
+	if (!MaterializedViewGrammarEnabled(transformer.options)) {
+		throw NotImplementedException("Cannot drop MATERIALIZED VIEW yet");
+	}
 	OPENIVM_DEBUG_PRINT("[MV PARSER] Parsed DROP MATERIALIZED VIEW as native DROP VIEW\n");
 	return transformer.MakeResult<CatalogType>(CatalogType::VIEW_ENTRY);
 }
@@ -44,6 +59,9 @@ static arena_ptr<TransformResultValue> TransformRefreshManual(PEGTransformer &tr
 }
 
 static arena_ptr<TransformResultValue> TransformMaterializedView(PEGTransformer &transformer, ParseResult &result) {
+	if (!MaterializedViewGrammarEnabled(transformer.options)) {
+		throw ParserException("Syntax error at or near MATERIALIZED");
+	}
 	auto &list = result.Cast<ListParseResult>();
 	bool create = result.Name() == "OpenIVMCreate";
 	auto target = transformer.Transform<QualifiedName>(list.GetChild(create ? 4 : 3));
@@ -163,11 +181,16 @@ void SetOpenIvmInputDialect(ClientContext &context, SetScope scope, Value &param
 ParserOverrideResult MaterializedViewParserExtension::OverrideFunction(ParserExtensionInfo *, const string &,
                                                                        ParserOptions &options) {
 	if (options.context) {
-		auto active = ClientConfig::GetConfig(*options.context).active_grammar_extensions;
-		if (std::find(active.begin(), active.end(), "openivm") == active.end()) {
-			active.push_back("openivm");
+		auto &config = ClientConfig::GetConfig(*options.context);
+		if (!config.connected_grammar && !config.current_dialect &&
+		    !options.compiled_grammar->GetRule("OpenIVMCreate")) {
+			// The lazy parser reloads the cached grammar between statements. Only reuse the
+			// compiled grammar: the transforms check each statement's opt-in settings.
+			auto with_openivm = config.active_grammar_extensions;
+			with_openivm.push_back("openivm");
+			options.compiled_grammar = CompiledGrammar::Create(*options.context, with_openivm);
+			config.cached_grammar = options.compiled_grammar;
 		}
-		options.compiled_grammar = CompiledGrammar::Create(*options.context, active);
 	} else {
 		options.compiled_grammar = StandaloneMaterializedViewGrammar();
 	}
