@@ -1,11 +1,11 @@
 # Extension updating
 
-OpenIVM targets **DuckDB v2.0.0**. The DuckDB release tag and the matching
+OpenIVM targets **DuckDB v2.0.1**. The DuckDB release tag and the matching
 extension tooling ref have different names:
 
 | Component | Ref | Where it is selected |
 |---|---|---|
-| DuckDB | `v2.0.0` | `duckdb` gitlink; `duckdb_version` in both CI jobs; `OVERRIDE_GIT_DESCRIBE` in `Makefile` |
+| DuckDB | `v2.0.1` | `duckdb` gitlink; `duckdb_version` in both CI jobs; `OVERRIDE_GIT_DESCRIBE` in `Makefile` |
 | Extension tooling | `v2.0-cyanoptera` | `extension-ci-tools` gitlink; its branch in `.gitmodules`; both reusable workflow refs and `ci_tools_version` inputs |
 | LPTS | Compatible pinned commit | `third_party/lpts` gitlink |
 
