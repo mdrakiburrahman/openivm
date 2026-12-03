@@ -376,9 +376,7 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 	} else if (!analysis.incremental_compatible) {
 		model.type = RefreshType::FULL_REFRESH;
 		model.warn_unsupported_incremental = true;
-	} else if (analysis.found_sample) {
-		model.type = RefreshType::FULL_REFRESH;
-	} else if (analysis.found_positional_join) {
+	} else if (analysis.found_sample || analysis.found_positional_join) {
 		model.type = RefreshType::FULL_REFRESH;
 	} else if (analysis.found_asof_join && analysis.found_window && !model.window_partition_columns.empty()) {
 		model.type = RefreshType::WINDOW_PARTITION;
@@ -390,9 +388,7 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 		model.type = RefreshType::WINDOW_PARTITION;
 	} else if (analysis.found_distinct_on && !model.group_columns.empty()) {
 		model.type = RefreshType::GROUP_RECOMPUTE;
-	} else if (analysis.found_grouping_sets) {
-		model.type = model.group_columns.empty() ? RefreshType::FULL_REFRESH : RefreshType::GROUP_RECOMPUTE;
-	} else if (analysis.found_semi_anti_join && analysis.found_aggregation) {
+	} else if (analysis.found_grouping_sets || (analysis.found_semi_anti_join && analysis.found_aggregation)) {
 		model.type = model.group_columns.empty() ? RefreshType::FULL_REFRESH : RefreshType::GROUP_RECOMPUTE;
 	} else if (analysis.found_semi_anti_join && !analysis.found_aggregation) {
 		model.type = semi_anti_stateful ? RefreshType::SEMI_ANTI_RECOMPUTE : RefreshType::FULL_REFRESH;
@@ -441,10 +437,8 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 	} else if (!model.strategy_reasons.empty() && !model.group_columns.empty()) {
 		model.type = RefreshType::GROUP_RECOMPUTE;
 	} else if (analysis.found_having && analysis.found_aggregation &&
-	           (input.has_hidden_minmax_having || input.has_computed_minmax_aggregate_projection) &&
+	           (input.has_hidden_minmax_having || input.has_computed_minmax_aggregate_projection || has_argminmax) &&
 	           !model.group_columns.empty()) {
-		model.type = RefreshType::GROUP_RECOMPUTE;
-	} else if (analysis.found_having && analysis.found_aggregation && has_argminmax && !model.group_columns.empty()) {
 		model.type = RefreshType::GROUP_RECOMPUTE;
 	} else if (analysis.found_having && analysis.found_aggregation && !model.group_columns.empty()) {
 		model.type = RefreshType::AGGREGATE_HAVING;
@@ -471,10 +465,9 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 	}
 	bool aggregate_filter_join = input.stored_query_has_aggregate_filter && input.facts->analysis.found_join;
 	if (input.facts->analysis.found_asof_join || input.stored_query_has_top_k || aggregate_filter_join ||
-	    (input.stored_query_has_aggregate_filter && input.has_ducklake_source)) {
-		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
-	} else if (HasStrategyReason(model, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
-	           HasStrategyReason(model, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
+	    (input.stored_query_has_aggregate_filter && input.has_ducklake_source) ||
+	    HasStrategyReason(model, DeltaStrategyReason::JOIN_AGGREGATE_PROJECTION_FALLBACK) ||
+	    HasStrategyReason(model, DeltaStrategyReason::OUTER_JOIN_PRESERVED_TABLE_FUNCTION_RECOMPUTE)) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::CURRENT_DIFF;
 	} else if (input.stored_query_has_aggregate_filter) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;

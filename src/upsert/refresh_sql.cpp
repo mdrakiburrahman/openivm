@@ -6,7 +6,6 @@
 #include "compile_facts.hpp"
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
-#include "core/parser_plan_helpers.hpp"
 #include "core/plan_rewrite.hpp"
 #include "core/scoped_optimizer_settings.hpp"
 #include "core/sql_utils.hpp"
@@ -65,6 +64,24 @@ string SparkPortableRefreshSQL(string sql) {
 	// Use lexer tokens so helper syntax is translated without changing
 	// identifiers, literals or comments.
 	auto tokens = Parser::Tokenize(sql);
+	// The token closing a call whose argument list opens before `close`, and whether it has one argument.
+	auto find_close = [&](idx_t close, bool &single_bound) {
+		idx_t depth = 1;
+		single_bound = true;
+		for (; close < tokens.size(); close++) {
+			if (tokens[close].type != SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR) {
+				continue;
+			}
+			auto op = sql[tokens[close].start];
+			single_bound = single_bound && !(op == ',' && depth == 1);
+			if (op == '(') {
+				depth++;
+			} else if (op == ')' && --depth == 0) {
+				break;
+			}
+		}
+		return close;
+	};
 	for (idx_t i = tokens.size(); i > 1; i--) {
 		auto &token = tokens[i - 1];
 		// Plan-level row repetition (top-k pre-delta bags) renders as UNNEST(range(n)), i.e. explode(range(n)).
@@ -76,21 +93,8 @@ string SparkPortableRefreshSQL(string sql) {
 			    SqlUtils::TrimSQLFragment(sql.substr(tokens[i + 1].start, tokens[i + 2].start - tokens[i + 1].start));
 			if (StringUtil::CIEquals(function, "range") || StringUtil::CIEquals(function, "\"range\"") ||
 			    StringUtil::CIEquals(function, "`range`")) {
-				idx_t close = i + 3;
-				idx_t depth = 1;
-				bool single_bound = true;
-				for (; close < tokens.size(); close++) {
-					if (tokens[close].type != SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR) {
-						continue;
-					}
-					auto op = sql[tokens[close].start];
-					single_bound = single_bound && !(op == ',' && depth == 1);
-					if (op == '(') {
-						depth++;
-					} else if (op == ')' && --depth == 0) {
-						break;
-					}
-				}
+				bool single_bound;
+				auto close = find_close(i + 3, single_bound);
 				if (single_bound && close < tokens.size()) {
 					auto argument_start = tokens[i + 2].start + 1;
 					auto argument = sql.substr(argument_start, tokens[close].start - argument_start);
@@ -111,22 +115,8 @@ string SparkPortableRefreshSQL(string sql) {
 			if (!StringUtil::CIEquals(function, "range") && !StringUtil::CIEquals(function, "\"range\"")) {
 				continue;
 			}
-			auto close = i + 3;
-			idx_t depth = 1;
-			bool single_bound = true;
-			for (; close < tokens.size(); close++) {
-				if (tokens[close].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_OPERATOR) {
-					auto op = sql[tokens[close].start];
-					if (op == ',' && depth == 1) {
-						single_bound = false;
-					}
-					if (op == '(') {
-						depth++;
-					} else if (op == ')' && --depth == 0) {
-						break;
-					}
-				}
-			}
+			bool single_bound;
+			auto close = find_close(i + 3, single_bound);
 			auto alias = close + 1;
 			if (alias < tokens.size() && StringUtil::CIEquals(sql.substr(tokens[alias].start, 2), "AS")) {
 				alias++;
@@ -381,13 +371,7 @@ struct TrackedSourceInput {
 static RowIdentity ReadSemiAntiLeafIdentity(ClientContext &context, const string &table_sql) {
 	auto path = SqlUtils::ParseQualifiedIdentifier(table_sql);
 	if (path.size() == 3) {
-		QueryErrorContext error_context;
-		auto entry = Catalog::GetEntry(
-		    context,
-		    EntryLookupInfo(CatalogType::TABLE_ENTRY,
-		                    QualifiedName(Identifier(path[0]), Identifier(path[1]), Identifier(path[2])),
-		                    error_context),
-		    OnEntryNotFound::RETURN_NULL);
+		auto entry = SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, path[0], path[1], path[2]);
 		if (entry && entry->type == CatalogType::TABLE_ENTRY) {
 			RowIdentity identity {Settings::Get<DefaultCollationSetting>(context)};
 			for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
@@ -637,15 +621,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	if (delete_retry_plan) {
 		*delete_retry_plan = {};
 	}
-	// Resolve the active CompileFacts. Three sources, in priority order:
-	//   1. Explicit `facts_in` (set by direct C++ callers that own a facts
-	//      instance — e.g. the openivm_compile_with_facts table function
-	//      passes its parsed JSON facts here in a future commit).
-	//   2. The ClientContext slot installed by CompileFactsContextSlot.
-	//   3. A default-constructed CompileFacts (compile_only=false,
-	//      target_dialect=DUCKDB). This preserves native PRAGMA refresh
-	//      behaviour for callers that never construct a slot.
+	// Explicit `facts_in` wins over the ClientContext slot, whose default keeps native PRAGMA refresh behaviour.
 	openivm::CompileFacts active_facts = facts_in ? *facts_in : openivm::CompileFactsContextSlot::Get(context);
+	const auto target_dialect = active_facts.target_dialect;
+	const bool duckdb_target = target_dialect == SqlDialect::DUCKDB;
 	auto profile_now = []() {
 		return std::chrono::steady_clock::now();
 	};
@@ -672,14 +651,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		RefreshMetadata::MarkPlanningHelper(planning_context);
 	}
 	PropagateRefreshPlanningSettings(context, planning_context);
-	// Mirror the active CompileFacts onto the inner connection's ClientContext
-	// so the optimizer rules invoked via `Optimizer(*con.context)` below
-	// (cost estimator + main IVM rewriter) see the same facts as the outer
-	// caller. Without this, ClientContext::registered_state lookups in
-	// `join.cpp` / `refresh_insert_rule.cpp` would silently fall back to
-	// `CompileFacts::Default()` and lose `compile_only` semantics, producing
-	// `SELECT NULL ... WHERE false` placeholders for views compiled with
-	// no pending deltas.
+	// Mirror the active CompileFacts onto the planning context so the optimizer rules (cost estimator, IVM
+	// rewriter) keep `compile_only` semantics instead of falling back to default facts, which would produce
+	// `SELECT NULL ... WHERE false` placeholders for views compiled with no pending deltas.
 	auto inner_facts_slot_facts = make_shared_ptr<openivm::CompileFacts>(active_facts);
 	openivm::CompileFactsContextSlot inner_facts_slot(planning_context, inner_facts_slot_facts);
 	Settings::Set<MaxExpressionDepthSetting>(*con.context, SetScope::SESSION, Value::UBIGINT(10000));
@@ -719,10 +693,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto creation_collation = metadata.GetRefreshCollation(view_name, context);
 	ScopedDefaultCollation planning_collation(planning_context, creation_collation);
 	ScopedDefaultCollation metadata_collation(*con.context, owned_connection ? Value() : creation_collation);
-	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), active_facts.target_dialect};
-	auto delta_metadata_tables = active_facts.target_dialect == SqlDialect::DUCKDB
-	                                 ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE)
-	                                 : vector<string>();
+	RowIdentity row_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
+	auto delta_metadata_tables =
+	    duckdb_target ? RefreshMetadata::MetadataTables(con, openivm::DELTA_TABLES_TABLE) : vector<string>();
 	bool target_is_ducklake = metadata.IsDuckLakeCatalog(view_catalog_name);
 	// A native view catalog keeps its internal tables even when its metadata lives in another
 	// database (openivm_metadata_catalog); only other external catalogs place them in the
@@ -750,7 +723,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string data_table_bare = IncrementalTableNames::DataTableName(view_name);
 	bool shared_storage = target_is_native && SharesNativePublicationStorage(context, internal_catalog_name,
 	                                                                         internal_schema_name, view_name);
-	if (shared_storage && active_facts.target_dialect != SqlDialect::DUCKDB) {
+	if (shared_storage && !duckdb_target) {
 		throw NotImplementedException("Shared native publication requires DuckDB refresh SQL");
 	}
 	RefreshType view_query_type = metadata.GetViewType(view_name);
@@ -768,8 +741,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	}
 	string data_table = internal_catalog_prefix + SqlUtils::QuoteIdentifier(data_table_bare);
 	const bool needs_group_key_collation =
-	    active_facts.target_dialect == SqlDialect::DUCKDB &&
-	    SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation) &&
+	    duckdb_target && SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation) &&
 	    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::AGGREGATE_HAVING ||
 	     view_query_type == RefreshType::DISTINCT_INCREMENTAL || view_query_type == RefreshType::GROUP_RECOMPUTE);
 	string split_storage_sql;
@@ -791,16 +763,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
 		                  Identifier(SqlUtils::DeltaName(view_name))),
 		    OnEntryNotFound::THROW_EXCEPTION, error_context);
-		index_delta_view_catalog_entry = Catalog::GetEntry(
-		    planning_context,
-		    SqlUtils::QualifyLookup(EntryLookupInfo(CatalogType::INDEX_ENTRY,
-		                                            QualifiedName(Identifier(data_table_bare + openivm::INDEX_SUFFIX)),
-		                                            error_context),
-		                            Identifier(internal_catalog_name), Identifier(internal_schema_name)),
-		    OnEntryNotFound::RETURN_NULL);
+		index_delta_view_catalog_entry =
+		    SqlUtils::TryGetEntry(planning_context, CatalogType::INDEX_ENTRY, internal_catalog_name,
+		                          internal_schema_name, data_table_bare + openivm::INDEX_SUFFIX);
 		// Delta DDL round-trips types through DESCRIBE, which omits explicit collations.
 		// Window diffs and projection deletes compare the stored data columns.
-		if (target_is_native && active_facts.target_dialect == SqlDialect::DUCKDB &&
+		if (target_is_native && duckdb_target &&
 		    (needs_group_key_collation || view_query_type == RefreshType::WINDOW_PARTITION ||
 		     (view_query_type == RefreshType::SIMPLE_PROJECTION &&
 		      !SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation)))) {
@@ -839,7 +807,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// transaction. Publication consumers can then be read now, and the interruption marker is
 	// never visible to anyone. Reusable programs keep the runtime check and the marker.
 	bool direct_native_refresh = !facts_in && owned_connection && !active_facts.compile_only && !cross_system &&
-	                             !target_is_ducklake && active_facts.target_dialect == SqlDialect::DUCKDB;
+	                             !target_is_ducklake && duckdb_target;
 	string publication_sql;
 	vector<string> publication_columns;
 	vector<LogicalType> publication_types;
@@ -851,7 +819,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto published_query = metadata.GetPublishedQuery(view_name);
 	bool snapshot_publication = target_is_ducklake && IsSnapshotPublication(*con.context, internal_catalog_name,
 	                                                                        internal_schema_name, view_name);
-	if (snapshot_publication && active_facts.target_dialect != SqlDialect::DUCKDB) {
+	if (snapshot_publication && !duckdb_target) {
 		throw NotImplementedException("Snapshot publication is only supported by "
 		                              "the native DuckLake executor");
 	}
@@ -894,9 +862,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                      modifier->type == ResultModifierType::ORDER_MODIFIER;
 		}
 
-		if (active_facts.target_dialect == SqlDialect::SPARK) {
-			publication_source_query = RenderStoredViewQueryForDialect(
-			    con, publication_query, publication_columns, active_facts.target_dialect, openivm::TimeTravelPins());
+		if (target_dialect == SqlDialect::SPARK) {
+			publication_source_query = RenderStoredViewQueryForDialect(con, publication_query, publication_columns,
+			                                                           target_dialect, openivm::TimeTravelPins());
 			if (!internal_catalog_prefix.empty()) {
 				publication_prefix = DialectQuoteIdent(internal_catalog_name, SqlDialect::SPARK) + "." +
 				                     DialectQuoteIdent(internal_schema_name, SqlDialect::SPARK) + ".";
@@ -905,8 +873,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (!shared_storage) {
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
-			    target_is_ducklake, delta_metadata_table, {}, "", active_facts.target_dialect, "", "",
-			    delta_metadata_tables, publication_consumers_absent, direct_native_refresh, row_identity);
+			    target_is_ducklake, delta_metadata_table, {}, "", target_dialect, "", "", delta_metadata_tables,
+			    publication_consumers_absent, direct_native_refresh, row_identity);
 		}
 	}
 	auto publish_shared_full_refresh = [&](string refresh_sql) {
@@ -930,13 +898,13 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	auto finalize_refresh_sql = [&](string refresh_sql, bool publish = true) {
 		if (publish) {
 			refresh_sql = publish_shared_full_refresh(std::move(refresh_sql));
-			refresh_sql += active_facts.target_dialect == SqlDialect::SPARK ? SparkPortableRefreshSQL(publication_sql)
-			                                                                : publication_sql;
+			refresh_sql +=
+			    target_dialect == SqlDialect::SPARK ? SparkPortableRefreshSQL(publication_sql) : publication_sql;
 		}
-		if (view_time_travel_pins.Empty() || active_facts.target_dialect == SqlDialect::DUCKDB) {
+		if (view_time_travel_pins.Empty() || duckdb_target) {
 			return refresh_sql;
 		}
-		return view_time_travel_pins.RestoreIntoSql(refresh_sql, active_facts.target_dialect);
+		return view_time_travel_pins.RestoreIntoSql(refresh_sql, target_dialect);
 	};
 	add_profile_step("generate_refresh_sql.qualify_sources", qualify_start,
 	                 "query_bytes=" + to_string(view_query_sql.size()));
@@ -967,9 +935,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (!meta.SelectionTable().empty() && meta.selected_view_sql.empty()) {
 			throw CatalogException("Maintained DISTINCT selection metadata is missing; recreate the materialized view");
 		}
-		if (active_facts.target_dialect != SqlDialect::DUCKDB &&
-		    (meta.representative_input || RequiresNativeValueIdentity(meta.source_exprs) ||
-		     RequiresNativeValueIdentity(meta.selected_identity_exprs))) {
+		if (!duckdb_target && (meta.representative_input || RequiresNativeValueIdentity(meta.source_exprs) ||
+		                       RequiresNativeValueIdentity(meta.selected_identity_exprs))) {
 			throw NotImplementedException(
 			    "Lossless DISTINCT identity for this input type requires native DuckDB execution");
 		}
@@ -1007,10 +974,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		RequireMaintainableSemiAntiLeft(metadata, meta, view_name);
 		auto left_source = SemiAntiInputRelation(meta.left_table, meta.derived_left, aux_source_table);
 		RowIdentity identity;
-		if (active_facts.target_dialect == SqlDialect::DUCKDB) {
+		if (duckdb_target) {
 			con.context->RunFunctionInTransaction([&] {
-				identity = BindRefreshRowIdentity(planning_context, active_facts.target_dialect, left_source,
-				                                  meta.left_alias, meta.left_cols, meta.left_exprs);
+				identity = BindRefreshRowIdentity(planning_context, target_dialect, left_source, meta.left_alias,
+				                                  meta.left_cols, meta.left_exprs);
 			});
 		}
 		auto right_source = SemiAntiInputRelation(meta.right_table, meta.derived_right, aux_source_table);
@@ -1066,10 +1033,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto in_progress_sql = [&](bool value) {
 		return "UPDATE " + views_metadata_table + " SET refresh_in_progress = " + (value ? "true" : "false") +
-		       " WHERE " +
-		       RefreshMetadata::ViewKeyPredicate(view_name, "view_name",
-		                                         active_facts.target_dialect == SqlDialect::DUCKDB) +
-		       ";\n";
+		       " WHERE " + RefreshMetadata::ViewKeyPredicate(view_name, "view_name", duckdb_target) + ";\n";
 	};
 	auto build_ducklake_checkpoint = [&](const RefreshMetadata::DeltaSource &source, bool update_identity) {
 		DuckLakeSourceLocation loc;
@@ -1089,16 +1053,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                  ")";
 		}
 		return RefreshMetadata::BuildDuckLakeRefreshMetadataSQL(view_name, source.table_name, snapshot_expr,
-		                                                        delta_metadata_table, source_table_id,
-		                                                        active_facts.target_dialect == SqlDialect::DUCKDB);
+		                                                        delta_metadata_table, source_table_id, duckdb_target);
 	};
 	// A keyed recompute upsert writes the data table's own columns, and needs their types to keep
 	// floating zero keys in sync. Only indexed native data tables use that form.
 	vector<string> upsert_columns;
 	vector<LogicalType> upsert_types;
 	auto read_upsert_columns = [&]() {
-		if (!index_delta_view_catalog_entry || active_facts.target_dialect != SqlDialect::DUCKDB ||
-		    !upsert_columns.empty()) {
+		if (!index_delta_view_catalog_entry || !duckdb_target || !upsert_columns.empty()) {
 			return;
 		}
 		con.context->RunFunctionInTransaction([&]() {
@@ -1115,9 +1077,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// interruption marker once the recomputed state and its watermarks have both committed.
 	auto build_full_recompute = [&](bool recovering) {
 		auto source_sql = view_query_sql;
-		if (!view_time_travel_pins.Empty() && active_facts.target_dialect != SqlDialect::DUCKDB) {
-			source_sql = RenderStoredViewQueryForDialect(con, view_query_sql, vector<string>(),
-			                                             active_facts.target_dialect, view_time_travel_pins);
+		if (!view_time_travel_pins.Empty() && !duckdb_target) {
+			source_sql = RenderStoredViewQueryForDialect(con, view_query_sql, vector<string>(), target_dialect,
+			                                             view_time_travel_pins);
 		}
 		auto aux_rebuild = rebuild_aux_state(source_sql);
 		string ducklake_checkpoints;
@@ -1129,7 +1091,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		read_upsert_columns();
 		auto query = aux_rebuild +
 		             BuildRecomputeQuery(metadata, view_name, source_sql, ducklake_checkpoints, upsert_columns,
-		                                 upsert_types, cross_system, caller_transaction, active_facts.target_dialect,
+		                                 upsert_types, cross_system, caller_transaction, target_dialect,
 		                                 attached_db_catalog_name, attached_db_schema_name, internal_catalog_prefix,
 		                                 metadata_prefix, out_post_meta, deferred_cleanup, delta_metadata_tables,
 		                                 cleanup_data_catalog, shared_storage ? data_table : string());
@@ -1162,14 +1124,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	add_profile_step("generate_refresh_sql.recovery_check", recovery_start);
 	bool source_has_left_join = metadata.HasLeftJoin(view_name);
 	bool source_has_full_outer = source_has_left_join && metadata.HasFullOuter(view_name);
-	bool left_join_merge = false;
-	if (source_has_left_join && !source_has_full_outer) {
-		left_join_merge = SqlUtils::GetBoolSetting(context, "openivm_left_join_merge", false);
-	}
-	bool full_outer_merge = false;
-	if (source_has_full_outer) {
-		full_outer_merge = SqlUtils::GetBoolSetting(context, "openivm_full_outer_merge", false);
-	}
+	bool left_join_merge = source_has_left_join && !source_has_full_outer &&
+	                       SqlUtils::GetBoolSetting(context, "openivm_left_join_merge", false);
+	bool full_outer_merge =
+	    source_has_full_outer && SqlUtils::GetBoolSetting(context, "openivm_full_outer_merge", false);
 	bool has_minmax = metadata.HasMinMax(view_name) || view_query_type == RefreshType::AGGREGATE_HAVING ||
 	                  (source_has_left_join && !source_has_full_outer && !left_join_merge) ||
 	                  (source_has_full_outer && !full_outer_merge);
@@ -1260,17 +1218,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	// program (transaction, pipeline) runs in the caller's transaction, where an earlier full refresh
 	// may have renamed the aux state aside: it looks for the state in the caller's own catalog.
 	auto missing_in_caller = [&](const string &table) {
-		QueryErrorContext lookup_context;
-		return !table.empty() &&
-		       !Catalog::GetEntry(
-		           context,
-		           SqlUtils::QualifyLookup(
-		               EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table)), lookup_context),
-		               Identifier(internal_catalog_name), Identifier(internal_schema_name)),
-		           OnEntryNotFound::RETURN_NULL);
+		return !table.empty() && !SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, internal_catalog_name,
+		                                                internal_schema_name, table);
 	};
 	if (view_query_type == RefreshType::SEMI_ANTI_RECOMPUTE &&
-	    (active_facts.compile_only ? active_facts.target_dialect == SqlDialect::DUCKDB : !precomputed_delta_activity) &&
+	    (active_facts.compile_only ? duckdb_target : !precomputed_delta_activity) &&
 	    metadata.GetSemiAntiAuxMeta(view_name, semi_anti_meta) &&
 	    (active_facts.compile_only
 	         ? missing_in_caller(semi_anti_meta.aux_table) ||
@@ -1297,23 +1249,27 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	                      ? metadata.GetWindowPartitionColumns(view_name)
 	                      : metadata.GetGroupColumns(view_name);
 	RefreshPublicationScope retained_publication_scope;
-	auto publication_scope = !publication_query.empty() && !global_publication && target_is_ducklake &&
-	                                 active_facts.target_dialect == SqlDialect::DUCKDB
+	auto publication_scope = !publication_query.empty() && !global_publication && target_is_ducklake && duckdb_target
 	                             ? &retained_publication_scope
 	                             : nullptr;
+	auto visible_publication_columns = [&]() {
+		vector<string> columns;
+		for (auto &column : publication_columns) {
+			if (column != openivm::PUBLISHED_ORDINAL_COL) {
+				columns.push_back(column);
+			}
+		}
+		return columns;
+	};
 	vector<string> window_publication_keys;
 	if (dispatch_refresh_type == RefreshType::WINDOW_PARTITION && !group_cols.empty() && !publication_query.empty() &&
-	    !global_publication && !target_is_ducklake && active_facts.target_dialect == SqlDialect::DUCKDB &&
+	    !global_publication && !target_is_ducklake && duckdb_target &&
 	    std::none_of(delta_sources.begin(), delta_sources.end(), [](const RefreshMetadata::DeltaSource &source) {
 		    return StringUtil::CIEquals(source.catalog_type, "ducklake");
 	    })) {
 		// Recompute emits exact old/new rows, not aggregate arithmetic. Restrict
 		// publication to their visible tuples instead of every row in a partition.
-		for (auto &column : publication_columns) {
-			if (column != openivm::PUBLISHED_ORDINAL_COL) {
-				window_publication_keys.push_back(column);
-			}
-		}
+		window_publication_keys = visible_publication_columns();
 	}
 	bool emit_cascade_delta_for_recompute =
 	    (active_facts.force_view_delta_cascade || !window_publication_keys.empty()) &&
@@ -1339,7 +1295,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
 			                                Identifier(SqlUtils::DeltaName(view_name))));
 			read_delta_columns(entry);
-			if (target_is_ducklake && active_facts.target_dialect == SqlDialect::DUCKDB &&
+			if (target_is_ducklake && duckdb_target &&
 			    (view_query_type == RefreshType::WINDOW_PARTITION ||
 			     (needs_group_key_collation &&
 			      std::any_of(column_types.begin(), column_types.end(),
@@ -1368,22 +1324,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			column_types.erase(column_types.begin() + offset);
 		}
 	}
-	if (!collated_data_types.empty()) {
-		for (idx_t i = 0; i < column_names.size(); i++) {
-			auto match = collated_data_types.find(column_names[i]);
+	auto restore_collations = [&](const vector<string> &names, vector<LogicalType> &types) {
+		for (idx_t i = 0; i < names.size(); i++) {
+			auto match = collated_data_types.find(names[i]);
 			if (match != collated_data_types.end()) {
-				column_types[i] = match->second;
+				types[i] = match->second;
 			}
 		}
-		if (target_is_ducklake) {
-			// Publication reads the same uncollated backing columns as refresh.
-			for (idx_t i = 0; i < publication_columns.size(); i++) {
-				auto match = collated_data_types.find(publication_columns[i]);
-				if (match != collated_data_types.end()) {
-					publication_types[i] = match->second;
-				}
-			}
-		}
+	};
+	restore_collations(column_names, column_types);
+	if (target_is_ducklake) {
+		// Publication reads the same uncollated backing columns as refresh.
+		restore_collations(publication_columns, publication_types);
 	}
 	row_identity.columns = column_names;
 	row_identity.types = column_types;
@@ -1423,8 +1375,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	bool insert_only = fast_paths.insert_only;
 	bool skip_agg_delete = fast_paths.skip_agg_delete;
 	bool use_transient_mv_delta = target_is_ducklake && !has_downstream && !insert_only && has_left_join &&
-	                              dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION &&
-	                              active_facts.target_dialect == SqlDialect::DUCKDB;
+	                              dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && duckdb_target;
 	bool skip_proj_delete = fast_paths.skip_proj_delete;
 	bool minmax_incremental = fast_paths.minmax_incremental;
 	bool running_window_incremental =
@@ -1448,19 +1399,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			scalar_outputs_metadata_sql =
 			    "UPDATE " + views_metadata_table + " SET derived_aggregate_outputs_json = " +
 			    Value(RefreshMetadata::DerivedAggregateOutputsToJson(derived_output_info)).ToSQLString() + " WHERE " +
-			    RefreshMetadata::ViewKeyPredicate(view_name, "view_name",
-			                                      active_facts.target_dialect == SqlDialect::DUCKDB) +
-			    ";\n";
+			    RefreshMetadata::ViewKeyPredicate(view_name, "view_name", duckdb_target) + ";\n";
 		}
 	}
 	DerivedAggregateOutputRenderer render_derived_output;
-	if (active_facts.target_dialect != SqlDialect::DUCKDB && !derived_output_info.outputs.empty()) {
+	if (!duckdb_target && !derived_output_info.outputs.empty()) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Rendering %zu derived aggregate outputs in the target dialect\n",
 		                    derived_output_info.outputs.size());
 		render_derived_output = [&](const string &expression_sql, const unordered_map<string, string> &replacements) {
 			return RenderStoredExpressionForDialect(con, expression_sql, data_table,
-			                                        SqlUtils::WithoutMultiplicity(column_names),
-			                                        active_facts.target_dialect, replacements);
+			                                        SqlUtils::WithoutMultiplicity(column_names), target_dialect,
+			                                        replacements);
 		};
 	}
 	unordered_map<string, string> derived_output_expressions;
@@ -1475,26 +1424,11 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	                                 [](const string &t) { return t == "arg_min" || t == "arg_max"; });
 	bool aggregate_insert_only = !has_argminmax && (has_minmax ? insert_only && minmax_incremental : skip_agg_delete);
 
-	// AGGREGATE_GROUP cascade-delta dispatch.
-	//
-	// When force_view_delta_cascade=true, CompileAggregateGroups's recompute
-	// branch emits the cascade-delta via the LPTS ComputeDelta query plus a
-	// NULL-padded retract/add-back companion. For MIN/MAX (and other
-	// recompute-driving aggregates) the LPTS sum-delta produces rows with
-	// stale non-key values, and the NULL companion cancels out when a
-	// downstream SIMPLE_PROJECTION aggregates by (key, non-key) — so
-	// downstream INNER JOINs on the non-key columns evaluate to UNKNOWN and
-	// the stale row is never deleted from the downstream MV.
-	//
-	// Route through CompileGroupRecompute with emit_cascade_delta=true so the
-	// cascade-delta is built from real openivm_old_<view> / openivm_new_<view>
-	// snapshots + signed-multiset insert.
-	//
-	// Excluded:
-	//   - source_has_full_outer — handled by BuildFullOuterAffectedGroupRefresh
-	//     with its own semantics.
-	//   - AGGREGATE_HAVING — an outer-join path below discovers additional
-	//     NULL-extended keys before publishing changed groups.
+	// Under force_view_delta_cascade, an AGGREGATE_GROUP recompute builds its cascade delta from real old/new
+	// group snapshots: the LPTS sum-delta of MIN/MAX-like aggregates carries stale non-key values whose NULL
+	// companion cancels downstream, so stale rows would never leave a downstream MV. FULL OUTER sources
+	// (BuildFullOuterAffectedGroupRefresh) and AGGREGATE_HAVING (which discovers NULL-extended keys) keep
+	// their own paths.
 	// Compile-only callers receive the refresh SQL template and re-run it against their own deltas,
 	// so every source counts as active even when its local delta is empty.
 	auto group_recompute_sources = fast_paths.active_delta_table_names;
@@ -1538,10 +1472,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// cancel SQL-equal values that a downstream expression can distinguish.
 		const bool projection = dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION;
 		has_downstream |= projection && active_facts.force_view_delta_cascade;
-		emit_cascade_delta_for_recompute =
-		    projection && has_downstream && active_facts.target_dialect == SqlDialect::DUCKDB;
-		bool scope_publication = !emit_cascade_delta_for_recompute &&
-		                         active_facts.target_dialect == SqlDialect::DUCKDB && !publication_query.empty() &&
+		emit_cascade_delta_for_recompute = projection && has_downstream && duckdb_target;
+		bool scope_publication = !emit_cascade_delta_for_recompute && duckdb_target && !publication_query.empty() &&
 		                         !global_publication && std::all_of(keys.begin(), keys.end(), [&](const string &key) {
 			                         return std::find(publication_columns.begin(), publication_columns.end(), key) !=
 			                                publication_columns.end();
@@ -1552,7 +1484,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		output.indexed = indexed;
 		output.publication_scope = scope_publication ? &retained_publication_scope : nullptr;
-		if (indexed || active_facts.target_dialect == SqlDialect::SPARK) {
+		if (indexed || target_dialect == SqlDialect::SPARK) {
 			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
 		}
 		if (indexed && std::any_of(column_types.begin(), column_types.end(),
@@ -1563,10 +1495,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				}
 			}
 		}
-		if (active_facts.target_dialect == SqlDialect::SPARK) {
+		if (target_dialect == SqlDialect::SPARK) {
 			output.render_query = [&](const string &query, const vector<string> &names) {
-				return RenderStoredViewQueryForDialect(con, query, names, active_facts.target_dialect,
-				                                       view_time_travel_pins, /*infer_spark_case_null_type=*/true);
+				return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
+				                                       /*infer_spark_case_null_type=*/true);
 			};
 		}
 		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, output);
@@ -1578,17 +1510,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		aggregate_recompute_delta_specs = build_group_recompute_specs();
 	}
 	auto repair_guard = NonFiniteRepairGuard::NONE;
-	if (guard_nonfinite_repair && !active_facts.compile_only && active_facts.target_dialect == SqlDialect::DUCKDB) {
+	if (guard_nonfinite_repair && !active_facts.compile_only && duckdb_target) {
 		// Only use RETURNING on native backing data. DuckLake writes do not support it.
 		repair_guard =
 		    direct_native_refresh || target_is_native ? NonFiniteRepairGuard::RETURNING : NonFiniteRepairGuard::PROBE;
 	}
 
 	AggregateRepairQueryRenderer render_repair_query;
-	if (active_facts.target_dialect != SqlDialect::DUCKDB) {
+	if (!duckdb_target) {
 		render_repair_query = [&](const string &query, const string &scan_guard) {
 			return RenderStoredViewQueryForDialect(con, query, SqlUtils::WithoutMultiplicity(column_names),
-			                                       active_facts.target_dialect, view_time_travel_pins,
+			                                       target_dialect, view_time_travel_pins,
 			                                       /*infer_spark_case_null_type=*/false, scan_guard);
 		};
 	}
@@ -1603,10 +1535,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.catalog_prefix = internal_catalog_prefix;
 		options.insert_only = aggregate_insert_only_flag;
 		options.spark_merge_actions =
-		    active_facts.target_dialect == SqlDialect::SPARK && dispatch_refresh_type == RefreshType::AGGREGATE_GROUP;
+		    target_dialect == SqlDialect::SPARK && dispatch_refresh_type == RefreshType::AGGREGATE_GROUP;
 		options.use_ducklake_rowid_upsert = target_is_ducklake && insert_only && !source_has_full_outer &&
-		                                    dispatch_refresh_type == RefreshType::AGGREGATE_GROUP &&
-		                                    active_facts.target_dialect == SqlDialect::DUCKDB;
+		                                    dispatch_refresh_type == RefreshType::AGGREGATE_GROUP && duckdb_target;
 		options.multi_action_merge = direct_native_refresh;
 		options.aggregate_types = agg_types;
 		options.aggregate_inputs = derived_output_info.inputs;
@@ -1615,7 +1546,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		options.derived_output_expressions_complete = derived_output_info.complete;
 		options.column_types = column_types;
 		options.row_identity = row_identity;
-		options.dialect = active_facts.target_dialect;
+		options.dialect = target_dialect;
 		options.nonfinite_repair_guard = repair_guard;
 		options.render_repair_query = render_repair_query;
 		return options;
@@ -1647,13 +1578,17 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (IsEmptyDeltaPlan(plan.get())) {
 			return string();
 		}
-		SqlDialect dialect = active_facts.target_dialect;
+		SqlDialect dialect = target_dialect;
 		auto ast =
 		    LogicalPlanToAst(planning_context, plan, dialect,
 		                     dialect == SqlDialect::DUCKDB ? SnapshotResolver() : view_time_travel_pins.Resolver(),
 		                     CommonSubplanReusePolicy::PRESERVE_SOURCE_OCCURRENCES);
 		return SqlUtils::StripTrailingSemicolon(
 		    AstToCteList(*ast, dialect)->ToQuery(false, PartitionOutputColumns(group_cols)));
+	};
+	auto resolve_tracked_source = [&](const string &table) {
+		return ResolveTrackedSourceInput(metadata, con, view_name, table, delta_table_names, view_catalog_name,
+		                                 view_schema_name, attached_db_catalog_name, attached_db_schema_name);
 	};
 	OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: %s\n", RefreshTypeName(dispatch_refresh_type));
 	auto dispatch_start = profile_now();
@@ -1663,7 +1598,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		bool having_merge = SqlUtils::GetBoolSetting(context, "openivm_having_merge", true);
 		if (source_has_left_join &&
 		    !LeftJoinDeltaNullableQuiet(metadata, view_name, fast_paths.active_delta_table_names)) {
-			bool indexed = index_delta_view_catalog_entry && active_facts.target_dialect == SqlDialect::DUCKDB;
+			bool indexed = index_delta_view_catalog_entry && duckdb_target;
 			auto affected_mode = has_unstripped_having ? GroupRecomputeAffectedMode::CURRENT_DIFF
 			                                           : GroupRecomputeAffectedMode::SOURCE_DELTA;
 			upsert_query = compile_join_recompute(group_cols, affected_mode, indexed);
@@ -1692,8 +1627,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			// compile-only program statement-by-statement, so those temps do not
 			// survive. For Spark, let the split-safe companion below emit the view
 			// delta instead.
-			bool inline_merge_cascade =
-			    active_facts.force_view_delta_cascade && active_facts.target_dialect != SqlDialect::SPARK;
+			bool inline_merge_cascade = active_facts.force_view_delta_cascade && target_dialect != SqlDialect::SPARK;
 			// LEFT JOIN pipeline secondary delta (Larson & Zhou). Fetch it before compiling the MERGE so we can
 			// tell CompileAggregateGroups which preserved-side aggregate columns must NOT be gated by the
 			// (inner-side) openivm_match_count. The secondary INSERT itself is prepended to the MERGE below.
@@ -1750,8 +1684,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 						                                              view_schema_name);
 						where_clause = " WHERE " + string(openivm::TIMESTAMP_COL) + " >= (SELECT last_update FROM " +
 						               delta_metadata_table + " WHERE " +
-						               RefreshMetadata::DeltaSourceKeyPredicate(
-						                   view_name, delta_name, active_facts.target_dialect == SqlDialect::DUCKDB) +
+						               RefreshMetadata::DeltaSourceKeyPredicate(view_name, delta_name, duckdb_target) +
 						               ")";
 					}
 					// Insertions carry weight +1 and deletions -1.
@@ -1806,9 +1739,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 						}
 						return previous_sources[source] = source + " AT (VERSION => " + to_string(snapshot) + ")";
 					}
-					auto input = ResolveTrackedSourceInput(metadata, con, view_name, source, delta_table_names,
-					                                       view_catalog_name, view_schema_name,
-					                                       attached_db_catalog_name, attached_db_schema_name);
+					auto input = resolve_tracked_source(source);
 					return previous_sources[source] = SqlUtils::BuildPreviousSourceRowsSQL(
 					           input.table_sql, input.delta_sql,
 					           string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(input.last_update) +
@@ -1833,14 +1764,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			options.preserved_side_cols = std::move(ljsec.preserved_cols);
 			options.force_group_recompute = force_lj_group_recompute;
 			upsert_query = CompileAggregateGroups(view_name, column_names, options, &aggregate_outcome);
-			// Run the secondary-delta INSERT (NULL-padded reappearance rows for deepest-join match-count
-			// transitions) AFTER the primary-delta INSERT and BEFORE the MERGE consolidation below.
-			// ONLY meaningful when CompileAggregateGroups actually emitted the delta-arithmetic MERGE: the
-			// secondary corrects THAT arithmetic. If it fell back to group-recompute (openivm_left_join_merge
-			// =false, real MIN/MAX, a non-summable column, or derived-aggregate orphans), affected groups are
-			// rebuilt from the base tables, so the corrected values are recomputed anyway and these rows only
-			// widen the affected-group set. Skipping them is the correct scoping, not a bug fix: no observed
-			// wrong-result case is attributable to emitting them here.
+			// The secondary-delta INSERT (NULL-padded reappearance rows for match-count transitions) runs after
+			// the primary-delta INSERT and before the MERGE, whose arithmetic it corrects. A group-recompute
+			// fallback rebuilds affected groups from the base tables, where these rows only widen the set.
 			if (have_ljsec && !aggregate_outcome.used_group_recompute) {
 				upsert_query = ljsec.sql + "\n" + upsert_query;
 			}
@@ -1898,9 +1824,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				                     aux_meta.group_col, aux_meta.sum_col, aux_meta.source_group_expr,
 				                     aux_meta.source_sum_expr, aux_meta.filter, /*replace=*/true);
 			                 });
-			auto source_input = ResolveTrackedSourceInput(metadata, con, view_name, aux_meta.source, delta_table_names,
-			                                              view_catalog_name, view_schema_name, attached_db_catalog_name,
-			                                              attached_db_schema_name);
+			auto source_input = resolve_tracked_source(aux_meta.source);
 			upsert_query = CompileFilteredGroupCount(
 			    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_col,
 			    aux_meta.sum_col, aux_meta.source_group_expr, aux_meta.source_sum_expr, aux_meta.filter,
@@ -1910,10 +1834,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                    aux_meta.group_col.c_str(), aux_meta.sum_col.c_str(), aux_meta.comparison_op.c_str(),
 			                    aux_meta.threshold_sql.c_str());
 		} else {
-			upsert_query = CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
-			                                       internal_catalog_prefix, column_types, derived_output_info,
-			                                       render_derived_output, active_facts.target_dialect, repair_guard,
-			                                       render_repair_query);
+			upsert_query =
+			    CompileSimpleAggregates(view_name, column_names, view_query_sql, has_minmax, delta_ts_filter,
+			                            internal_catalog_prefix, column_types, derived_output_info,
+			                            render_derived_output, target_dialect, repair_guard, render_repair_query);
 		}
 		break;
 	}
@@ -1925,9 +1849,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    attached_db_schema_name, cross_system, has_join,
 		    active_facts.compile_only ? nullptr : refresh_delta_activity, !context.transaction.IsAutoCommit(),
 		    emit_cascade_delta_for_recompute, running_window_incremental, &window_uses_suffix, publication_scope,
-		    !cross_system && !active_facts.compile_only && active_facts.target_dialect == SqlDialect::DUCKDB
-		        ? views_metadata_table
-		        : string(),
+		    !cross_system && !active_facts.compile_only && duckdb_target ? views_metadata_table : string(),
 		    row_identity, render_window_partition_keys);
 		break;
 	}
@@ -1935,32 +1857,27 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		RefreshMetadata::CountDistinctAuxMeta aux_meta;
 		if (!metadata.GetCountDistinctAuxMeta(view_name, aux_meta)) {
 			throw InvalidInputException("COUNT_DISTINCT_INCREMENTAL view '%s' has no aux metadata", view_name);
-		} else {
-			ensure_aux_state(aux_meta.aux_table, RefreshMetadata::ExpectedCountDistinctAuxColumns(aux_meta),
-			                 {aux_meta.source}, [&]() {
-				                 return BuildCountDistinctAuxStateCreateSQL(
-				                     aux_table_sql(aux_meta.aux_table), aux_source_table(aux_meta.source),
-				                     aux_meta.group_cols, aux_meta.group_source_exprs, aux_meta.distinct_col,
-				                     aux_meta.distinct_expr, aux_meta.filter, /*replace=*/true);
-			                 });
-			auto source_input = ResolveTrackedSourceInput(metadata, con, view_name, aux_meta.source, delta_table_names,
-			                                              view_catalog_name, view_schema_name, attached_db_catalog_name,
-			                                              attached_db_schema_name);
-			string count_star_col;
-			if (std::find(column_names.begin(), column_names.end(), string(openivm::COUNT_STAR_COL)) !=
-			    column_names.end()) {
-				count_star_col = string(openivm::COUNT_STAR_COL);
-			}
-			upsert_query = CompileCountDistinctIncremental(
-			    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_cols,
-			    aux_meta.group_source_exprs, aux_meta.distinct_col, aux_meta.distinct_expr, aux_meta.output_col,
-			    count_star_col, aux_meta.filter, internal_catalog_prefix);
-			OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: COUNT_DISTINCT_INCREMENTAL (%zu group cols, "
-			                    "distinct=%s, out=%s)\n",
-			                    aux_meta.group_cols.size(), aux_meta.distinct_expr.c_str(),
-			                    aux_meta.output_col.c_str());
-			break;
 		}
+		ensure_aux_state(
+		    aux_meta.aux_table, RefreshMetadata::ExpectedCountDistinctAuxColumns(aux_meta), {aux_meta.source}, [&]() {
+			    return BuildCountDistinctAuxStateCreateSQL(aux_table_sql(aux_meta.aux_table),
+			                                               aux_source_table(aux_meta.source), aux_meta.group_cols,
+			                                               aux_meta.group_source_exprs, aux_meta.distinct_col,
+			                                               aux_meta.distinct_expr, aux_meta.filter, /*replace=*/true);
+		    });
+		auto source_input = resolve_tracked_source(aux_meta.source);
+		string count_star_col =
+		    std::find(column_names.begin(), column_names.end(), string(openivm::COUNT_STAR_COL)) != column_names.end()
+		        ? string(openivm::COUNT_STAR_COL)
+		        : string();
+		upsert_query = CompileCountDistinctIncremental(
+		    view_name, aux_meta.aux_table, source_input.delta_sql, source_input.last_update, aux_meta.group_cols,
+		    aux_meta.group_source_exprs, aux_meta.distinct_col, aux_meta.distinct_expr, aux_meta.output_col,
+		    count_star_col, aux_meta.filter, internal_catalog_prefix);
+		OPENIVM_DEBUG_PRINT("[UPSERT] Compiling upsert for type: COUNT_DISTINCT_INCREMENTAL (%zu group cols, "
+		                    "distinct=%s, out=%s)\n",
+		                    aux_meta.group_cols.size(), aux_meta.distinct_expr.c_str(), aux_meta.output_col.c_str());
+		break;
 	}
 	case RefreshType::DISTINCT_INCREMENTAL: {
 		RefreshMetadata::DistinctAuxMeta aux_meta;
@@ -1993,9 +1910,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				    "Maintained DISTINCT selection is missing or incompatible; restore the selection "
 				    "table or recreate the materialized view");
 			}
-			auto source_input = ResolveTrackedSourceInput(metadata, con, view_name, aux_meta.source, delta_table_names,
-			                                              view_catalog_name, view_schema_name, attached_db_catalog_name,
-			                                              attached_db_schema_name);
+			auto source_input = resolve_tracked_source(aux_meta.source);
 			auto options = aggregate_options(false, insert_only && aux_meta.selected_input_sql.empty());
 			// Tuple transitions already apply the source watermark and have no timestamp column.
 			options.delta_ts_filter.clear();
@@ -2022,17 +1937,16 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					    DistinctSelectionInputSQL(aux_meta, aux_table_sql(aux_meta.aux_table));
 				}
 				input_relation = "(" + aux_meta.selected_input_sql + ")";
-				if (active_facts.target_dialect != SqlDialect::DUCKDB) {
-					aux_meta.selected_input_sql = RenderStoredViewQueryForDialect(con, aux_meta.selected_input_sql,
-					                                                              aux_meta.selected_input_columns,
-					                                                              active_facts.target_dialect, {});
+				if (!duckdb_target) {
+					aux_meta.selected_input_sql = RenderStoredViewQueryForDialect(
+					    con, aux_meta.selected_input_sql, aux_meta.selected_input_columns, target_dialect, {});
 				}
 			}
 			std::function<string(const string &)> render_input_expression;
-			if (active_facts.target_dialect != SqlDialect::DUCKDB) {
+			if (!duckdb_target) {
 				render_input_expression = [&](const string &expression) {
 					return RenderStoredExpressionForDialect(con, expression, input_relation, *input_columns,
-					                                        active_facts.target_dialect, {});
+					                                        target_dialect, {});
 				};
 			}
 			upsert_query = CompileDistinctIncremental(view_name, aux_meta, source_input.delta_sql,
@@ -2050,14 +1964,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::SEMI_ANTI_RECOMPUTE: {
 		RefreshMetadata::SemiAntiAuxMeta aux_meta;
 		if (metadata.GetSemiAntiAuxMeta(view_name, aux_meta)) {
-			auto resolve = [&](const string &table) {
-				return ResolveTrackedSourceInput(metadata, con, view_name, table, delta_table_names, view_catalog_name,
-				                                 view_schema_name, attached_db_catalog_name, attached_db_schema_name);
-			};
+			auto &resolve = resolve_tracked_source;
 			RequireMaintainableSemiAntiLeft(metadata, aux_meta, view_name);
-			RowIdentity aux_identity {Settings::Get<DefaultCollationSetting>(planning_context),
-			                          active_facts.target_dialect};
-			if (active_facts.target_dialect == SqlDialect::DUCKDB) {
+			RowIdentity aux_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
+			if (duckdb_target) {
 				con.context->RunFunctionInTransaction([&] {
 					auto &table = Catalog::GetEntry<TableCatalogEntry>(planning_context,
 					                                                   QualifiedName(Identifier(internal_catalog_name),
@@ -2146,8 +2056,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Left input scoped to %zu keys\n", values.size());
 				}
 				RowIdentity right_identity;
-				if (nonlinear && old_rows.empty() && !result.last_update.empty() &&
-				    active_facts.target_dialect == SqlDialect::DUCKDB) {
+				if (nonlinear && old_rows.empty() && !result.last_update.empty() && duckdb_target) {
 					// Consolidate the old bag by physical identity where a changed leaf's collation
 					// could erase a case-only update before the derived query observes it.
 					con.context->RunFunctionInTransaction([&]() {
@@ -2161,8 +2070,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 							            SqlUtils::JoinQuotedColumns(leaf.identity.columns);
 						}
 						if (collated || StringUtil::Contains(StringUtil::Upper(input), " COLLATE ")) {
-							right_identity = BindRefreshRowIdentity(planning_context, active_facts.target_dialect,
-							                                        result.table_sql, "openivm_saj_right", cols);
+							right_identity = BindRefreshRowIdentity(planning_context, target_dialect, result.table_sql,
+							                                        "openivm_saj_right", cols);
 						}
 					});
 				}
@@ -2223,22 +2132,16 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case RefreshType::FULL_REFRESH: {
 		string full_recompute_query = view_query_sql;
 		auto aux_rebuild = rebuild_aux_state(full_recompute_query);
-		if (active_facts.target_dialect == SqlDialect::SPARK) {
+		if (target_dialect == SqlDialect::SPARK) {
 			full_recompute_query =
 			    RenderStoredViewQueryForDialect(con, full_recompute_query, SqlUtils::WithoutMultiplicity(column_names),
-			                                    active_facts.target_dialect, view_time_travel_pins);
+			                                    target_dialect, view_time_travel_pins);
 		}
-		// Invariant: like the non-cascade recompute path in BuildRecomputeQuery, this path passes the
-		// data table's unique keys so the recompute upserts instead of deleting and re-inserting them.
-		// DuckDB's on-disk unique index still reports keys deleted earlier in the same transaction, so
-		// a DELETE + INSERT of surviving groups on a reopened persistent database would raise
-		// "Duplicate key ... violates unique constraint". Only a persistent (reopened) database
-		// exercises this; covered by test/sql/full_refresh_cascade_unique_index.test.
-		//
-		// Restricted to DuckDB output: the safe form emits a keyed MERGE upsert against the index. DuckLake output also
-		// has no unique indexes for ON CONFLICT.
+		// Like BuildRecomputeQuery, pass the data table's unique keys so surviving groups are upserted: DuckDB's
+		// on-disk unique index still reports keys deleted earlier in the transaction, so DELETE + INSERT fails on
+		// a reopened database (full_refresh_cascade_unique_index.test). DuckDB output only; DuckLake has no index.
 		vector<string> recompute_unique_keys;
-		if (index_delta_view_catalog_entry && active_facts.target_dialect == SqlDialect::DUCKDB &&
+		if (index_delta_view_catalog_entry && duckdb_target &&
 		    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::AGGREGATE_HAVING)) {
 			recompute_unique_keys = group_cols;
 			read_upsert_columns();
@@ -2266,37 +2169,24 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string post_companion;
 	string compact_delta_view_query;
 	string delete_from_view_query;
-	// force_view_delta_cascade biases has_downstream=true for recompute paths
-	// that can emit their own view-delta rows even when no downstream MV is
-	// currently registered in openivm_delta_tables.
-	//
-	// Scope: AGGREGATE_GROUP, AGGREGATE_HAVING, and FULL_REFRESH. The SIMPLE_AGGREGATE
-	// snapshot companion relies on CREATE TEMP TABLE / DROP TABLE pre/post
-	// pairs that not all dialects can carry across statement boundaries.
-	// Spark FULL_REFRESH uses a split-safe signed old/new companion below.
-	// WINDOW_PARTITION and GROUP_RECOMPUTE go through the
-	// emit_cascade_delta_for_recompute path below.
-	{
-		if (active_facts.force_view_delta_cascade && (dispatch_refresh_type == RefreshType::AGGREGATE_GROUP ||
-		                                              dispatch_refresh_type == RefreshType::AGGREGATE_HAVING ||
-		                                              dispatch_refresh_type == RefreshType::FULL_REFRESH)) {
-			has_downstream = true;
-		}
-	}
-	// emit_cascade_delta_for_recompute: WINDOW_PARTITION / GROUP_RECOMPUTE
-	// compile their own signed-multiset view-delta into openivm_delta_<view>.
-	// Treat the MV as cascade-capable so cleanup retains the emitted rows even
-	// in compile-for-cascade sessions with no registered downstream metadata.
-	if (emit_cascade_delta_for_recompute) {
+	// Recompute paths that emit their own view-delta rows count as cascading, so cleanup retains those rows even
+	// with no registered downstream MV: AGGREGATE_GROUP, AGGREGATE_HAVING and FULL_REFRESH under
+	// force_view_delta_cascade (the SIMPLE_AGGREGATE snapshot companion's temp tables cannot cross every
+	// dialect's statement boundaries; Spark FULL_REFRESH uses a split-safe companion below), and
+	// WINDOW_PARTITION / GROUP_RECOMPUTE via emit_cascade_delta_for_recompute.
+	if ((active_facts.force_view_delta_cascade && (dispatch_refresh_type == RefreshType::AGGREGATE_GROUP ||
+	                                               dispatch_refresh_type == RefreshType::AGGREGATE_HAVING ||
+	                                               dispatch_refresh_type == RefreshType::FULL_REFRESH)) ||
+	    emit_cascade_delta_for_recompute) {
 		has_downstream = true;
 	}
 	bool recompute_handles_own_cascade_delta =
 	    aggregate_outcome.handled_cascade_delta || emit_cascade_delta_for_recompute;
 	bool split_safe_full_refresh_cascade =
-	    dispatch_refresh_type == RefreshType::FULL_REFRESH && active_facts.target_dialect == SqlDialect::SPARK;
+	    dispatch_refresh_type == RefreshType::FULL_REFRESH && target_dialect == SqlDialect::SPARK;
 	bool snapshot_cascade_is_netted = false;
 	auto build_snapshot_companion = [&]() {
-		auto dialect = active_facts.target_dialect;
+		auto dialect = target_dialect;
 		auto rows = BuildSignedRowLists(column_names, "", "", dialect);
 		string snapshot = SqlUtils::QuoteIdentifier(string(openivm::TEMP_TABLE_PREFIX) + view_name);
 		snapshot = QualifySparkRefreshStage(snapshot, data_table, dialect);
@@ -2368,7 +2258,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		OPENIVM_DEBUG_PRINT("[UPSERT] Post-companion: %s\n", post_companion.c_str());
 	};
 	auto build_split_safe_full_refresh_companion = [&]() {
-		auto rows = BuildSignedRowLists(column_names, "", "", active_facts.target_dialect);
+		auto rows = BuildSignedRowLists(column_names, "", "", target_dialect);
 		string insert_into = "INSERT INTO " + delta_view_name + " (" + rows.columns + ") SELECT ";
 		pre_companion = BuildDeltaResetSQL(delta_view_name, delta_ts_filter) + insert_into + rows.old_rows + " FROM " +
 		                data_table + ";\n";
@@ -2380,7 +2270,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		auto signed_delta = BuildAffectedGroupSignedDelta(
 		    data_table, delta_view_name, keys, column_names, delta_ts_filter, view_name,
 		    active_facts.force_view_delta_cascade && !derived_output_expressions.empty() &&
-		        active_facts.target_dialect == SqlDialect::SPARK);
+		        target_dialect == SqlDialect::SPARK);
 		companion_query = std::move(signed_delta.snapshot);
 		post_companion = std::move(signed_delta.publish);
 		OPENIVM_DEBUG_PRINT("[UPSERT] Affected companion query:\n%s\n", companion_query.c_str());
@@ -2413,14 +2303,13 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// The delta rows are written by position; name the internal delta table and its columns.
 		string delta_insert_target = delta_view_name + " (" + SqlUtils::JoinQuotedColumns(column_names) + ")";
 		if (IsEmptyDeltaPlan(plan.get())) {
-			raw_refresh_sql =
-			    BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, active_facts.target_dialect);
+			raw_refresh_sql = BuildEmptyDeltaInsert(delta_insert_target, column_names, column_types, target_dialect);
 			OPENIVM_DEBUG_PRINT("[UPSERT] Delta plan is empty; generated no-op delta insert for '%s'\n",
 			                    view_name.c_str());
 		} else {
 			try {
 				auto lpts_start = profile_now();
-				SqlDialect dialect = active_facts.target_dialect;
+				SqlDialect dialect = target_dialect;
 				if (needs_group_key_collation) {
 					PreserveBinaryCollationsForSerialization(*plan);
 				}
@@ -2461,18 +2350,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		} else if ((view_query_type == RefreshType::AGGREGATE_GROUP ||
 		            view_query_type == RefreshType::AGGREGATE_HAVING) &&
 		           has_downstream) {
-			// Dispatch on force_view_delta_cascade:
-			//   false (default): build_affected_snapshot_companion(group_cols)
-			//     uses TEMP TABLEs to snapshot the affected groups and
-			//     emits signed (-1 old, +1 new) rows. Correctness path for
-			//     downstream MVs that consume the cascade delta in the same
-			//     session.
-			//   true: emit inline per-key NULL retract/add-back rows. For
-			//     callers whose downstream executor splits the refresh
-			//     program statement-by-statement and recreates each delta
-			//     table fresh per refresh, so the TEMP TABLE scratch does
-			//     not survive across the split. NULLs in non-key columns
-			//     rely on SUM(NULL)=NULL preservation downstream.
+			// By default, snapshot the affected groups in TEMP TABLEs and emit signed old/new rows. Under
+			// force_view_delta_cascade the executor splits the program per statement, so temp tables do not
+			// survive; emit inline per-key NULL retract/add-back rows (downstream SUM(NULL) stays NULL).
 			if (!active_facts.force_view_delta_cascade || !derived_output_expressions.empty()) {
 				build_affected_snapshot_companion(group_cols);
 			} else {
@@ -2532,14 +2412,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			transient_delta_name = SqlUtils::QuoteIdentifier("openivm_refresh_delta_" + view_name);
 			transient_delta_preamble = "CREATE OR REPLACE TEMP TABLE " + transient_delta_name + " (";
 			for (idx_t i = 0; i < column_names.size(); i++) {
-				if (i > 0) {
-					transient_delta_preamble += ", ";
-				}
 				transient_delta_preamble +=
-				    SqlUtils::QuoteIdentifier(column_names[i]) + " " + column_types[i].ToString();
-			}
-			if (!column_names.empty()) {
-				transient_delta_preamble += ", ";
+				    SqlUtils::QuoteIdentifier(column_names[i]) + " " + column_types[i].ToString() + ", ";
 			}
 			transient_delta_preamble += SqlUtils::QuoteIdentifier(string(openivm::TIMESTAMP_COL)) +
 			                            " TIMESTAMP DEFAULT " + string(openivm::UTC_NOW_SQL) + ");\n";
@@ -2560,7 +2434,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		}
 		delete_from_view_query = RefreshMetadata::BuildDeltaCleanupSQL(
 		    delta_view_name, delta_view_name_bare, delta_metadata_table, nullptr, delta_metadata_tables, "", "", "",
-		    !target_is_ducklake && active_facts.target_dialect == SqlDialect::DUCKDB);
+		    !target_is_ducklake && duckdb_target);
 	} else {
 		delete_from_view_query = inline_mv_delta          ? ""
 		                         : use_transient_mv_delta ? "DROP TABLE IF EXISTS " + transient_delta_name + ";"
@@ -2571,8 +2445,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string snapshot_update_query;
 	// A native refresh advances every source's watermark in one statement: one statement per source
 	// costs as much as a small refresh when a view reads many sources.
-	bool batch_watermarks = !cross_system && !active_facts.compile_only &&
-	                        active_facts.target_dialect == SqlDialect::DUCKDB &&
+	bool batch_watermarks = !cross_system && !active_facts.compile_only && duckdb_target &&
 	                        StringUtil::CIEquals(metadata_location.catalog_type, "duckdb");
 	vector<string> watermark_rows;
 	OPENIVM_DEBUG_PRINT("[UPSERT] Building refresh metadata for %zu sources from one metadata snapshot\n",
@@ -2614,9 +2487,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                                          openivm::UTC_NOW_SQL + ")";
 			update_timestamp_query += "UPDATE " + delta_metadata_table + " SET last_update = " + watermark +
 			                          ", last_refresh_ts = " + string(openivm::UTC_NOW_SQL) + " WHERE " +
-			                          RefreshMetadata::DeltaSourceKeyPredicate(
-			                              view_name, dt, active_facts.target_dialect == SqlDialect::DUCKDB) +
-			                          ";\n";
+			                          RefreshMetadata::DeltaSourceKeyPredicate(view_name, dt, duckdb_target) + ";\n";
 		}
 		// A source this view had no pending rows for gains no rows every consumer has passed: rows
 		// the view had already read were cleaned when a consumer last advanced past them. Skipping
@@ -2632,7 +2503,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (!idle_source && (!cross_system || split_native_metadata || deferred_cleanup)) {
 			delete_from_delta_table_query += RefreshMetadata::BuildDeltaCleanupSQL(
 			    resolved, dt, delta_metadata_table, deferred_cleanup, delta_metadata_tables, catalog_name, schema_name,
-			    cleanup_data_catalog, active_facts.target_dialect == SqlDialect::DUCKDB);
+			    cleanup_data_catalog, duckdb_target);
 		}
 	}
 	if (!watermark_rows.empty()) {
@@ -2671,16 +2542,12 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		    !use_transient_mv_delta) {
 			scope_columns = group_cols;
 			if (scope_columns.empty()) {
-				for (auto &column : publication_columns) {
-					if (column != openivm::PUBLISHED_ORDINAL_COL) {
-						scope_columns.push_back(column);
-					}
-				}
+				scope_columns = visible_publication_columns();
 			}
 		}
 		// Append-only maintenance does not imply append-only visible output for
 		// ORDER BY/LIMIT. Keep the signed visible diff for those global wrappers.
-		if (global_publication || active_facts.target_dialect != SqlDialect::DUCKDB) {
+		if (global_publication || !duckdb_target) {
 			appended_projection_rows.clear();
 		}
 		if (!retained_publication_scope.rows.empty()) {
@@ -2716,7 +2583,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					OPENIVM_DEBUG_PRINT("[PUBLISH] Mapping signed window rows to retained publication columns\n");
 				}
 			}
-		} else if (target_is_ducklake && active_facts.target_dialect == SqlDialect::DUCKDB && !global_publication &&
+		} else if (target_is_ducklake && duckdb_target && !global_publication &&
 		           dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && !source_has_left_join &&
 		           !source_has_full_outer && !refresh_plan.SkipsDeltaProduction() && !inline_mv_delta &&
 		           !use_transient_mv_delta && appended_projection_rows.empty()) {
@@ -2733,9 +2600,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		} else {
 			publication_sql = BuildPublishViewSQL(
 			    view_name, publication_prefix, publication_source_query, publication_columns, publication_types,
-			    target_is_ducklake, delta_metadata_table, scope_columns, "", active_facts.target_dialect,
-			    appended_projection_rows, retained_publication_scope.rows, delta_metadata_tables,
-			    publication_consumers_absent, direct_native_refresh, row_identity);
+			    target_is_ducklake, delta_metadata_table, scope_columns, "", target_dialect, appended_projection_rows,
+			    retained_publication_scope.rows, delta_metadata_tables, publication_consumers_absent,
+			    direct_native_refresh, row_identity);
 		}
 		publication_sql += retained_publication_scope.cleanup_sql;
 	}
@@ -2749,7 +2616,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	                       (direct_native_refresh ? "" : in_progress_sql(false));
 	OPENIVM_DEBUG_PRINT("[UPSERT] Source delta cleanup follows consumer watermark updates for '%s'\n",
 	                    view_name.c_str());
-	if (active_facts.target_dialect == SqlDialect::SPARK) {
+	if (target_dialect == SqlDialect::SPARK) {
 		meta_post_sql = SparkPortableRefreshSQL(meta_post_sql);
 	}
 	bool split_metadata = cross_system && out_pre_meta != nullptr && out_post_meta != nullptr;
@@ -2764,7 +2631,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		if (use_full_recompute) {
 			data_sql = publish_shared_full_refresh(std::move(data_sql));
 		}
-		if (active_facts.target_dialect == SqlDialect::SPARK) {
+		if (target_dialect == SqlDialect::SPARK) {
 			data_sql = SparkPortableRefreshSQL(data_sql);
 		}
 		return finalize_refresh_sql(split_metadata ? data_sql : meta_pre_sql + data_sql + meta_post_sql, false);

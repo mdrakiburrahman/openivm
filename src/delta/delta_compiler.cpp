@@ -8,16 +8,6 @@
 
 namespace duckdb {
 
-namespace {
-
-static string CurrentCatalog(ClientContext &context) {
-	auto &sp = ClientData::Get(context).catalog_search_path;
-	auto def = sp->GetDefault();
-	return def.GetCatalog().GetIdentifierName();
-}
-
-} // namespace
-
 DeltaCompiler::DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
                              const DeltaViewModel &model)
     : context {input, metadata_con, view, model} {
@@ -60,7 +50,9 @@ DeltaViewModel BuildRefreshDeltaViewModel(OptimizerExtensionInput &input, Logica
                                           const vector<string> &output_names) {
 	// TODO: Store/cache the create-time DeltaViewModel and reuse it here. For now refresh planning rebuilds the IR
 	// from the optimized view plan so the recursive rewriter can consume one coherent node model.
-	auto facts = BuildCreateMVPlanFacts(optimized_plan, CurrentCatalog(input.context));
+	auto facts = BuildCreateMVPlanFacts(
+	    optimized_plan,
+	    ClientData::Get(input.context).catalog_search_path->GetDefault().GetCatalog().GetIdentifierName());
 	DeltaViewModelInput model_input;
 	model_input.facts = &facts;
 	model_input.output_names = &output_names;

@@ -48,8 +48,7 @@ DeltaPlanFragment CompileCteDelta(DeltaOperatorInput input) {
 	}
 	if (input.plan->type == LogicalOperatorType::LOGICAL_CTE_REF) {
 		LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::CTE_REF);
-		auto bindings = input.plan->GetColumnBindings();
-		ColumnBinding mul_binding = bindings.back();
+		auto mul_binding = input.plan->GetColumnBindings().back();
 		return {std::move(input.plan), mul_binding};
 	}
 	throw NotImplementedException("CTE rewrite expected CTE node, got %s", LogicalOperatorToString(input.plan->type));

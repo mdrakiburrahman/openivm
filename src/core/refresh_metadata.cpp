@@ -38,6 +38,7 @@
 #include "duckdb/storage/table/delete_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include <algorithm>
+#include <tuple>
 #include <functional>
 #include <sstream>
 #include <map>
@@ -212,13 +213,10 @@ bool AnyMetadataOwnership(Connection &con, const string &table,
 	auto current = RefreshMetadata::CurrentLocation(con);
 	auto locations = MetadataLocator::All(con, table);
 	auto include_location = [&](const MetadataLocation &candidate) {
-		for (auto &location : locations) {
-			if (StringUtil::CIEquals(location.catalog, candidate.catalog) &&
-			    StringUtil::CIEquals(location.schema, candidate.schema)) {
-				return;
-			}
+		if (std::none_of(locations.begin(), locations.end(),
+		                 [&](const MetadataLocation &location) { return location.Matches(candidate); })) {
+			locations.push_back(candidate);
 		}
-		locations.push_back(candidate);
 	};
 	if (transaction_state) {
 		for (auto &location : transaction_state->MetadataLocations()) {
@@ -241,8 +239,7 @@ bool AnyMetadataOwnership(Connection &con, const string &table,
 			transaction_state->Apply(*replay);
 			reader = replay.get();
 			target = MetadataOwnershipTable(*reader, table);
-		} else if (StringUtil::CIEquals(location.catalog, current.catalog) &&
-		           StringUtil::CIEquals(location.schema, current.schema)) {
+		} else if (location.Matches(current)) {
 			target = MetadataOwnershipTable(*reader, table);
 		}
 		if (matches(*reader, location, target)) {
@@ -366,6 +363,17 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 	auto run = [&](const string &sql) {
 		SqlUtils::QueryOrThrow(con, sql, "%s");
 	};
+	// The native catalog operation, as metadata replay uses for its shadows (see the migration below).
+	auto drop_table = [&](const string &schema, const string &table) {
+		con.context->RunFunctionInTransaction([&]() {
+			DropInfo drop;
+			drop.type = CatalogType::TABLE_ENTRY;
+			drop.SetCatalog(Identifier(catalog));
+			drop.SetSchema(Identifier(schema));
+			drop.SetName(Identifier(table));
+			Catalog::GetCatalog(*con.context, Identifier(catalog)).DropEntry(*con.context, drop);
+		});
+	};
 	OPENIVM_DEBUG_PRINT("[METADATA] Moving metadata of %s from '%s' to '%s'\n", catalog.c_str(), legacy.c_str(),
 	                    configured.c_str());
 	con.BeginTransaction();
@@ -385,20 +393,11 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 				throw CatalogException("could not create %s", target_name);
 			}
 			run("INSERT INTO " + target_name + " BY NAME SELECT * FROM " + source_name);
-			// This migration owns the old control table. SQL DROP would re-enter
-			// source cleanup while both registries exist in this transaction, and
-			// discovery would mistake that intermediate state for ambiguity. Use
-			// the native catalog operation, as metadata replay does for its shadows.
-			// The preceding INSERT registered this catalog's write transaction;
-			// native dependency checks and rollback still apply to the drop.
-			con.context->RunFunctionInTransaction([&]() {
-				DropInfo drop;
-				drop.type = CatalogType::TABLE_ENTRY;
-				drop.SetCatalog(Identifier(catalog));
-				drop.SetSchema(Identifier(legacy));
-				drop.SetName(Identifier(table));
-				Catalog::GetCatalog(*con.context, Identifier(catalog)).DropEntry(*con.context, drop);
-			});
+			// This migration owns the old control table. SQL DROP would re-enter source cleanup while both
+			// registries exist in this transaction, and discovery would mistake that state for ambiguity.
+			// The preceding INSERT registered this catalog's write transaction; native dependency checks
+			// and rollback still apply to the drop.
+			drop_table(legacy, table);
 			OPENIVM_DEBUG_PRINT("[METADATA] Moved control table %s to %s\n", source_name.c_str(), target_name.c_str());
 		}
 		if (!location.IsNative() && !legacy.empty() && !StringUtil::CIEquals(legacy, configured)) {
@@ -407,14 +406,7 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 			for (auto &schema : {configured, legacy}) {
 				if (con.TableInfo(Identifier(catalog), Identifier(schema),
 				                  Identifier(openivm::METADATA_REDIRECT_TABLE))) {
-					con.context->RunFunctionInTransaction([&]() {
-						DropInfo drop;
-						drop.type = CatalogType::TABLE_ENTRY;
-						drop.SetCatalog(Identifier(catalog));
-						drop.SetSchema(Identifier(schema));
-						drop.SetName(Identifier(openivm::METADATA_REDIRECT_TABLE));
-						Catalog::GetCatalog(*con.context, Identifier(catalog)).DropEntry(*con.context, drop);
-					});
+					drop_table(schema, openivm::METADATA_REDIRECT_TABLE);
 				}
 			}
 			auto redirect = SqlUtils::FullName(catalog, legacy, openivm::METADATA_REDIRECT_TABLE);
@@ -453,16 +445,12 @@ vector<MetadataLocation> RefreshMetadata::MetadataLocations(ClientContext &conte
 	}
 	Connection con(*context.db);
 	for (auto &location : MetadataLocator::All(con, table)) {
-		bool found = false;
-		for (auto &existing : locations) {
-			if (existing.Matches(location)) {
-				existing = location;
-				found = true;
-				break;
-			}
-		}
-		if (!found) {
+		auto existing = std::find_if(locations.begin(), locations.end(),
+		                             [&](const MetadataLocation &known) { return known.Matches(location); });
+		if (existing == locations.end()) {
 			locations.push_back(location);
+		} else {
+			*existing = location;
 		}
 	}
 	return locations;
@@ -1129,40 +1117,6 @@ optional_ptr<TableCatalogEntry> RefreshMetadata::FindRegisteredSourceDelta(Clien
 	return FindSourceDeltaImpl(context, catalog, schema, table, SourceDeltaLookup::REGISTERED);
 }
 
-string RefreshMetadata::SourceGenerationDDL(const string &catalog, const string &schema, const string &table) {
-	auto registry = SqlUtils::FullName(catalog, DEFAULT_SCHEMA, openivm::SOURCE_GENERATIONS_TABLE);
-	return "CREATE TABLE IF NOT EXISTS " + registry +
-	       " (source_schema VARCHAR NOT NULL, table_name VARCHAR NOT NULL, generation VARCHAR NOT NULL, "
-	       "PRIMARY KEY(source_schema,table_name)); INSERT INTO " +
-	       registry + " VALUES (" + Value(StringUtil::Lower(schema)).ToSQLString() + ", " +
-	       Value(StringUtil::Lower(table)).ToSQLString() + ", uuid()::VARCHAR) ON CONFLICT DO NOTHING;";
-}
-
-string RefreshMetadata::SourceGeneration(ClientContext &context, const string &catalog, const string &schema,
-                                         const string &table) {
-	auto registry = Catalog::GetEntry<TableCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(catalog), Identifier(DEFAULT_SCHEMA), Identifier(openivm::SOURCE_GENERATIONS_TABLE)),
-	    OnEntryNotFound::RETURN_NULL);
-	if (!registry) {
-		return "";
-	}
-	TableFilterSet filters;
-	filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL,
-	                                                                                Value(StringUtil::Lower(schema))));
-	filters.PushFilter(ProjectionIndex(1), ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL,
-	                                                                                Value(StringUtil::Lower(table))));
-	vector<StorageIndex> columns {StorageIndex(0), StorageIndex(1), StorageIndex(2)};
-	TableScanState scan;
-	auto &transaction = DuckTransaction::Get(context, registry->catalog);
-	auto &storage = registry->GetStorage();
-	storage.InitializeScan(context, transaction, scan, columns, &filters);
-	DataChunk rows;
-	rows.Initialize(Allocator::Get(context), registry->GetTypes());
-	storage.Scan(transaction, rows, scan);
-	return rows.size() ? rows.GetValue(2, 0).ToString() : string();
-}
-
 // Registry deletions must participate in the caller's snapshot, rollback and
 // local uniqueness bookkeeping, including DROP -> CREATE in one transaction.
 static void DeleteRegistryRows(ClientContext &context, TableCatalogEntry &entry,
@@ -1213,47 +1167,6 @@ static void DeleteRegistryRows(ClientContext &context, TableCatalogEntry &entry,
 			LocalStorage::Get(context, entry.catalog).GetStorage(storage)->AppendToDeleteIndexes(row_ids, deleted);
 			storage.Delete(*state, context, entry.Cast<DuckTableEntry>(), row_ids, count);
 		}
-	}
-}
-
-void RefreshMetadata::InvalidateSourceGeneration(ClientContext &context, const string &catalog, const string &schema,
-                                                 const string &table, bool drop_schema) {
-	auto &state = TransactionalMVLockState::Get(context);
-	// A declaration can commit after an explicit transaction took its snapshot.
-	// Never retire a source while leaving such an invisible assertion's token live.
-	Connection committed(*context.db);
-	if (committed.TableInfo(Identifier(catalog), Identifier(DEFAULT_SCHEMA),
-	                        Identifier(openivm::SOURCE_GENERATIONS_TABLE))) {
-		auto query = "SELECT table_name,generation FROM " +
-		             SqlUtils::FullName(catalog, DEFAULT_SCHEMA, openivm::SOURCE_GENERATIONS_TABLE) +
-		             " WHERE source_schema=" + Value(StringUtil::Lower(schema)).ToSQLString();
-		if (!drop_schema) {
-			query += " AND table_name=" + Value(StringUtil::Lower(table)).ToSQLString();
-		}
-		auto rows = SqlUtils::QueryOrThrow(committed, query, "%s");
-		for (idx_t row = 0; row < rows->RowCount(); row++) {
-			auto name = rows->Collection().GetValue(0, row).ToString();
-			if (!state.HasInvalidatedSourceGeneration(catalog, schema, name) &&
-			    SourceGeneration(context, catalog, schema, name) != rows->Collection().GetValue(1, row).ToString()) {
-				throw TransactionException("OpenIVM source incarnation changed after this transaction's snapshot; "
-				                           "retry before dropping or replacing %s",
-				                           SqlUtils::FullName(catalog, schema, name));
-			}
-		}
-	}
-	auto registry = Catalog::GetEntry<TableCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(catalog), Identifier(DEFAULT_SCHEMA), Identifier(openivm::SOURCE_GENERATIONS_TABLE)),
-	    OnEntryNotFound::RETURN_NULL);
-	if (registry) {
-		DeleteRegistryRows(context, *registry, [&](DataChunk &rows, idx_t row) {
-			auto matches = StringUtil::CIEquals(rows.GetValue(0, row).ToString(), schema) &&
-			               (drop_schema || StringUtil::CIEquals(rows.GetValue(1, row).ToString(), table));
-			if (matches) {
-				state.RecordSourceGenerationInvalidation(catalog, schema, rows.GetValue(1, row).ToString());
-			}
-			return matches;
-		});
 	}
 }
 
@@ -1657,14 +1570,9 @@ vector<string> RefreshMetadata::GetTableColumns(const string &catalog_name, cons
 	bool resolved = false;
 	try {
 		con.context->RunFunctionInTransaction([&]() {
-			QueryErrorContext error_context;
-			auto entry = Catalog::GetEntry(
-			    *con.context,
-			    SqlUtils::QualifyLookup(
-			        EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name)), error_context),
-			        Identifier(catalog_name.empty() ? INVALID_CATALOG : catalog_name),
-			        Identifier(schema_name.empty() ? INVALID_SCHEMA : schema_name)),
-			    OnEntryNotFound::RETURN_NULL);
+			auto entry = SqlUtils::TryGetEntry(*con.context, CatalogType::TABLE_ENTRY,
+			                                   catalog_name.empty() ? INVALID_CATALOG : catalog_name,
+			                                   schema_name.empty() ? INVALID_SCHEMA : schema_name, table_name);
 			if (entry && entry->type == CatalogType::TABLE_ENTRY) {
 				for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
 					columns.push_back(column.GetName().GetIdentifierName());
@@ -1746,20 +1654,18 @@ static vector<string> GetDownstreamViewsInternal(Connection &con, const string &
 		    SqlUtils::EscapeValue(delta_name) + "' OR table_name = '" + SqlUtils::EscapeValue(data_name) +
 		    "' OR table_name = '" + SqlUtils::EscapeValue(PublishedViewName(vn)) + "' OR table_name = '" +
 		    SqlUtils::EscapeValue(SqlUtils::DeltaName(PublishedViewName(vn))) + "' ORDER BY view_name");
-		if (dependents->HasError() && throw_on_error) {
-			throw CatalogException("Cannot resolve downstream consumers for '%s': %s", view_name,
-			                       dependents->GetError());
+		if (dependents->HasError()) {
+			if (throw_on_error) {
+				throw CatalogException("Cannot resolve downstream consumers for '%s': %s", view_name,
+				                       dependents->GetError());
+			}
+			return;
 		}
-		if (!dependents->HasError()) {
-			for (size_t i = 0; i < dependents->RowCount(); i++) {
-				string dep = dependents->Collection().GetValue(0, i).ToString();
-				if (dep == view_name) {
-					continue;
-				}
-				if (visited.insert(dep).second) {
-					collect(dep);
-					result.push_back(dep);
-				}
+		for (size_t i = 0; i < dependents->RowCount(); i++) {
+			string dep = dependents->Collection().GetValue(0, i).ToString();
+			if (dep != view_name && visited.insert(dep).second) {
+				collect(dep);
+				result.push_back(dep);
 			}
 		}
 	};
@@ -1806,8 +1712,7 @@ vector<string> RefreshMetadata::GetPipelineRefreshOrder(const vector<string> &ta
 		graph.emplace(views->Collection().GetValue(0, i).ToString(), Node());
 	}
 	std::set<string> selected;
-	for (auto &requested : targets) {
-		auto target = requested;
+	for (auto &target : targets) {
 		if (graph.find(target) == graph.end()) {
 			throw CatalogException("refresh_pipeline: materialized view '%s' does not exist", target);
 		}
@@ -2070,16 +1975,12 @@ GroupRecomputeAffectedMode RefreshMetadata::GetGroupRecomputeAffectedMode(const 
 	if (value.IsNull()) {
 		return GroupRecomputeAffectedMode::CURRENT_DIFF;
 	}
-	string mode = value.ToString();
-	if (StringUtil::CIEquals(mode, GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS))) {
-		return GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
-	}
-	if (StringUtil::CIEquals(mode, GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode::SOURCE_DELTA))) {
-		return GroupRecomputeAffectedMode::SOURCE_DELTA;
-	}
-	if (StringUtil::CIEquals(
-	        mode, GroupRecomputeAffectedModeName(GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER))) {
-		return GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
+	string text = value.ToString();
+	for (auto mode : {GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS, GroupRecomputeAffectedMode::SOURCE_DELTA,
+	                  GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER}) {
+		if (StringUtil::CIEquals(text, GroupRecomputeAffectedModeName(mode))) {
+			return mode;
+		}
 	}
 	return GroupRecomputeAffectedMode::CURRENT_DIFF;
 }
@@ -2129,13 +2030,8 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 		views.push_back(sv);
 	}
 	std::sort(views.begin(), views.end(), [](const ScheduledView &left, const ScheduledView &right) {
-		if (left.metadata_catalog != right.metadata_catalog) {
-			return left.metadata_catalog < right.metadata_catalog;
-		}
-		if (left.metadata_schema != right.metadata_schema) {
-			return left.metadata_schema < right.metadata_schema;
-		}
-		return left.view_name < right.view_name;
+		return std::tie(left.metadata_catalog, left.metadata_schema, left.view_name) <
+		       std::tie(right.metadata_catalog, right.metadata_schema, right.view_name);
 	});
 	return views;
 }
@@ -2396,12 +2292,8 @@ void RefreshMetadata::RecordRefreshHistory(const string &view_name, const string
 
 vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(const string &view_name,
                                                                                 const string &method, idx_t limit) {
-	// Select the cost components for the given method:
-	// - 'full': use recompute_compute_est, recompute_replace_est
-	// - 'incremental' / 'group_recompute' / 'window_partition' (anything else):
-	//   use incremental_compute_est, incremental_upsert_est. The cost model writes the chosen
-	//   strategy's compute/upsert cost into those columns at refresh time, so the
-	//   regression learns weights specific to whichever non-full path the view uses.
+	// 'full' reads the recompute columns; any other method reads the incremental ones, into which the cost
+	// model writes the chosen non-full strategy's costs, so the regression learns that path's weights.
 	bool is_full = (method == "full");
 	string col1 = is_full ? "recompute_compute_est" : "incremental_compute_est";
 	string col2 = is_full ? "recompute_replace_est" : "incremental_upsert_est";
@@ -3095,14 +2987,11 @@ bool RefreshMetadata::AuxStateNeedsRepair(const string &view_name, const string 
 		return true;
 	}
 	SemiAntiAuxMeta semi;
-	if (GetSemiAntiAuxMeta(view_name, semi) &&
-	    (!TableColumnsMatch(catalog_name, schema_name, semi.aux_table, ExpectedSemiAntiAuxColumns(semi)) ||
-	     (!SemiAntiRightStatsTable(semi).empty() &&
-	      !TableColumnsMatch(catalog_name, schema_name, SemiAntiRightStatsTable(semi),
-	                         {"_right_count", "_right_null_count"})))) {
-		return true;
-	}
-	return false;
+	return GetSemiAntiAuxMeta(view_name, semi) &&
+	       (!TableColumnsMatch(catalog_name, schema_name, semi.aux_table, ExpectedSemiAntiAuxColumns(semi)) ||
+	        (!SemiAntiRightStatsTable(semi).empty() &&
+	         !TableColumnsMatch(catalog_name, schema_name, SemiAntiRightStatsTable(semi),
+	                            {"_right_count", "_right_null_count"})));
 }
 
 } // namespace duckdb

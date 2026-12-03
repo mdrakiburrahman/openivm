@@ -15,16 +15,14 @@ DeltaPlanFragment CompileProjectionDelta(DeltaOperatorInput input) {
 	ColumnBinding child_mul_binding = child_mul.mul_binding;
 
 	auto projection_node = unique_ptr_cast<LogicalOperator, LogicalProjection>(std::move(input.plan));
-	auto mul_expression =
-	    make_uniq<BoundColumnRefExpression>(openivm::MULTIPLICITY_COL, input.mul_type, child_mul_binding);
-	projection_node->expressions.emplace_back(std::move(mul_expression));
+	projection_node->expressions.emplace_back(
+	    make_uniq<BoundColumnRefExpression>(openivm::MULTIPLICITY_COL, input.mul_type, child_mul_binding));
 	projection_node->types.clear();
 	for (auto &expr : projection_node->expressions) {
 		projection_node->types.push_back(expr->GetReturnType());
 	}
 
-	const auto new_bindings = projection_node->GetColumnBindings();
-	auto new_mul_binding = new_bindings.back();
+	auto new_mul_binding = projection_node->GetColumnBindings().back();
 	projection_node->Verify(input.context.input.context);
 	OPENIVM_DEBUG_PRINT("[DeltaProjection] Done, %zu expressions (including mul), mul_binding: table=%lu col=%lu\n",
 	                    projection_node->expressions.size(), (unsigned long)new_mul_binding.table_index.index,

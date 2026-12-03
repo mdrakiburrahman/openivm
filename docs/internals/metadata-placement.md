@@ -49,13 +49,16 @@ Selecting a metadata location never moves data objects:
 | `openivm_data_<key>`, `openivm_visible_<key>`, MV delta tables, aux state | the view's catalog; its schema or `openivm_internal_schema` |
 | `openivm_delta_<source>` | the source's catalog; its schema or `openivm_internal_schema`, so capture stays in the writer's transaction |
 | Internal tables of a view in an external catalog that is neither native nor DuckLake | the physical default database, `main` schema (unchanged) |
-| `openivm_source_generations` FK incarnation tokens | `main` in each native source catalog; invalidated locally on DROP/REPLACE |
 | `openivm_source_deltas` routing table | `main` in each native source catalog; stays local when control metadata moves |
 | `openivm_metadata_location` marker | For a separate metadata catalog, `main` in native view/source catalogs and the frontend database for external views; no marker is needed inside the metadata catalog itself |
 
 Loading the extension still creates the legacy, empty history, profile and dependency
 tables in `main` of the default database, before any setting can apply. With a selected
 location they stay empty, and the metadata is written only to that location.
+
+Databases created before the manual RELY foreign-key declaration was removed may still contain
+`openivm_constraints_cache` and `openivm_source_generations`. OpenIVM leaves those legacy
+tables in place and ignores them during refresh.
 
 A materialized view cannot be created inside a remote (PostgreSQL) metadata catalog:
 CREATE fails with `remote OpenIVM metadata catalog`. Such a view would share its database

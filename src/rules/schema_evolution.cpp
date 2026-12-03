@@ -462,27 +462,26 @@ static void RewriteAuxMetas(Connection &con, RefreshMetadata &metadata, const st
 	}
 }
 
+// Renames `field` when it names old_name; returns whether it did.
+static bool RenameIfMatches(string &field, const string &old_name, const string &new_name) {
+	if (!StringUtil::CIEquals(field, old_name)) {
+		return false;
+	}
+	field = new_name;
+	return true;
+}
+
 static bool RewriteWindowLineageFields(vector<RefreshMetadata::WindowPartitionLineageOp> &ops, const string &table_name,
                                        const string &old_name, const string &new_name) {
 	bool changed = false;
 	for (auto &op : ops) {
-		if (AuxSourceMatches(op.source, table_name) && StringUtil::CIEquals(op.source_col, old_name)) {
-			op.source_col = new_name;
-			changed = true;
-		}
-		if (AuxSourceMatches(op.source, table_name) && StringUtil::CIEquals(op.order_col, old_name)) {
-			op.order_col = new_name;
-			changed = true;
+		if (AuxSourceMatches(op.source, table_name)) {
+			changed |= RenameIfMatches(op.source_col, old_name, new_name);
+			changed |= RenameIfMatches(op.order_col, old_name, new_name);
 		}
 		if (op.kind == WindowLineageKind::LOOKUP && AuxSourceMatches(op.lookup, table_name)) {
-			if (StringUtil::CIEquals(op.lookup_col, old_name)) {
-				op.lookup_col = new_name;
-				changed = true;
-			}
-			if (StringUtil::CIEquals(op.lookup_out, old_name)) {
-				op.lookup_out = new_name;
-				changed = true;
-			}
+			changed |= RenameIfMatches(op.lookup_col, old_name, new_name);
+			changed |= RenameIfMatches(op.lookup_out, old_name, new_name);
 		}
 	}
 	return changed;
@@ -490,27 +489,16 @@ static bool RewriteWindowLineageFields(vector<RefreshMetadata::WindowPartitionLi
 
 static bool RewriteProjectionLineageFields(RefreshMetadata::ProjectionKeyLineage &lineage, const string &table_name,
                                            const string &old_name, const string &new_name) {
-	bool changed = false;
-	if (AuxSourceMatches(lineage.key_source, table_name) && StringUtil::CIEquals(lineage.key_col, old_name)) {
-		lineage.key_col = new_name;
-		changed = true;
-	}
+	bool changed =
+	    AuxSourceMatches(lineage.key_source, table_name) && RenameIfMatches(lineage.key_col, old_name, new_name);
 	for (auto &arm : lineage.arms) {
-		if (AuxSourceMatches(arm.source, table_name) && StringUtil::CIEquals(arm.source_col, old_name)) {
-			arm.source_col = new_name;
-			changed = true;
+		if (AuxSourceMatches(arm.source, table_name)) {
+			changed |= RenameIfMatches(arm.source_col, old_name, new_name);
 		}
 		for (auto &step : arm.steps) {
-			if (!AuxSourceMatches(step.table, table_name)) {
-				continue;
-			}
-			if (StringUtil::CIEquals(step.lookup_col, old_name)) {
-				step.lookup_col = new_name;
-				changed = true;
-			}
-			if (StringUtil::CIEquals(step.lookup_out, old_name)) {
-				step.lookup_out = new_name;
-				changed = true;
+			if (AuxSourceMatches(step.table, table_name)) {
+				changed |= RenameIfMatches(step.lookup_col, old_name, new_name);
+				changed |= RenameIfMatches(step.lookup_out, old_name, new_name);
 			}
 		}
 	}
@@ -532,8 +520,7 @@ static bool RewriteLineageMeta(Connection &con, RefreshMetadata &metadata, const
 		entries.push_back(RefreshMetadata::ProjectionKeyLineageToJson(projection));
 	}
 	if (changed) {
-		string json = BuildRefreshLineageJson(entries);
-		UpdateViewMetadataValue(con, view_name, "lineage_json", json);
+		UpdateViewMetadataValue(con, view_name, "lineage_json", BuildRefreshLineageJson(entries));
 	}
 	return changed;
 }

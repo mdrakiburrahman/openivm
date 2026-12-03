@@ -8,9 +8,6 @@
 
 namespace duckdb {
 
-// Generates refresh SQL for each view (including cascaded views) and executes it.
-// The caller must own the database-wide OpenIVM mutation gate.
-void UpsertDeltaQueriesLocked(ClientContext &context, const FunctionParameters &parameters);
 string TransactionalRefreshQuery(ClientContext &context, const FunctionParameters &parameters);
 string RefreshPipelineQuery(ClientContext &context, const FunctionParameters &parameters);
 // SET openivm_internal_refresh_collation = id toggles a transactional refresh program's collation switch (a SET

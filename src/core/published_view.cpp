@@ -20,11 +20,7 @@ string PublishedViewName(const string &view_name) {
 static bool IsPublicationView(ClientContext &context, const string &catalog, const string &schema, const string &name) {
 	bool is_view = false;
 	auto lookup = [&]() {
-		auto entry = Catalog::GetEntry(
-		    context,
-		    SqlUtils::QualifyLookup(EntryLookupInfo(CatalogType::VIEW_ENTRY, QualifiedName(Identifier(name))),
-		                            Identifier(catalog), Identifier(schema)),
-		    OnEntryNotFound::RETURN_NULL);
+		auto entry = SqlUtils::TryGetEntry(context, CatalogType::VIEW_ENTRY, catalog, schema, name);
 		is_view = entry && entry->type == CatalogType::VIEW_ENTRY;
 	};
 	if (context.transaction.HasActiveTransaction()) {

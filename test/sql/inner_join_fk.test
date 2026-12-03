@@ -475,8 +475,8 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv_cast_fk_exact EXCEPT ALL
 0	0
 
 # ==========================================
-# Reciprocal RELY FKs (ra.id -> rb.id and rb.id -> ra.id). A key inserted into both tables in one batch is a new
-# match that only the term with both deltas carries; skipping both FK parents would drop it.
+# A key inserted into both tables in one batch creates a new match. The Spark compiled-program
+# integration covers this shape with reciprocal compile-time FK facts.
 # ==========================================
 
 statement ok
@@ -490,12 +490,6 @@ INSERT INTO ra VALUES (1, 10), (2, 20);
 
 statement ok
 INSERT INTO rb VALUES (1, 100), (2, 200);
-
-statement ok
-PRAGMA openivm_declare_rely_fk('ra', 'id', 'rb', 'id');
-
-statement ok
-PRAGMA openivm_declare_rely_fk('rb', 'id', 'ra', 'id');
 
 statement ok
 CREATE MATERIALIZED VIEW mv_reciprocal AS SELECT ra.id, ra.x, rb.y FROM ra JOIN rb ON ra.id = rb.id;
@@ -520,7 +514,7 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv_reciprocal EXCEPT ALL
 ----
 0	0
 
-# The same batch inside a transaction, where both tables are read as INSERT_ONLY.
+# Repeat the batch inside a transaction.
 statement ok
 BEGIN;
 
@@ -544,7 +538,7 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv_reciprocal EXCEPT ALL
 ----
 0	0
 
-# A batch mixing inserts, updates and deletes on both sides (not insert-only, so nothing is FK-pruned).
+# Mix inserts, updates and deletes on both sides.
 statement ok
 INSERT INTO ra VALUES (7, 70);
 
@@ -577,13 +571,10 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv_reciprocal EXCEPT ALL
 # ==========================================
 
 statement ok
-CREATE TABLE narrow_parent(id BIGINT, v INTEGER);
+CREATE TABLE narrow_parent(id BIGINT PRIMARY KEY, v INTEGER);
 
 statement ok
-CREATE TABLE narrow_child(id INTEGER, pid BIGINT);
-
-statement ok
-PRAGMA openivm_declare_rely_fk('narrow_child', 'pid', 'narrow_parent', 'id');
+CREATE TABLE narrow_child(id INTEGER, pid BIGINT REFERENCES narrow_parent(id));
 
 statement ok
 CREATE MATERIALIZED VIEW mv_narrow AS

@@ -55,39 +55,33 @@ static vector<WindowPartitionDeltaSpec> BuildWindowPartitionDeltaSpecs(RefreshMe
 	return partition_delta_specs;
 }
 
-static bool AnyDuckLakeSource(RefreshMetadata &metadata, const string &view_name,
-                              const vector<string> &delta_table_names) {
-	for (auto &dt : delta_table_names) {
-		if (metadata.IsDuckLakeTable(view_name, dt)) {
-			return true;
-		}
-	}
-	return false;
-}
+// A native view's tracked sources, with the catalog and schema their unqualified names fall back to.
+struct TrackedSources {
+	RefreshMetadata &metadata;
+	const string &view_name;
+	const vector<string> &delta_table_names;
+	string fallback_catalog;
+	string fallback_schema;
 
-static string ResolveStandardTrackedTableSQL(RefreshMetadata &metadata, const string &view_name,
-                                             const vector<string> &delta_table_names, const string &table_name,
-                                             bool delta_table, const string &view_catalog_name,
-                                             const string &view_schema_name, const string &attached_db_catalog_name,
-                                             const string &attached_db_schema_name) {
-	string metadata_key = ResolveDeltaMetadataKey(metadata, view_name, table_name, delta_table_names);
-	string fallback_catalog = attached_db_catalog_name.empty() ? view_catalog_name : attached_db_catalog_name;
-	string fallback_schema = attached_db_schema_name.empty() ? view_schema_name : attached_db_schema_name;
-	auto loc = metadata.GetSourceLocation(view_name, metadata_key, fallback_catalog, fallback_schema);
-	// A delta may live in an internal schema under a schema-qualified name.
-	string resolved_name = delta_table ? loc.delta_table_name : BaseTableNameFromDeltaKey(loc.table_name);
-	string resolved_schema = delta_table ? loc.delta_schema_name : loc.schema_name;
-	if (resolved_name.empty()) {
-		return "";
+	// The physical base or delta table of a source, or "" when it has none.
+	string Resolve(const string &table_name, bool delta_table) const {
+		string metadata_key = ResolveDeltaMetadataKey(metadata, view_name, table_name, delta_table_names);
+		auto loc = metadata.GetSourceLocation(view_name, metadata_key, fallback_catalog, fallback_schema);
+		// A delta may live in an internal schema under a schema-qualified name.
+		string resolved_name = delta_table ? loc.delta_table_name : BaseTableNameFromDeltaKey(loc.table_name);
+		string resolved_schema = delta_table ? loc.delta_schema_name : loc.schema_name;
+		if (resolved_name.empty()) {
+			return "";
+		}
+		if (loc.catalog_name.empty()) {
+			return SqlUtils::QuoteIdentifier(resolved_name);
+		}
+		if (resolved_schema.empty()) {
+			resolved_schema = "main";
+		}
+		return SqlUtils::FullName(loc.catalog_name, resolved_schema, resolved_name);
 	}
-	if (loc.catalog_name.empty()) {
-		return SqlUtils::QuoteIdentifier(resolved_name);
-	}
-	if (resolved_schema.empty()) {
-		resolved_schema = "main";
-	}
-	return SqlUtils::FullName(loc.catalog_name, resolved_schema, resolved_name);
-}
+};
 
 static string BuildLineageColumnExpr(const string &column_name, const string &cast_type, const string &alias = "") {
 	string column =
@@ -122,50 +116,36 @@ static bool LookupCastMetadataIsSafe(Connection &con, const string &delta_table,
 	return !source_type.empty() && !lookup_type.empty() && StringUtil::CIEquals(source_type, lookup_type);
 }
 
-static string BuildStandardChangedValuesSQL(RefreshMetadata &metadata, const string &view_name,
-                                            const vector<string> &delta_table_names, const string &table_name,
-                                            const string &source_col, const string &source_cast,
-                                            const string &output_col, const string &key_collation,
-                                            const string &delta_ts_filter, const string &view_catalog_name,
-                                            const string &view_schema_name, const string &attached_db_catalog_name,
-                                            const string &attached_db_schema_name, const string &data_table,
-                                            const string &order_col, const string &order_out) {
-	string delta_table = ResolveStandardTrackedTableSQL(metadata, view_name, delta_table_names, table_name,
-	                                                    /*delta_table=*/true, view_catalog_name, view_schema_name,
-	                                                    attached_db_catalog_name, attached_db_schema_name);
+static string BuildStandardChangedValuesSQL(const TrackedSources &sources,
+                                            const RefreshMetadata::WindowPartitionLineageOp &op,
+                                            const string &key_collation, const string &delta_ts_filter,
+                                            const string &data_table) {
+	string delta_table = sources.Resolve(op.source, /*delta_table=*/true);
 	if (delta_table.empty()) {
 		return "";
 	}
-	if (!data_table.empty() && !order_col.empty() && !order_out.empty() && source_cast.empty()) {
+	if (!data_table.empty() && !op.order_col.empty() && !op.order_out.empty() && op.source_cast.empty()) {
 		// A key whose pending rows all sort strictly after its materialized rank-1 row keeps that row.
-		string changed_key = BuildLineageColumnExpr(source_col, "", "openivm_chg");
-		string changed_order = BuildLineageColumnExpr(order_col, "", "openivm_chg");
-		string current_key = BuildLineageColumnExpr(output_col, "", "openivm_cur");
-		string current_order = BuildLineageColumnExpr(order_out, "", "openivm_cur");
-		return "SELECT DISTINCT " + ProjectWindowKey(changed_key, output_col, key_collation) + " FROM " + delta_table +
-		       " AS openivm_chg WHERE " + (delta_ts_filter.empty() ? "" : delta_ts_filter + " AND ") +
+		string changed_key = BuildLineageColumnExpr(op.source_col, "", "openivm_chg");
+		string changed_order = BuildLineageColumnExpr(op.order_col, "", "openivm_chg");
+		string current_key = BuildLineageColumnExpr(op.output_col, "", "openivm_cur");
+		string current_order = BuildLineageColumnExpr(op.order_out, "", "openivm_cur");
+		return "SELECT DISTINCT " + ProjectWindowKey(changed_key, op.output_col, key_collation) + " FROM " +
+		       delta_table + " AS openivm_chg WHERE " + (delta_ts_filter.empty() ? "" : delta_ts_filter + " AND ") +
 		       "NOT EXISTS (SELECT 1 FROM " + data_table + " AS openivm_cur WHERE " + current_key +
 		       " IS NOT DISTINCT FROM " + changed_key + " AND " + changed_order + " < " + current_order + ")";
 	}
 	string filter = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	return "SELECT DISTINCT " +
-	       ProjectWindowKey(BuildLineageColumnExpr(source_col, source_cast), output_col, key_collation) + " FROM " +
-	       delta_table + filter;
+	       ProjectWindowKey(BuildLineageColumnExpr(op.source_col, op.source_cast), op.output_col, key_collation) +
+	       " FROM " + delta_table + filter;
 }
 
-static string BuildStandardLookupChangedKeysSQL(RefreshMetadata &metadata, const string &view_name, Connection &con,
-                                                const vector<string> &delta_table_names,
+static string BuildStandardLookupChangedKeysSQL(const TrackedSources &sources, Connection &con,
                                                 const RefreshMetadata::WindowPartitionLineageOp &op,
-                                                const string &key_collation, const string &delta_ts_filter,
-                                                const string &view_catalog_name, const string &view_schema_name,
-                                                const string &attached_db_catalog_name,
-                                                const string &attached_db_schema_name) {
-	string delta_table = ResolveStandardTrackedTableSQL(metadata, view_name, delta_table_names, op.source,
-	                                                    /*delta_table=*/true, view_catalog_name, view_schema_name,
-	                                                    attached_db_catalog_name, attached_db_schema_name);
-	string lookup_table = ResolveStandardTrackedTableSQL(metadata, view_name, delta_table_names, op.lookup,
-	                                                     /*delta_table=*/false, view_catalog_name, view_schema_name,
-	                                                     attached_db_catalog_name, attached_db_schema_name);
+                                                const string &key_collation, const string &delta_ts_filter) {
+	string delta_table = sources.Resolve(op.source, /*delta_table=*/true);
+	string lookup_table = sources.Resolve(op.lookup, /*delta_table=*/false);
 	if (delta_table.empty() || lookup_table.empty()) {
 		return "";
 	}
@@ -173,7 +153,7 @@ static string BuildStandardLookupChangedKeysSQL(RefreshMetadata &metadata, const
 	                              op.lookup_cast)) {
 		OPENIVM_DEBUG_PRINT("[UPSERT] WINDOW_PARTITION lookup cast metadata is incomplete for '%s' — "
 		                    "full recompute fallback\n",
-		                    view_name.c_str());
+		                    sources.view_name.c_str());
 		return "";
 	}
 	string source_expr = BuildLineageColumnExpr(op.source_col, op.source_cast);
@@ -228,9 +208,7 @@ static LineageAffectedKeysResult
 BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, const string &view_name,
                            const string &view_query_sql, const vector<string> &delta_table_names,
                            const vector<RefreshMetadata::WindowPartitionLineageOp> &key_ops, const string &key_col,
-                           const string &delta_ts_filter, const string &view_catalog_name,
-                           const string &view_schema_name, const string &attached_db_catalog_name,
-                           const string &attached_db_schema_name, string &affected_keys_sql) {
+                           const string &delta_ts_filter, const TrackedSources &sources, string &affected_keys_sql) {
 	auto decline = [&view_name](LineageAffectedKeysResult result, const char *reason) {
 		OPENIVM_DEBUG_PRINT("[LINEAR WINDOW] affected keys declined for '%s': %s\n", view_name.c_str(), reason);
 		return result;
@@ -246,12 +224,8 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 		if (!seen_sources.insert(StringUtil::Lower(op.source)).second) {
 			continue;
 		}
-		string delta_table = ResolveStandardTrackedTableSQL(metadata, view_name, delta_table_names, op.source,
-		                                                    /*delta_table=*/true, view_catalog_name, view_schema_name,
-		                                                    attached_db_catalog_name, attached_db_schema_name);
-		string base_table = ResolveStandardTrackedTableSQL(metadata, view_name, delta_table_names, op.source,
-		                                                   /*delta_table=*/false, view_catalog_name, view_schema_name,
-		                                                   attached_db_catalog_name, attached_db_schema_name);
+		string delta_table = sources.Resolve(op.source, /*delta_table=*/true);
+		string base_table = sources.Resolve(op.source, /*delta_table=*/false);
 		if (delta_table.empty() || base_table.empty()) {
 			return decline(LineageAffectedKeysResult::UNSAFE, "could not resolve tracked base or delta table");
 		}
@@ -334,15 +308,9 @@ static LineageAffectedKeysResult BuildLineageAffectedKeyArms(
 			covered_sources.insert(std::move(source));
 		}
 	}
-	for (auto &source : required_sources) {
-		if (!covered_sources.count(source)) {
-			return LineageAffectedKeysResult::UNAVAILABLE;
-		}
-	}
-	if (arms.empty()) {
-		return LineageAffectedKeysResult::UNAVAILABLE;
-	}
-	return LineageAffectedKeysResult::AVAILABLE;
+	bool covered = std::all_of(required_sources.begin(), required_sources.end(),
+	                           [&](const string &source) { return covered_sources.count(source) > 0; });
+	return covered && !arms.empty() ? LineageAffectedKeysResult::AVAILABLE : LineageAffectedKeysResult::UNAVAILABLE;
 }
 
 static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
@@ -369,23 +337,20 @@ static LineageAffectedKeysResult BuildLineageStandardAffectedKeysSQL(
 			key_ops.push_back(op);
 		}
 	}
+	TrackedSources sources {metadata, view_name, delta_table_names,
+	                        attached_db_catalog_name.empty() ? view_catalog_name : attached_db_catalog_name,
+	                        attached_db_schema_name.empty() ? view_schema_name : attached_db_schema_name};
 	if (has_linear) {
 		return BuildLinearAffectedKeysSQL(metadata, *con.context, view_name, view_query_sql, delta_table_names, key_ops,
-		                                  output_col, delta_ts_filter, view_catalog_name, view_schema_name,
-		                                  attached_db_catalog_name, attached_db_schema_name, affected_keys_sql);
+		                                  output_col, delta_ts_filter, sources, affected_keys_sql);
 	}
 	const auto trim_data_table =
 	    SqlUtils::GetBoolSetting(*con.context, "openivm_late_append_window_trim", false) ? data_table : "";
 	auto build_arm = [&](const RefreshMetadata::WindowPartitionLineageOp &op, string &arm, string &source) {
 		if (op.kind == WindowLineageKind::DIRECT) {
-			arm = BuildStandardChangedValuesSQL(metadata, view_name, delta_table_names, op.source, op.source_col,
-			                                    op.source_cast, op.output_col, key_collation, delta_ts_filter,
-			                                    view_catalog_name, view_schema_name, attached_db_catalog_name,
-			                                    attached_db_schema_name, trim_data_table, op.order_col, op.order_out);
+			arm = BuildStandardChangedValuesSQL(sources, op, key_collation, delta_ts_filter, trim_data_table);
 		} else if (op.kind == WindowLineageKind::LOOKUP) {
-			arm = BuildStandardLookupChangedKeysSQL(metadata, view_name, con, delta_table_names, op, key_collation,
-			                                        delta_ts_filter, view_catalog_name, view_schema_name,
-			                                        attached_db_catalog_name, attached_db_schema_name);
+			arm = BuildStandardLookupChangedKeysSQL(sources, con, op, key_collation, delta_ts_filter);
 		}
 		if (arm.empty()) {
 			return LineageAffectedKeysResult::UNSAFE;
@@ -421,13 +386,12 @@ static string BuildDuckLakeLookupChangedKeysSQL(const DuckLakeSourceSpec &source
 	string lookup_out = BuildLineageColumnExpr(op.lookup_out, op.lookup_out_cast, "l");
 	string output_col = SqlUtils::QuoteIdentifier(output_name);
 	string join_operator = op.null_safe ? " IS NOT DISTINCT FROM " : " = ";
-	string current_lookup = "SELECT " + lookup_out + " AS " + output_col + " FROM " + changed + " c JOIN " +
-	                        lookup_table + " AS l AT (VERSION => " + to_string(lookup_spec.current_snap) + ") ON " +
-	                        lookup_col + join_operator + "c.openivm_join_key";
-	string old_lookup = "SELECT " + lookup_out + " AS " + output_col + " FROM " + changed + " c JOIN " + lookup_table +
-	                    " AS l AT (VERSION => " + to_string(lookup_spec.old_snap) + ") ON " + lookup_col +
-	                    join_operator + "c.openivm_join_key";
-	return "(" + current_lookup + " UNION ALL " + old_lookup + ")";
+	auto lookup_at = [&](int64_t snapshot) {
+		return "SELECT " + lookup_out + " AS " + output_col + " FROM " + changed + " c JOIN " + lookup_table +
+		       " AS l AT (VERSION => " + to_string(snapshot) + ") ON " + lookup_col + join_operator +
+		       "c.openivm_join_key";
+	};
+	return "(" + lookup_at(lookup_spec.current_snap) + " UNION ALL " + lookup_at(lookup_spec.old_snap) + ")";
 }
 
 static WindowLineageKind WindowTopKScope(const RefreshMetadata::WindowPartitionLineage &lineage) {
@@ -812,11 +776,8 @@ static string BuildSingleSourceDuckLakeWindowRefresh(
 	int64_t old_snap = metadata.GetLastSnapshotId(view_name, base_name);
 	auto loc = ResolveDuckLakeSourceLocation(con, view_name, base_name, view_catalog_name, view_schema_name,
 	                                         attached_db_catalog_name, attached_db_schema_name);
-	int64_t current_snap = old_snap;
 	auto snapshot_id = metadata.GetCurrentDuckLakeSnapshot(loc.catalog_name);
-	if (snapshot_id >= 0) {
-		current_snap = snapshot_id;
-	}
+	int64_t current_snap = snapshot_id >= 0 ? snapshot_id : old_snap;
 
 	string affected_cols = SqlUtils::JoinQuotedColumns(PartitionOutputColumns(partition_cols));
 	string affected_select = StringUtil::Join(partition_cols, partition_cols.size(), ", ", [&](const string &spec) {
@@ -1022,7 +983,8 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 		optional<bool> saved_result_diff;
 		auto partition_cols = metadata.GetWindowPartitionColumns(view_name, &saved_result_diff);
 		auto order_cols = metadata.GetWindowOrderColumns(view_name);
-		bool any_ducklake = AnyDuckLakeSource(metadata, view_name, delta_table_names);
+		bool any_ducklake = std::any_of(delta_table_names.begin(), delta_table_names.end(),
+		                                [&](const string &dt) { return metadata.IsDuckLakeTable(view_name, dt); });
 		auto use_data_modifying_ctes = [&]() {
 			bool use_data_modifying_ctes = false;
 			// DuckDB's data-modifying CTEs cannot be replayed by Spark. The compile bridge
@@ -1216,19 +1178,16 @@ string BuildWindowPartitionRefresh(RefreshMetadata &metadata, Connection &con, c
 				running_window_column_names = std::move(data_cols);
 			}
 		}
-		auto refresh_sql = CompileWindowRecompute(
-		    view_name, use_result_diff ? result_diff.query : view_query_sql, delta_ts_filter, internal_catalog_prefix,
-		    partition_cols, partition_delta_specs, emit_cascade_delta, affected_keys_sql, running_window_column_names,
-		    running_window_incremental, uses_running_suffix, use_data_modifying_ctes(),
-		    caller_transaction && dialect == SqlDialect::DUCKDB);
-		if (use_result_diff) {
-			return result_diff.setup + refresh_sql + result_diff.cleanup;
-		}
-		return refresh_sql;
+		// result_diff stays empty unless use_result_diff.
+		return result_diff.setup +
+		       CompileWindowRecompute(view_name, use_result_diff ? result_diff.query : view_query_sql, delta_ts_filter,
+		                              internal_catalog_prefix, partition_cols, partition_delta_specs,
+		                              emit_cascade_delta, affected_keys_sql, running_window_column_names,
+		                              running_window_incremental, uses_running_suffix, use_data_modifying_ctes(),
+		                              caller_transaction && dialect == SqlDialect::DUCKDB) +
+		       result_diff.cleanup;
 	};
-	auto refresh_sql = program();
-	refresh_sql += recovered_metadata_sql;
-	return refresh_sql;
+	return program() + recovered_metadata_sql;
 }
 
 } // namespace duckdb

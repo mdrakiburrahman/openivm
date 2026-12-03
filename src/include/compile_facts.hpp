@@ -1,13 +1,9 @@
 #ifndef OPENIVM_COMPILE_FACTS_HPP
 #define OPENIVM_COMPILE_FACTS_HPP
 
-#pragma once
-
 #include "duckdb.hpp"
 #include "core/sql_utils.hpp"
 #include "duckdb/common/unordered_map.hpp"
-
-#include <memory>
 
 namespace duckdb {
 namespace openivm {
@@ -20,9 +16,6 @@ struct CompileFactsFkRelation {
 	bool rely = true;
 };
 
-// Per-call compile context for `openivm_compile_with_facts`. Field names are
-// snake_case to match the JSON wire form 1:1 — `ParseFactsJson` deserialises
-// the JSON object directly into these fields, and ignores unknown fields.
 // Pending changes of one tracked source, as measured by the native refresh that compiles the plan.
 // Never parsed from JSON facts: compile-only callers cannot see the deltas their plans will read.
 struct SourceDeltaActivity {
@@ -33,9 +26,11 @@ struct SourceDeltaActivity {
 	int64_t delete_rows = 0;
 };
 
+// Per-call compile context for `openivm_compile_with_facts`; default-constructed for native PRAGMA refresh.
+// Field names match the snake_case JSON wire form 1:1; unknown JSON fields (including schema_version) are
+// ignored, so older writers work.
 class CompileFacts {
 public:
-	// ParseFactsJson ignores unknown/extra fields (including schema_version), so older writers work.
 	SqlDialect target_dialect = SqlDialect::DUCKDB; // required when parsed from JSON
 	bool compile_only = false;                      // default false
 	bool force_view_delta_cascade = false;
@@ -57,26 +52,11 @@ public:
 	// Keyed by the source's qualified catalog.schema.table name. Lets join compilation reuse the
 	// refresh's delta-activity counts and watermarks instead of re-querying every leaf.
 	unordered_map<string, SourceDeltaActivity> delta_activity;
-
-	// Returns a default-constructed CompileFacts wrapping the given dialect.
-	// Used by native PRAGMA-refresh callers which have no JSON facts — every
-	// field stays at its conservative default.
-	static CompileFacts Default(SqlDialect dialect = SqlDialect::DUCKDB);
 };
 
-// Parses a `CompileFacts` from JSON. Throws InvalidInputException on
-// malformed JSON, missing required `target_dialect`, or wrong types.
-// Unknown top-level fields are silently ignored for forward compatibility.
-CompileFacts ParseFactsJson(const string &json);
-
-// RAII installer for `CompileFacts` on the active ClientContext. The
-// optimizer rules in `join.cpp` and `refresh_insert_rule.cpp` cannot
-// receive the facts through their function signatures (the DuckDB
-// optimizer API gives them only `ClientContext &`), so we stash the facts
-// on `ClientContext::registered_state` while the bind/compile is in flight
-// and remove them on scope exit. Callers that never construct this slot
-// see an empty `registered_state` entry and fall back to a
-// default-constructed `CompileFacts`.
+// RAII installer for `CompileFacts` on the active ClientContext. Optimizer rules receive only a
+// `ClientContext &`, so the facts live on `ClientContext::registered_state` while the bind/compile is
+// in flight. Without a slot, readers fall back to a default-constructed `CompileFacts`.
 class CompileFactsContextSlot {
 public:
 	// Slot key used in `ClientContext::registered_state`.
@@ -87,9 +67,7 @@ public:
 	CompileFactsContextSlot(const CompileFactsContextSlot &) = delete;
 	CompileFactsContextSlot &operator=(const CompileFactsContextSlot &) = delete;
 
-	// Reads the currently installed facts, returning a default-constructed
-	// CompileFacts when no slot is present (preserves native-refresh
-	// semantics). Safe to call from any optimizer-rule entry point.
+	// The installed facts, or default-constructed CompileFacts without a slot (native-refresh semantics).
 	static CompileFacts Get(ClientContext &ctx);
 	static void MarkStoredResultDelta(ClientContext &ctx);
 	bool UsesStoredResultDelta() const;
@@ -99,13 +77,8 @@ private:
 	bool installed;
 };
 
-// Table function entry points for `openivm_compile_with_facts`. The
-// function emits one row per top-level SQL statement so consumers don't
-// have to split on `;` themselves.
-//
-// The signatures intentionally use the duckdb:: types directly (no forward
-// decls in this namespace — otherwise the C++ name-lookup picks
-// `duckdb::openivm::TableFunctionInput` first and shadows the real type).
+// Table function `openivm_compile_with_facts`, one row per top-level SQL statement. The signatures name
+// duckdb:: types explicitly: a forward declaration in this namespace would shadow the real type.
 unique_ptr<duckdb::FunctionData> OpenIvmCompileWithFactsBind(duckdb::ClientContext &context,
                                                              duckdb::TableFunctionBindInput &input,
                                                              duckdb::vector<duckdb::LogicalType> &return_types,

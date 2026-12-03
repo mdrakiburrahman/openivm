@@ -258,12 +258,11 @@ static void ResolveInsertDefaults(OptimizerExtensionInput &input, LogicalInsert 
 }
 
 static idx_t FindBindingIndex(const vector<ColumnBinding> &bindings, const ColumnBinding &binding) {
-	for (idx_t index = 0; index < bindings.size(); index++) {
-		if (bindings[index] == binding) {
-			return index;
-		}
+	auto entry = std::find(bindings.begin(), bindings.end(), binding);
+	if (entry == bindings.end()) {
+		throw InternalException("OpenIVM could not resolve a DML input binding");
 	}
-	throw InternalException("OpenIVM could not resolve a DML input binding");
+	return NumericCast<idx_t>(entry - bindings.begin());
 }
 
 static idx_t FindExpressionBindingIndex(LogicalOperator &child, const Expression &expression) {
@@ -509,7 +508,6 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 		}
 		auto delta =
 		    TransactionalMVLockState::Get(input.context).FindSourceDeltaForWrite(catalog_name, schema_name, table_name);
-		auto token = RefreshMetadata::SourceGeneration(input.context, catalog_name, schema_name, table_name);
 		if (delta) {
 			idx_t count = 0;
 			bool compatible = true;
@@ -527,8 +525,7 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 				                      table_name);
 			}
 		}
-		if (delta || !token.empty() || !create.children.empty() ||
-		    info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+		if (delta || !create.children.empty() || info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 			WrapOperator(plan, make_uniq<LogicalSourceLifecycle>(old_table, delta));
 		}
 		return;
