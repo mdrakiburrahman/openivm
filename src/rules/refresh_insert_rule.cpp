@@ -5,6 +5,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/parser_ddl.hpp"
+#include "core/parser_plan_helpers.hpp"
 #include "core/refresh_metadata.hpp"
 #include "core/refresh_locks.hpp"
 #include "core/sql_utils.hpp"
@@ -274,6 +275,7 @@ static idx_t FindExpressionBindingIndex(LogicalOperator &child, const Expression
 
 struct TargetScan {
 	optional_ptr<LogicalGet> get;
+	optional_ptr<LogicalComparisonJoin> join;
 	bool residual_filter = false;
 };
 
@@ -286,6 +288,9 @@ static TargetScan FindTargetScan(LogicalOperator &op, TableCatalogEntry &table) 
 		scan.residual_filter |= current.get().type == LogicalOperatorType::LOGICAL_FILTER;
 		current = *current.get().children[0];
 	}
+	if (current.get().type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		scan.join = &current.get().Cast<LogicalComparisonJoin>();
+	}
 	if (current.get().type != LogicalOperatorType::LOGICAL_GET) {
 		return scan;
 	}
@@ -294,6 +299,45 @@ static TargetScan FindTargetScan(LogicalOperator &op, TableCatalogEntry &table) 
 		scan.get = &get;
 	}
 	return scan;
+}
+
+static bool UpdateJoinHasUniqueMatches(LogicalComparisonJoin &join, TableCatalogEntry &table) {
+	if (join.join_type != JoinType::INNER) {
+		return false;
+	}
+	const auto target_on_left = bool(FindTargetScan(*join.children[0], table).get);
+	const auto target_on_right = bool(FindTargetScan(*join.children[1], table).get);
+	if (target_on_left == target_on_right) {
+		return false;
+	}
+	auto *lookup = join.children[target_on_left ? 1 : 0].get();
+	while (lookup->type == LogicalOperatorType::LOGICAL_FILTER) {
+		lookup = lookup->children[0].get();
+	}
+	if (lookup->type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = lookup->Cast<LogicalGet>();
+	auto &ids = get.GetColumnIds();
+	column_binding_set_t keys;
+	// A bare integral equality key keeps the scan's primary-key identity.
+	for (auto &condition : join.conditions) {
+		if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+			continue;
+		}
+		auto &key = target_on_left ? condition.GetRHS() : condition.GetLHS();
+		if (!key.GetReturnType().IsIntegral() || key.GetReturnType().HasAlias() ||
+		    key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			continue;
+		}
+		auto &ref = key.Cast<BoundColumnRefExpression>();
+		auto binding = ref.Binding();
+		if (ref.Depth() == 0 && binding.table_index == get.table_index && binding.column_index < ids.size() &&
+		    !ids[binding.column_index].HasType() && !ids[binding.column_index].IsPushdownExtract()) {
+			keys.insert(binding);
+		}
+	}
+	return !keys.empty() && ScanHasPrimaryKey(get, keys);
 }
 
 static optional_idx FindScannedColumn(LogicalGet &get, idx_t logical_index) {
@@ -723,9 +767,10 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 			ResolveUpdateDefaults(input, update);
 			auto scan = FindTargetScan(*update.children[0], update.table);
 			if (!update.update_is_del_and_insert &&
-			    (!scan.get || std::any_of(update.columns.begin(), update.columns.end(), [&](PhysicalIndex column) {
-				    return SqlUtils::EqualityCanHideValueIdentity(update.table.GetColumns().GetColumn(column).Type());
-			    }))) {
+			    ((!scan.get && (!scan.join || !UpdateJoinHasUniqueMatches(*scan.join, update.table))) ||
+			     std::any_of(update.columns.begin(), update.columns.end(), [&](PhysicalIndex column) {
+				     return SqlUtils::EqualityCanHideValueIdentity(update.table.GetColumns().GetColumn(column).Type());
+			     }))) {
 				// Joins can update a row more than once, and DuckDB can skip SQL-equal
 				// writes. In both cases capture the postimage actually stored by the sink.
 				WrapOperator(*dml_owner, make_uniq<LogicalTransactionalActionDeltaCapture>(update.table, *delta_table));

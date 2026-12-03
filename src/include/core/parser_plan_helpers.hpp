@@ -5,6 +5,7 @@
 #include "core/refresh_metadata.hpp"
 #include "duckdb.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
+#include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -29,6 +30,7 @@ TableFunction SourceColumnsFunction();
 ScalarFunction CandidateValueKeyFunction();
 
 BoundColumnRefExpression *GetColumnRefThroughCasts(Expression *expr, string *cast_type = nullptr);
+bool ScanHasPrimaryKey(LogicalGet &get, const column_binding_set_t &keys);
 
 struct DuckLakeSourceTableInfo {
 	string table_name;

@@ -564,6 +564,30 @@ using TopKCTEDefinitions = unordered_map<TableIndex, LogicalOperator *>;
 
 static BoundColumnRefExpression *GetLocalIdentityRef(Expression &expr);
 
+bool ScanHasPrimaryKey(LogicalGet &get, const column_binding_set_t &keys) {
+	auto table = get.GetTable();
+	if (!table || !table->IsDuckTable() || !get.children.empty()) {
+		return false;
+	}
+	unordered_set<idx_t> columns;
+	auto &ids = get.GetColumnIds();
+	for (auto &key : keys) {
+		if (key.table_index == get.table_index && key.column_index < ids.size() &&
+		    !ids[key.column_index].IsVirtualColumn() && !ids[key.column_index].HasChildren()) {
+			columns.insert(ids[key.column_index].GetPrimaryIndex());
+		}
+	}
+	for (auto &constraint : table->GetConstraints()) {
+		if (constraint->type != ConstraintType::UNIQUE || !constraint->Cast<UniqueConstraint>().IsPrimaryKey()) {
+			continue;
+		}
+		auto primary_key = constraint->Cast<UniqueConstraint>().GetLogicalIndexes(table->GetColumns());
+		return std::all_of(primary_key.begin(), primary_key.end(),
+		                   [&](LogicalIndex index) { return columns.count(index.index) > 0; });
+	}
+	return false;
+}
+
 static bool HasPrimaryKeyOrder(LogicalOperator &input, const column_binding_set_t &keys,
                                const TopKCTEDefinitions &ctes) {
 	if (input.type == LogicalOperatorType::LOGICAL_FILTER || input.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
@@ -600,28 +624,7 @@ static bool HasPrimaryKeyOrder(LogicalOperator &input, const column_binding_set_
 	if (input.type != LogicalOperatorType::LOGICAL_GET) {
 		return false;
 	}
-	auto &get = input.Cast<LogicalGet>();
-	auto table = get.GetTable();
-	if (!table || !table->IsDuckTable() || !get.children.empty()) {
-		return false;
-	}
-	unordered_set<idx_t> columns;
-	auto &ids = get.GetColumnIds();
-	for (auto &key : keys) {
-		if (key.table_index == get.table_index && key.column_index < ids.size() &&
-		    !ids[key.column_index].IsVirtualColumn() && !ids[key.column_index].HasChildren()) {
-			columns.insert(ids[key.column_index].GetPrimaryIndex());
-		}
-	}
-	for (auto &constraint : table->GetConstraints()) {
-		if (constraint->type != ConstraintType::UNIQUE || !constraint->Cast<UniqueConstraint>().IsPrimaryKey()) {
-			continue;
-		}
-		auto primary_key = constraint->Cast<UniqueConstraint>().GetLogicalIndexes(table->GetColumns());
-		return std::all_of(primary_key.begin(), primary_key.end(),
-		                   [&](LogicalIndex index) { return columns.count(index.index) > 0; });
-	}
-	return false;
+	return ScanHasPrimaryKey(input.Cast<LogicalGet>(), keys);
 }
 
 static bool WindowOrderDistinguishesRows(LogicalOperator &input, const BoundWindowExpression &window,

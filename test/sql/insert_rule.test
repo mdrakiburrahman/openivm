@@ -1923,6 +1923,64 @@ SELECT count(*) FROM (
 ----
 0
 
+# A complete lookup primary key guarantees at most one update per target row.
+statement ok
+CREATE TABLE unique_update_src (id INTEGER PRIMARY KEY, bucket INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO unique_update_src VALUES (1, 1, 0), (2, NULL, 0), (3, 1, 0);
+
+statement ok
+CREATE TABLE unique_update_lookup (id INTEGER, bucket INTEGER, v INTEGER, PRIMARY KEY (id, bucket));
+
+statement ok
+INSERT INTO unique_update_lookup VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30), (3, 1, 40), (3, 2, 50);
+
+statement ok
+CREATE MATERIALIZED VIEW unique_update_mv AS SELECT * FROM unique_update_src;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'unique_update_mv';
+----
+2
+
+query TT
+EXPLAIN (FORMAT JSON) UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.bucket = u.bucket AND t.id <= 2;
+----
+physical_plan	<REGEX>:[\s\S]*OPENIVM_TRANSACTIONAL_DELTA_CAPTURE[\s\S]*
+
+query TT
+EXPLAIN (FORMAT JSON) UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.id = 3;
+----
+physical_plan	<REGEX>:[\s\S]*OPENIVM_ACTION_DELTA_CAPTURE[\s\S]*
+
+statement ok
+UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.bucket = u.bucket AND t.id <= 2;
+
+statement ok
+UPDATE unique_update_src AS t SET v = u.v
+FROM unique_update_lookup AS u WHERE t.id = u.id AND t.id = 3;
+
+statement ok
+INSERT INTO unique_update_src VALUES (4, 1, 60);
+UPDATE unique_update_src SET v = 70 WHERE id = 4;
+DELETE FROM unique_update_src WHERE id = 4;
+
+statement ok
+PRAGMA refresh('unique_update_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM unique_update_mv EXCEPT ALL SELECT * FROM unique_update_src)
+    UNION ALL
+    (SELECT * FROM unique_update_src EXCEPT ALL SELECT * FROM unique_update_mv)
+);
+----
+0
+
 # Duplicate matches can offer different values for a replacement primary key.
 statement ok
 CREATE TABLE update_duplicate_key_src (id INTEGER PRIMARY KEY, v INTEGER);
