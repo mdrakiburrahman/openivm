@@ -349,6 +349,19 @@ SELECT type FROM openivm_views WHERE view_sql_name = 'mv_macro_default_now';
 ----
 2
 
+statement ok
+SET TimeZone='UTC';
+
+# Without an explicit offset the timestamp depends on the session's time zone.
+statement ok
+CREATE MATERIALIZED VIEW mv_timestamp_local AS
+    SELECT x, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM t3;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_timestamp_local';
+----
+3
+
 # An explicit stable value remains incremental too.
 statement ok
 CREATE MATERIALIZED VIEW mv_macro_explicit_time AS
@@ -446,6 +459,24 @@ INSERT INTO t3 VALUES (4);
 # A macro's fixed timestamp keeps the same instant across session time zones.
 statement ok
 SET TimeZone='America/Los_Angeles';
+
+query I
+SELECT bool_and(observed_at <> '2024-01-15 12:00:00'::TIMESTAMPTZ) FROM mv_timestamp_local;
+----
+true
+
+statement ok
+PRAGMA refresh('mv_timestamp_local');
+
+query I
+WITH expected AS (SELECT x, '2024-01-15 12:00:00'::TIMESTAMPTZ AS observed_at FROM t3)
+SELECT count(*) FROM (
+    (SELECT * FROM mv_timestamp_local EXCEPT ALL SELECT * FROM expected)
+    UNION ALL
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM mv_timestamp_local)
+);
+----
+0
 
 statement ok
 PRAGMA refresh('mv_macro_default_now');

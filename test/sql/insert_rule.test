@@ -1827,8 +1827,7 @@ SELECT count(*) FROM (
 ----
 0
 
-# DuckDB 2.0.0 rejects ambiguous updates. DuckDB 2.0.1 chooses a matching row.
-# In either case, capture must reflect exactly the committed source writes.
+# Probe the native MERGE result. Capture must reflect exactly the committed source writes.
 statement ok
 CREATE TABLE merge_duplicate_src (id INTEGER PRIMARY KEY, v INTEGER);
 
@@ -1844,8 +1843,30 @@ SELECT i AS id, x AS v
 FROM range(2500) r(i), (VALUES (1), (2)) values_table(x);
 
 statement ok
+CREATE TABLE merge_duplicate_control (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO merge_duplicate_control SELECT * FROM merge_duplicate_src;
+
+statement maybe
+MERGE INTO merge_duplicate_control
+USING merge_duplicate_changes
+ON merge_duplicate_control.id = merge_duplicate_changes.id
+WHEN MATCHED THEN UPDATE SET v = merge_duplicate_changes.v;
+----
+MERGE INTO command cannot affect the same target row more than once.
+
+statement ok
+SET VARIABLE duplicate_merge_applied = (SELECT count(*) FROM merge_duplicate_control WHERE v IN (1, 2));
+
+statement ok
 SET VARIABLE duplicate_merge_behavior =
-  CASE WHEN version() = 'v2.0.0' THEN ['reject'] ELSE ['allow'] END;
+  CASE WHEN getvariable('duplicate_merge_applied') = 0 THEN ['reject'] ELSE ['allow'] END;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'merge_duplicate_mv';
+----
+2
 
 foreach behavior <variable:duplicate_merge_behavior>
 
@@ -1869,14 +1890,14 @@ endloop
 
 query I
 SELECT count(*) = 2500
-   AND count(*) FILTER (WHERE v = 0) = CASE WHEN version() = 'v2.0.0' THEN 2500 ELSE 0 END
-   AND count(*) FILTER (WHERE v IN (1, 2)) = CASE WHEN version() = 'v2.0.0' THEN 0 ELSE 2500 END
+   AND count(*) FILTER (WHERE v = 0) = 2500 - getvariable('duplicate_merge_applied')
+   AND count(*) FILTER (WHERE v IN (1, 2)) = getvariable('duplicate_merge_applied')
 FROM merge_duplicate_src;
 ----
 true
 
 query I
-SELECT count(*) = CASE WHEN version() = 'v2.0.0' THEN 0 ELSE 5000 END
+SELECT count(*) = 2 * getvariable('duplicate_merge_applied')
 FROM openivm_delta_merge_duplicate_src;
 ----
 true
@@ -1898,6 +1919,59 @@ SELECT count(*) FROM (
     SELECT * FROM merge_duplicate_src
     EXCEPT ALL
     SELECT * FROM merge_duplicate_mv
+);
+----
+0
+
+# Duplicate matches can offer different values for a replacement primary key.
+statement ok
+CREATE TABLE update_duplicate_key_src (id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO update_duplicate_key_src SELECT i, i * 7 FROM range(2500) r(i);
+
+statement ok
+CREATE MATERIALIZED VIEW update_duplicate_key_mv AS SELECT id, v FROM update_duplicate_key_src;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'update_duplicate_key_mv';
+----
+2
+
+statement ok
+UPDATE update_duplicate_key_src AS t SET id = t.id + 10000 * u.v
+FROM merge_duplicate_changes AS u WHERE t.id = u.id;
+
+query I
+SELECT count(*) = 2500 AND bool_and(id = v // 7 + 10000 OR id = v // 7 + 20000)
+FROM update_duplicate_key_src;
+----
+true
+
+query I
+WITH expected AS (
+    SELECT i AS id, i * 7 AS v, -1 AS openivm_multiplicity FROM range(2500) r(i)
+    UNION ALL
+    SELECT id, v, 1 FROM update_duplicate_key_src
+), captured AS (
+    SELECT id, v, openivm_multiplicity FROM openivm_delta_update_duplicate_key_src
+)
+SELECT count(*) FROM (
+    (SELECT * FROM expected EXCEPT ALL SELECT * FROM captured)
+    UNION ALL
+    (SELECT * FROM captured EXCEPT ALL SELECT * FROM expected)
+);
+----
+0
+
+statement ok
+PRAGMA refresh('update_duplicate_key_mv');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM update_duplicate_key_mv EXCEPT ALL SELECT * FROM update_duplicate_key_src)
+    UNION ALL
+    (SELECT * FROM update_duplicate_key_src EXCEPT ALL SELECT * FROM update_duplicate_key_mv)
 );
 ----
 0

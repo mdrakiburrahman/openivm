@@ -20,7 +20,19 @@ namespace duckdb {
 
 namespace {
 
+static bool MaterializedViewGrammarEnabled(const ParserOptions &options) {
+	if (!options.context || options.parser_override_setting != AllowParserOverride::DEFAULT_OVERRIDE) {
+		return true;
+	}
+	auto &selected = ClientConfig::GetConfig(*options.context).active_grammar_extensions;
+	return std::any_of(selected.begin(), selected.end(),
+	                   [](const string &name) { return StringUtil::CIEquals(name, "openivm"); });
+}
+
 static arena_ptr<TransformResultValue> TransformMaterializedViewDropType(PEGTransformer &transformer, ParseResult &) {
+	if (!MaterializedViewGrammarEnabled(transformer.options)) {
+		throw NotImplementedException("Cannot drop MATERIALIZED VIEW yet");
+	}
 	OPENIVM_DEBUG_PRINT("[MV PARSER] Parsed DROP MATERIALIZED VIEW as native DROP VIEW\n");
 	return transformer.MakeResult<CatalogType>(CatalogType::VIEW_ENTRY);
 }
@@ -45,6 +57,9 @@ static arena_ptr<TransformResultValue> TransformRefreshManual(PEGTransformer &tr
 }
 
 static arena_ptr<TransformResultValue> TransformMaterializedView(PEGTransformer &transformer, ParseResult &result) {
+	if (!MaterializedViewGrammarEnabled(transformer.options)) {
+		throw ParserException("Syntax error at or near MATERIALIZED");
+	}
 	auto &list = result.Cast<ListParseResult>();
 	bool create = result.Name() == "OpenIVMCreate";
 	auto target = transformer.Transform<QualifiedName>(list.GetChild(create ? 4 : 3));
@@ -165,13 +180,13 @@ ParserOverrideResult MaterializedViewParserExtension::OverrideFunction(ParserExt
                                                                        ParserOptions &options) {
 	if (options.context) {
 		auto &config = ClientConfig::GetConfig(*options.context);
-		auto &active = config.active_grammar_extensions;
-		if (std::find(active.begin(), active.end(), "openivm") == active.end()) {
-			// DuckDB refreshes parser options after each statement in a batch.
-			auto with_openivm = active;
+		if (!config.connected_grammar && !config.current_dialect &&
+		    !options.compiled_grammar->GetRule("OpenIVMCreate")) {
+			// The lazy parser reloads the cached grammar between statements. Only reuse the
+			// compiled grammar: the transforms check each statement's opt-in settings.
+			auto with_openivm = config.active_grammar_extensions;
 			with_openivm.push_back("openivm");
 			options.compiled_grammar = CompiledGrammar::Create(*options.context, with_openivm);
-			active = std::move(with_openivm);
 			config.cached_grammar = options.compiled_grammar;
 		}
 	} else {
