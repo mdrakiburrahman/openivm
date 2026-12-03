@@ -13,13 +13,12 @@ We aim to publish a bug-fix release by the end of 2026. [Issues and feature requ
 are welcome.
 
 Install and load OpenIVM in DuckDB v2.0.1.
+You can also build OpenIVM yourself by following the [source build guide](docs/build/building.md).
 
 ```sql
 INSTALL openivm FROM community;
 LOAD openivm;
 ```
-
-You can also build OpenIVM yourself by following the [source build guide](docs/build/building.md).
 
 Run the following SQL in the DuckDB prompt.
 
