@@ -109,6 +109,18 @@ DROP MATERIALIZED VIEW [IF EXISTS] [catalog.][schema.]name
 tables, and its metadata. See [parser syntax](docs/internals/parser.md) and
 [limitations](docs/limitations.md) for details.
 
+## Performance
+
+In our TPC-DI SF100 benchmark, dbt batches with 1% and 0.01% inserts ran 2.9×
+and 3.0× faster, respectively, than with DuckDB full refresh. Creating a
+materialized view adds some upfront cost to set up change tracking, record
+metadata, and populate hidden columns used during refresh.
+
+Incremental refresh is especially useful when each batch changes a small
+fraction of a large dataset. We regularly benchmark OpenIVM across TPC-DI,
+AI-generated queries, and production-like workloads.
+[Explore the benchmark results](https://openivm.org/benchmark/).
+
 ## Supported operators
 
 Many query shapes that cannot be maintained incrementally use [full refresh](docs/refresh/refresh-strategies.md). See [limitations](docs/limitations.md) for unsupported cases.
