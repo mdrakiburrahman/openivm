@@ -12,16 +12,14 @@ the [MIT license](LICENSE). Production use is at your own risk.
 We aim to publish a bug-fix release by the end of 2026. [Issues and feature requests](https://github.com/openivm/openivm/issues)
 are welcome.
 
-Once the community build is available, install and load OpenIVM in DuckDB v2.0.1.
+Install and load OpenIVM in DuckDB v2.0.1.
 
 ```sql
 INSTALL openivm FROM community;
 LOAD openivm;
 ```
 
-The [community submission](https://github.com/duckdb/community-extensions/pull/3862)
-is pending. To try OpenIVM now or build it yourself, follow the
-[source build guide](docs/build/building.md).
+You can also build OpenIVM yourself by following the [source build guide](docs/build/building.md).
 
 Run the following SQL in the DuckDB prompt.
 
