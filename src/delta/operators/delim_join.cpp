@@ -209,7 +209,7 @@ static bool ReplaceDelimGets(ClientContext &context, unique_ptr<LogicalOperator>
 		replaced = ReplaceDelimGets(context, child, replacement_bindings, next_delim) || replaced;
 	}
 	if (node->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) { // mull-ignore: cxx_eq_to_ne
-		// Rebinding is mandatory after replacement; skipping it creates dangling DuckDB bindings.
+		// Rebinding is mandatory after replacement; negating this internal guard creates dangling DuckDB bindings.
 		if (replaced && !replacement_bindings.empty()) {
 			ColumnBindingReplacer replacer;
 			replacer.replacement_bindings = replacement_bindings;

@@ -47,6 +47,20 @@
 
 namespace duckdb {
 
+// Returns the value as a string, or `fallback` when it is NULL.
+static string StringOr(const Value &value, const string &fallback) {
+	return value.IsNull() ? fallback : value.ToString();
+}
+
+// Returns the first `count` values of the result's first row, or `count` NULLs when it has no rows.
+static vector<Value> FirstRowValues(QueryResult &result, idx_t count) {
+	vector<Value> values(count);
+	for (idx_t column = 0; result.RowCount() > 0 && column < count; column++) {
+		values[column] = result.Collection().GetValue(column, 0);
+	}
+	return values;
+}
+
 namespace {
 
 // The metadata location a helper connection selected. Nested helpers reuse its schema,
@@ -363,7 +377,6 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 	auto run = [&](const string &sql) {
 		SqlUtils::QueryOrThrow(con, sql, "%s");
 	};
-	// The native catalog operation, as metadata replay uses for its shadows (see the migration below).
 	auto drop_table = [&](const string &schema, const string &table) {
 		con.context->RunFunctionInTransaction([&]() {
 			DropInfo drop;
@@ -393,10 +406,12 @@ void RefreshMetadata::PrepareMetadataSchema(ClientContext &context, const string
 				throw CatalogException("could not create %s", target_name);
 			}
 			run("INSERT INTO " + target_name + " BY NAME SELECT * FROM " + source_name);
-			// This migration owns the old control table. SQL DROP would re-enter source cleanup while both
-			// registries exist in this transaction, and discovery would mistake that state for ambiguity.
-			// The preceding INSERT registered this catalog's write transaction; native dependency checks
-			// and rollback still apply to the drop.
+			// This migration owns the old control table. SQL DROP would re-enter
+			// source cleanup while both registries exist in this transaction, and
+			// discovery would mistake that intermediate state for ambiguity. Use
+			// the native catalog operation, as metadata replay does for its shadows.
+			// The preceding INSERT registered this catalog's write transaction;
+			// native dependency checks and rollback still apply to the drop.
 			drop_table(legacy, table);
 			OPENIVM_DEBUG_PRINT("[METADATA] Moved control table %s to %s\n", source_name.c_str(), target_name.c_str());
 		}
@@ -479,9 +494,7 @@ void RefreshMetadata::SnapshotTransaction(ClientContext &context) {
 	}
 	for (auto name :
 	     {openivm::VIEWS_TABLE, openivm::DELTA_TABLES_TABLE, openivm::MV_DEPS_TABLE, "openivm_refresh_hooks"}) {
-		auto entry = Catalog::GetEntry<TableCatalogEntry>(
-		    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)),
-		    OnEntryNotFound::RETURN_NULL);
+		auto entry = SqlUtils::TryGetTable(context, catalog, schema, name);
 		if (!entry) {
 			continue;
 		}
@@ -536,6 +549,17 @@ string RefreshMetadata::FindViewKey(const string &catalog, const string &schema,
 	return result->Collection().GetValue(0, 0).ToString();
 }
 
+// Returns the lowercase hex encoding of the lowercased identifier's bytes.
+static string HexEncodeLower(const string &identifier) {
+	const char *hex = "0123456789abcdef";
+	string encoded;
+	for (unsigned char c : StringUtil::Lower(identifier)) {
+		encoded += hex[c >> 4];
+		encoded += hex[c & 15];
+	}
+	return encoded;
+}
+
 string RefreshMetadata::AllocateViewKey(const string &catalog, const string &schema, const string &name) {
 	auto existing = FindViewKey(catalog, schema, name);
 	if (!existing.empty()) {
@@ -544,13 +568,8 @@ string RefreshMetadata::AllocateViewKey(const string &catalog, const string &sch
 	// Allocation must not depend on other CREATEs having committed their metadata.
 	// Encode all identifier bytes, including separators, to avoid schema/name collisions.
 	string key = "__openivm_mv_";
-	const char *hex = "0123456789abcdef";
 	for (auto &part : {catalog, schema, name}) {
-		for (unsigned char c : StringUtil::Lower(part)) {
-			key += hex[c >> 4];
-			key += hex[c & 15];
-		}
-		key += '_';
+		key += HexEncodeLower(part) + "_";
 	}
 	return key;
 }
@@ -778,8 +797,7 @@ Value RefreshMetadata::ReadViewValue(const string &view_name, const string &colu
 }
 
 string RefreshMetadata::ReadViewString(const string &view_name, const string &column) {
-	auto value = ReadViewValue(view_name, column);
-	return value.IsNull() ? "" : value.ToString();
+	return StringOr(ReadViewValue(view_name, column), "");
 }
 
 bool RefreshMetadata::ReadViewBool(const string &view_name, const string &column) {
@@ -889,8 +907,7 @@ vector<string> RefreshMetadata::GetDeltaTables(const string &view_name) {
 }
 
 string RefreshMetadata::GetLastUpdate(const string &view_name, const string &table_name) {
-	auto value = GetLastUpdateValue(view_name, table_name);
-	return value.IsNull() ? "" : value.ToString();
+	return StringOr(GetLastUpdateValue(view_name, table_name), "");
 }
 
 Value RefreshMetadata::GetLastUpdateValue(const string &view_name, const string &table_name) {
@@ -928,13 +945,7 @@ string RefreshMetadata::SourcePredicate(const string &table, const string &catal
 
 string RefreshMetadata::InternalSourceDeltaName(const string &source_schema, const string &table) {
 	// Hex-encode the schema like view keys: the separator can then never be ambiguous.
-	string encoded;
-	const char *hex = "0123456789abcdef";
-	for (unsigned char c : StringUtil::Lower(source_schema)) {
-		encoded += hex[c >> 4];
-		encoded += hex[c & 15];
-	}
-	return string(openivm::DELTA_PREFIX) + encoded + "_" + table;
+	return string(openivm::DELTA_PREFIX) + HexEncodeLower(source_schema) + "_" + table;
 }
 
 string RefreshMetadata::SourceDeltaTableName(const string &source_schema, const string &table,
@@ -971,15 +982,13 @@ static optional_ptr<TableCatalogEntry> FindSourceDeltaImpl(ClientContext &contex
 	// OpenIVM's own companion deltas are created before dependency rows exist.
 	// They always stay beside their reserved internal relation.
 	if (IncrementalTableNames::IsMaintenanceTable(table)) {
-		return Catalog::GetEntry<TableCatalogEntry>(
-		    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(SqlUtils::DeltaName(table))),
-		    OnEntryNotFound::RETURN_NULL);
+		return SqlUtils::TryGetTable(context, catalog, schema, SqlUtils::DeltaName(table));
 	}
 	optional_ptr<TableCatalogEntry> delta;
 	unordered_map<string, unordered_set<string>> delta_owners;
 	auto consume = [&](const vector<Value> &values, const string &metadata_catalog) {
 		auto value = [&](idx_t field, const string &fallback) {
-			return values[field].IsNull() ? fallback : values[field].ToString();
+			return StringOr(values[field], fallback);
 		};
 		auto source_catalog = value(1, metadata_catalog);
 		auto source_schema = value(2, DEFAULT_SCHEMA);
@@ -996,9 +1005,7 @@ static optional_ptr<TableCatalogEntry> FindSourceDeltaImpl(ClientContext &contex
 		    !StringUtil::CIEquals(delta_key, SqlUtils::DeltaName(table))) {
 			return;
 		}
-		auto candidate = Catalog::GetEntry<TableCatalogEntry>(
-		    context, QualifiedName(Identifier(catalog), Identifier(delta_schema), Identifier(delta_name)),
-		    OnEntryNotFound::RETURN_NULL);
+		auto candidate = SqlUtils::TryGetTable(context, catalog, delta_schema, delta_name);
 		if (candidate) {
 			if (delta && delta.get() != candidate.get()) {
 				throw CatalogException("OpenIVM found multiple internal deltas for source '%s'",
@@ -1197,10 +1204,7 @@ string RefreshMetadata::SourceDeltaMappingDDL(const string &catalog, const strin
 
 void RefreshMetadata::RemoveSourceDeltaMapping(ClientContext &context, const string &catalog, const string &schema,
                                                const string &name, bool drop_schema) {
-	auto mapping = Catalog::GetEntry<TableCatalogEntry>(
-	    context,
-	    QualifiedName(Identifier(catalog), Identifier(DEFAULT_SCHEMA), Identifier(openivm::SOURCE_DELTA_MAP_TABLE)),
-	    OnEntryNotFound::RETURN_NULL);
+	auto mapping = SqlUtils::TryGetTable(context, catalog, DEFAULT_SCHEMA, openivm::SOURCE_DELTA_MAP_TABLE);
 	if (!mapping) {
 		return;
 	}
@@ -1302,10 +1306,7 @@ RefreshMetadata::SourceLocation RefreshMetadata::GetSourceLocation(const string 
 		    "SELECT source_catalog, source_schema, delta_schema, delta_table_name FROM " +
 		        string(openivm::DELTA_TABLES_TABLE) + " WHERE " + DeltaSourceKeyPredicate(view_name, table_name),
 		    "Could not read IVM source location for materialized view '%s' and table '%s': %s", view_name, table_name);
-		values.assign(4, Value());
-		for (idx_t column = 0; result->RowCount() > 0 && column < values.size(); column++) {
-			values[column] = result->Collection().GetValue(column, 0);
-		}
+		values = FirstRowValues(*result, 4);
 	}
 	AssignIfSet(values[0], loc.catalog_name);
 	AssignIfSet(values[1], loc.schema_name);
@@ -1369,10 +1370,7 @@ RefreshMetadata::StoredViewLocation RefreshMetadata::GetStoredViewLocation(const
 		    "SELECT view_catalog, view_schema FROM " + string(openivm::VIEWS_TABLE) + " WHERE " +
 		        ViewKeyPredicate(view_name),
 		    "Could not read IVM stored location for materialized view '%s': %s", view_name);
-		values.assign(2, Value());
-		for (idx_t column = 0; result->RowCount() > 0 && column < values.size(); column++) {
-			values[column] = result->Collection().GetValue(column, 0);
-		}
+		values = FirstRowValues(*result, 2);
 	}
 	AssignIfSet(values[0], loc.catalog_name);
 	AssignIfSet(values[1], loc.schema_name);
@@ -1447,11 +1445,11 @@ vector<RefreshMetadata::DeltaSource> RefreshMetadata::GetDeltaSources(const stri
 	for (auto &values : rows) {
 		DeltaSource source;
 		source.table_name = values[0].ToString();
-		source.catalog_type = values[1].IsNull() ? "duckdb" : values[1].ToString();
-		source.catalog_name = values[2].IsNull() ? fallback_catalog : values[2].ToString();
-		source.schema_name = values[3].IsNull() ? fallback_schema : values[3].ToString();
-		auto delta_schema = values[4].IsNull() ? string() : values[4].ToString();
-		auto delta_name = values[5].IsNull() ? string() : values[5].ToString();
+		source.catalog_type = StringOr(values[1], "duckdb");
+		source.catalog_name = StringOr(values[2], fallback_catalog);
+		source.schema_name = StringOr(values[3], fallback_schema);
+		auto delta_schema = StringOr(values[4], "");
+		auto delta_name = StringOr(values[5], "");
 		SetSourceDelta(SourceTableName(source.table_name, source.catalog_name, source.schema_name), source.schema_name,
 		               delta_schema, delta_name, source.delta_schema_name, source.delta_table_name);
 		sources.push_back(std::move(source));
@@ -1496,10 +1494,9 @@ RefreshMetadata::DeltaChangeStats RefreshMetadata::GetStandardDeltaChangeStats(c
 	if (last_update.empty()) {
 		return stats;
 	}
-	auto result =
-	    con.Query("SELECT COUNT(*), SUM(CASE WHEN " + string(openivm::MULTIPLICITY_COL) +
-	              " < 0 THEN 1 ELSE 0 END) FROM " + delta_table_sql + " WHERE " + string(openivm::TIMESTAMP_COL) +
-	              " >= '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP");
+	auto result = con.Query("SELECT COUNT(*), SUM(CASE WHEN " + string(openivm::MULTIPLICITY_COL) +
+	                        " < 0 THEN 1 ELSE 0 END) FROM " + delta_table_sql + " WHERE " +
+	                        SqlUtils::DeltaSinceWatermarkSQL(last_update));
 	// This reads delta data, not metadata. Callers treat !ok conservatively (pending changes and deletes),
 	// so an unreadable delta table never makes a refresh skip work.
 	if (result->HasError() || result->RowCount() == 0 || result->Collection().GetValue(0, 0).IsNull()) {
@@ -1526,8 +1523,7 @@ RefreshMetadata::GetStandardDeltaChangeStats(const vector<pair<string, string>> 
 		}
 		counts.push_back("SELECT " + std::to_string(i) + "::BIGINT, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE " +
 		                 string(openivm::MULTIPLICITY_COL) + " < 0)::BIGINT FROM " + delta.first + " WHERE " +
-		                 string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(delta.second) +
-		                 "'::TIMESTAMP");
+		                 SqlUtils::DeltaSinceWatermarkSQL(delta.second));
 	}
 	auto result = counts.size() > 1 ? con.Query(StringUtil::Join(counts, "\nUNION ALL\n")) : nullptr;
 	vector<bool> answered(deltas_and_watermarks.size(), false);
@@ -2015,18 +2011,16 @@ vector<RefreshMetadata::ScheduledView> RefreshMetadata::GetScheduledViews() {
 	// The daemon prunes saved errors only after it has a complete inventory.
 	auto result = SqlUtils::QueryOrThrow(con, query, "Cannot enumerate scheduled materialized views: %s");
 	vector<ScheduledView> views;
+	auto &rows = result->Collection();
 	for (size_t i = 0; i < result->RowCount(); i++) {
 		ScheduledView sv;
-		sv.metadata_catalog = result->Collection().GetValue(5, i).ToString();
-		sv.metadata_schema = result->Collection().GetValue(6, i).ToString();
-		sv.view_name = result->Collection().GetValue(0, i).ToString();
-		sv.catalog_name =
-		    result->Collection().GetValue(1, i).IsNull() ? "" : result->Collection().GetValue(1, i).ToString();
-		sv.schema_name = result->Collection().GetValue(2, i).IsNull() ? DEFAULT_SCHEMA
-		                                                              : result->Collection().GetValue(2, i).ToString();
-		sv.interval_seconds = result->Collection().GetValue(3, i).GetValue<int64_t>();
-		sv.last_update =
-		    result->Collection().GetValue(4, i).IsNull() ? "" : result->Collection().GetValue(4, i).ToString();
+		sv.metadata_catalog = rows.GetValue(5, i).ToString();
+		sv.metadata_schema = rows.GetValue(6, i).ToString();
+		sv.view_name = rows.GetValue(0, i).ToString();
+		sv.catalog_name = StringOr(rows.GetValue(1, i), "");
+		sv.schema_name = StringOr(rows.GetValue(2, i), DEFAULT_SCHEMA);
+		sv.interval_seconds = rows.GetValue(3, i).GetValue<int64_t>();
+		sv.last_update = StringOr(rows.GetValue(4, i), "");
 		views.push_back(sv);
 	}
 	std::sort(views.begin(), views.end(), [](const ScheduledView &left, const ScheduledView &right) {
@@ -2095,8 +2089,7 @@ string RefreshMetadata::BuildDeltaCleanupSQL(const string &target, const string 
 // --- DuckLake support ---
 
 string RefreshMetadata::GetCatalogType(const string &view_name, const string &table_name) {
-	auto value = ReadDeltaValue(view_name, table_name, "catalog_type");
-	return value.IsNull() ? "duckdb" : value.ToString();
+	return StringOr(ReadDeltaValue(view_name, table_name, "catalog_type"), "duckdb");
 }
 
 bool RefreshMetadata::IsDuckLakeTable(const string &view_name, const string &table_name) {
@@ -2292,8 +2285,12 @@ void RefreshMetadata::RecordRefreshHistory(const string &view_name, const string
 
 vector<RefreshMetadata::RefreshHistoryEntry> RefreshMetadata::GetRefreshHistory(const string &view_name,
                                                                                 const string &method, idx_t limit) {
-	// 'full' reads the recompute columns; any other method reads the incremental ones, into which the cost
-	// model writes the chosen non-full strategy's costs, so the regression learns that path's weights.
+	// Select the cost components for the given method:
+	// - 'full': use recompute_compute_est, recompute_replace_est
+	// - 'incremental' / 'group_recompute' / 'window_partition' (anything else):
+	//   use incremental_compute_est, incremental_upsert_est. The cost model writes the chosen
+	//   strategy's compute/upsert cost into those columns at refresh time, so the
+	//   regression learns weights specific to whichever non-full path the view uses.
 	bool is_full = (method == "full");
 	string col1 = is_full ? "recompute_compute_est" : "incremental_compute_est";
 	string col2 = is_full ? "recompute_replace_est" : "incremental_upsert_est";

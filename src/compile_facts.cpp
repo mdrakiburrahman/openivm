@@ -17,7 +17,9 @@
 namespace duckdb {
 namespace openivm {
 
-// Throws InvalidInputException on a missing or unrecognised target_dialect; unknown fields are ignored.
+// Parses a `CompileFacts` from JSON. Throws InvalidInputException on
+// malformed JSON, missing required `target_dialect`, or wrong types.
+// Unknown top-level fields are silently ignored for forward compatibility.
 static CompileFacts ParseFactsJson(const string &json) {
 	CompileFacts out;
 
@@ -71,8 +73,17 @@ static CompileFacts ParseFactsJson(const string &json) {
 	return out;
 }
 
-// The slot owns the facts in `ClientContext::registered_state`. Its destructor removes them even when
-// `GenerateRefreshSQL` throws, so later PRAGMA refresh calls on the connection never see leaked facts.
+//------------------------------------------------------------------------------
+// CompileFactsContextSlot
+//
+// The slot is stored in `ClientContext::registered_state` via a
+// `ClientContextState` subclass that simply owns a `shared_ptr<CompileFacts>`.
+// The RAII helper inserts the slot in its ctor and removes it in its dtor,
+// even on exception paths from `GenerateRefreshSQL`. This guarantees that
+// downstream PRAGMA-refresh calls in the same connection never see leaked
+// facts.
+//------------------------------------------------------------------------------
+
 namespace {
 
 class CompileFactsState : public ClientContextState {
@@ -125,10 +136,20 @@ bool CompileFactsContextSlot::UsesStoredResultDelta() const {
 	return state && state->uses_stored_result_delta;
 }
 
-// openivm_compile_with_facts(view_name, facts_json) -> (refresh_type, refresh_type_name, stmt_order, stmt_kind,
-// sql, default_collation). Bind installs the parsed facts, runs `GenerateRefreshSQL` and emits each top-level
-// statement of the meta_pre / data / meta_post buckets as a row. default_collation is the view's creation
-// collation the program must execute under (NULL for older views).
+//------------------------------------------------------------------------------
+// openivm_compile_with_facts(view_name VARCHAR, facts_json VARCHAR) table function
+//
+// Schema: (refresh_type INTEGER, refresh_type_name VARCHAR,
+//          stmt_order INTEGER, stmt_kind VARCHAR, sql VARCHAR, default_collation VARCHAR)
+// `default_collation`: the view's creation collation the program must execute under (NULL for older views).
+//
+// The bind step parses the JSON into a `CompileFacts`, installs it onto
+// `ClientContext::registered_state` via `CompileFactsContextSlot`, then
+// invokes `GenerateRefreshSQL`. The resulting SQL is split into logical buckets
+// (meta_pre / data / meta_post) and each top-level statement becomes its own
+// output row. The slot is removed before bind returns so optimizer rules in
+// later refresh calls don't see stale facts.
+//------------------------------------------------------------------------------
 
 namespace {
 

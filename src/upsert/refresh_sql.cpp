@@ -31,7 +31,6 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
-#include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -621,7 +620,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	if (delete_retry_plan) {
 		*delete_retry_plan = {};
 	}
-	// Explicit `facts_in` wins over the ClientContext slot, whose default keeps native PRAGMA refresh behaviour.
+	// Resolve the active CompileFacts. Three sources, in priority order:
+	//   1. Explicit `facts_in` (set by direct C++ callers that own a facts
+	//      instance — e.g. the openivm_compile_with_facts table function
+	//      passes its parsed JSON facts here in a future commit).
+	//   2. The ClientContext slot installed by CompileFactsContextSlot.
+	//   3. A default-constructed CompileFacts (compile_only=false,
+	//      target_dialect=DUCKDB). This preserves native PRAGMA refresh
+	//      behaviour for callers that never construct a slot.
 	openivm::CompileFacts active_facts = facts_in ? *facts_in : openivm::CompileFactsContextSlot::Get(context);
 	const auto target_dialect = active_facts.target_dialect;
 	const bool duckdb_target = target_dialect == SqlDialect::DUCKDB;
@@ -636,7 +642,6 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	};
 	auto context_start = profile_now();
 
-	QueryErrorContext error_context = QueryErrorContext();
 	const bool caller_transaction = metadata_connection != nullptr;
 	unique_ptr<Connection> owned_connection;
 	if (!metadata_connection) {
@@ -651,9 +656,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		RefreshMetadata::MarkPlanningHelper(planning_context);
 	}
 	PropagateRefreshPlanningSettings(context, planning_context);
-	// Mirror the active CompileFacts onto the planning context so the optimizer rules (cost estimator, IVM
-	// rewriter) keep `compile_only` semantics instead of falling back to default facts, which would produce
-	// `SELECT NULL ... WHERE false` placeholders for views compiled with no pending deltas.
+	// Mirror the active CompileFacts onto the inner connection's ClientContext
+	// so the optimizer rules invoked via `Optimizer(*con.context)` below
+	// (cost estimator + main IVM rewriter) see the same facts as the outer
+	// caller. Without this, ClientContext::registered_state lookups in
+	// `join.cpp` / `refresh_insert_rule.cpp` would silently fall back to
+	// `CompileFacts::Default()` and lose `compile_only` semantics, producing
+	// `SELECT NULL ... WHERE false` placeholders for views compiled with
+	// no pending deltas.
 	auto inner_facts_slot_facts = make_shared_ptr<openivm::CompileFacts>(active_facts);
 	openivm::CompileFactsContextSlot inner_facts_slot(planning_context, inner_facts_slot_facts);
 	Settings::Set<MaxExpressionDepthSetting>(*con.context, SetScope::SESSION, Value::UBIGINT(10000));
@@ -758,11 +768,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	case_insensitive_map_t<LogicalType> collated_data_types;
 	if (internal_catalog_prefix.empty() || internal_catalog_name == default_db || target_is_native) {
 		con.BeginTransaction();
-		delta_view_catalog_entry = Catalog::GetEntry<TableCatalogEntry>(
-		    planning_context,
-		    QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-		                  Identifier(SqlUtils::DeltaName(view_name))),
-		    OnEntryNotFound::THROW_EXCEPTION, error_context);
+		delta_view_catalog_entry = &SqlUtils::GetTable(planning_context, internal_catalog_name, internal_schema_name,
+		                                               SqlUtils::DeltaName(view_name));
 		index_delta_view_catalog_entry =
 		    SqlUtils::TryGetEntry(planning_context, CatalogType::INDEX_ENTRY, internal_catalog_name,
 		                          internal_schema_name, data_table_bare + openivm::INDEX_SUFFIX);
@@ -773,9 +780,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		     (view_query_type == RefreshType::SIMPLE_PROJECTION &&
 		      !SqlUtils::ContainsCollatedString(LogicalType::VARCHAR, row_identity.collation)))) {
 			const auto stored_data_name = split_shared_storage ? PublishedViewName(view_name) : data_table_bare;
-			const auto &entry = Catalog::GetEntry<TableCatalogEntry>(
-			    planning_context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                                    Identifier(stored_data_name)));
+			const auto &entry =
+			    SqlUtils::GetTable(planning_context, internal_catalog_name, internal_schema_name, stored_data_name);
 			for (const auto &column : entry.GetColumns().Logical()) {
 				if (SqlUtils::IsCollatedString(column.Type(), "")) {
 					collated_data_types.emplace(column.Name().GetIdentifierName(), column.Type());
@@ -842,9 +848,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 				record_column(column);
 			}
 		} else {
-			auto &published_entry = Catalog::GetEntry<TableCatalogEntry>(
-			    context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                           Identifier(PublishedViewName(view_name))));
+			auto &published_entry =
+			    SqlUtils::GetTable(context, internal_catalog_name, internal_schema_name, PublishedViewName(view_name));
 			for (auto &column : published_entry.GetColumns().Logical()) {
 				record_column(column);
 			}
@@ -1064,9 +1069,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			return;
 		}
 		con.context->RunFunctionInTransaction([&]() {
-			auto &entry = Catalog::GetEntry<TableCatalogEntry>(
-			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                                Identifier(data_table_bare)));
+			auto &entry =
+			    SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name, data_table_bare);
 			upsert_columns = entry.GetColumns().GetColumnNames();
 			for (auto &column : entry.GetColumns().Logical()) {
 				upsert_types.push_back(column.GetType());
@@ -1291,9 +1295,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		// Global column enumeration binds every snapshot publication view. Read only
 		// this delta table and copy its schema while the catalog transaction is live.
 		con.context->RunFunctionInTransaction([&]() {
-			auto &entry = Catalog::GetEntry<TableCatalogEntry>(
-			    *con.context, QualifiedName(Identifier(internal_catalog_name), Identifier(internal_schema_name),
-			                                Identifier(SqlUtils::DeltaName(view_name))));
+			auto &entry = SqlUtils::GetTable(*con.context, internal_catalog_name, internal_schema_name,
+			                                 SqlUtils::DeltaName(view_name));
 			read_delta_columns(entry);
 			if (target_is_ducklake && duckdb_target &&
 			    (view_query_type == RefreshType::WINDOW_PARTITION ||
@@ -1424,11 +1427,26 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	                                 [](const string &t) { return t == "arg_min" || t == "arg_max"; });
 	bool aggregate_insert_only = !has_argminmax && (has_minmax ? insert_only && minmax_incremental : skip_agg_delete);
 
-	// Under force_view_delta_cascade, an AGGREGATE_GROUP recompute builds its cascade delta from real old/new
-	// group snapshots: the LPTS sum-delta of MIN/MAX-like aggregates carries stale non-key values whose NULL
-	// companion cancels downstream, so stale rows would never leave a downstream MV. FULL OUTER sources
-	// (BuildFullOuterAffectedGroupRefresh) and AGGREGATE_HAVING (which discovers NULL-extended keys) keep
-	// their own paths.
+	// AGGREGATE_GROUP cascade-delta dispatch.
+	//
+	// When force_view_delta_cascade=true, CompileAggregateGroups's recompute
+	// branch emits the cascade-delta via the LPTS ComputeDelta query plus a
+	// NULL-padded retract/add-back companion. For MIN/MAX (and other
+	// recompute-driving aggregates) the LPTS sum-delta produces rows with
+	// stale non-key values, and the NULL companion cancels out when a
+	// downstream SIMPLE_PROJECTION aggregates by (key, non-key) — so
+	// downstream INNER JOINs on the non-key columns evaluate to UNKNOWN and
+	// the stale row is never deleted from the downstream MV.
+	//
+	// Route through CompileGroupRecompute with emit_cascade_delta=true so the
+	// cascade-delta is built from real openivm_old_<view> / openivm_new_<view>
+	// snapshots + signed-multiset insert.
+	//
+	// Excluded:
+	//   - source_has_full_outer — handled by BuildFullOuterAffectedGroupRefresh
+	//     with its own semantics.
+	//   - AGGREGATE_HAVING — an outer-join path below discovers additional
+	//     NULL-extended keys before publishing changed groups.
 	// Compile-only callers receive the refresh SQL template and re-run it against their own deltas,
 	// so every source counts as active even when its local delta is empty.
 	auto group_recompute_sources = fast_paths.active_delta_table_names;
@@ -1741,9 +1759,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					}
 					auto input = resolve_tracked_source(source);
 					return previous_sources[source] = SqlUtils::BuildPreviousSourceRowsSQL(
-					           input.table_sql, input.delta_sql,
-					           string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(input.last_update) +
-					               "'::TIMESTAMP");
+					           input.table_sql, input.delta_sql, SqlUtils::DeltaSinceWatermarkSQL(input.last_update));
 				});
 
 				if (!lj_ok) {
@@ -1764,9 +1780,14 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			options.preserved_side_cols = std::move(ljsec.preserved_cols);
 			options.force_group_recompute = force_lj_group_recompute;
 			upsert_query = CompileAggregateGroups(view_name, column_names, options, &aggregate_outcome);
-			// The secondary-delta INSERT (NULL-padded reappearance rows for match-count transitions) runs after
-			// the primary-delta INSERT and before the MERGE, whose arithmetic it corrects. A group-recompute
-			// fallback rebuilds affected groups from the base tables, where these rows only widen the set.
+			// Run the secondary-delta INSERT (NULL-padded reappearance rows for deepest-join match-count
+			// transitions) AFTER the primary-delta INSERT and BEFORE the MERGE consolidation below.
+			// ONLY meaningful when CompileAggregateGroups actually emitted the delta-arithmetic MERGE: the
+			// secondary corrects THAT arithmetic. If it fell back to group-recompute (openivm_left_join_merge
+			// =false, real MIN/MAX, a non-summable column, or derived-aggregate orphans), affected groups are
+			// rebuilt from the base tables, so the corrected values are recomputed anyway and these rows only
+			// widen the affected-group set. Skipping them is the correct scoping, not a bug fix: no observed
+			// wrong-result case is attributable to emitting them here.
 			if (have_ljsec && !aggregate_outcome.used_group_recompute) {
 				upsert_query = ljsec.sql + "\n" + upsert_query;
 			}
@@ -1969,10 +1990,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			RowIdentity aux_identity {Settings::Get<DefaultCollationSetting>(planning_context), target_dialect};
 			if (duckdb_target) {
 				con.context->RunFunctionInTransaction([&] {
-					auto &table = Catalog::GetEntry<TableCatalogEntry>(planning_context,
-					                                                   QualifiedName(Identifier(internal_catalog_name),
-					                                                                 Identifier(internal_schema_name),
-					                                                                 Identifier(aux_meta.aux_table)));
+					auto &table = SqlUtils::GetTable(planning_context, internal_catalog_name, internal_schema_name,
+					                                 aux_meta.aux_table);
 					aux_identity.columns = aux_meta.left_cols;
 					for (auto &column : aux_meta.left_cols) {
 						aux_identity.types.push_back(table.GetColumn(Identifier(column)).GetType());
@@ -2029,8 +2048,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 					}
 					scoped = !scope_cols[i].empty();
 					key_reads.push_back("SELECT " + SqlUtils::QuoteIdentifier(scope_cols[i]) + " AS k FROM " +
-					                    leaves[i].delta_sql + " WHERE " + string(openivm::TIMESTAMP_COL) + " >= '" +
-					                    SqlUtils::EscapeValue(leaves[i].last_update) + "'::TIMESTAMP");
+					                    leaves[i].delta_sql + " WHERE " +
+					                    SqlUtils::DeltaSinceWatermarkSQL(leaves[i].last_update));
 				}
 				static constexpr idx_t MAX_SCOPED_KEYS = 1000;
 				auto keys = scoped ? con.Query("SELECT DISTINCT k FROM (" + StringUtil::Join(key_reads, " UNION ALL ") +
@@ -2137,9 +2156,15 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			    RenderStoredViewQueryForDialect(con, full_recompute_query, SqlUtils::WithoutMultiplicity(column_names),
 			                                    target_dialect, view_time_travel_pins);
 		}
-		// Like BuildRecomputeQuery, pass the data table's unique keys so surviving groups are upserted: DuckDB's
-		// on-disk unique index still reports keys deleted earlier in the transaction, so DELETE + INSERT fails on
-		// a reopened database (full_refresh_cascade_unique_index.test). DuckDB output only; DuckLake has no index.
+		// Invariant: like the non-cascade recompute path in BuildRecomputeQuery, this path passes the
+		// data table's unique keys so the recompute upserts instead of deleting and re-inserting them.
+		// DuckDB's on-disk unique index still reports keys deleted earlier in the same transaction, so
+		// a DELETE + INSERT of surviving groups on a reopened persistent database would raise
+		// "Duplicate key ... violates unique constraint". Only a persistent (reopened) database
+		// exercises this; covered by test/sql/full_refresh_cascade_unique_index.test.
+		//
+		// Restricted to DuckDB output: the safe form emits a keyed MERGE upsert against the index. DuckLake output also
+		// has no unique indexes for ON CONFLICT.
 		vector<string> recompute_unique_keys;
 		if (index_delta_view_catalog_entry && duckdb_target &&
 		    (view_query_type == RefreshType::AGGREGATE_GROUP || view_query_type == RefreshType::AGGREGATE_HAVING)) {
@@ -2169,11 +2194,21 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	string post_companion;
 	string compact_delta_view_query;
 	string delete_from_view_query;
-	// Recompute paths that emit their own view-delta rows count as cascading, so cleanup retains those rows even
-	// with no registered downstream MV: AGGREGATE_GROUP, AGGREGATE_HAVING and FULL_REFRESH under
-	// force_view_delta_cascade (the SIMPLE_AGGREGATE snapshot companion's temp tables cannot cross every
-	// dialect's statement boundaries; Spark FULL_REFRESH uses a split-safe companion below), and
-	// WINDOW_PARTITION / GROUP_RECOMPUTE via emit_cascade_delta_for_recompute.
+	// force_view_delta_cascade biases has_downstream=true for recompute paths
+	// that can emit their own view-delta rows even when no downstream MV is
+	// currently registered in openivm_delta_tables.
+	//
+	// Scope: AGGREGATE_GROUP, AGGREGATE_HAVING, and FULL_REFRESH. The SIMPLE_AGGREGATE
+	// snapshot companion relies on CREATE TEMP TABLE / DROP TABLE pre/post
+	// pairs that not all dialects can carry across statement boundaries.
+	// Spark FULL_REFRESH uses a split-safe signed old/new companion below.
+	// WINDOW_PARTITION and GROUP_RECOMPUTE go through the
+	// emit_cascade_delta_for_recompute path below.
+	//
+	// emit_cascade_delta_for_recompute: WINDOW_PARTITION / GROUP_RECOMPUTE
+	// compile their own signed-multiset view-delta into openivm_delta_<view>.
+	// Treat the MV as cascade-capable so cleanup retains the emitted rows even
+	// in compile-for-cascade sessions with no registered downstream metadata.
 	if ((active_facts.force_view_delta_cascade && (dispatch_refresh_type == RefreshType::AGGREGATE_GROUP ||
 	                                               dispatch_refresh_type == RefreshType::AGGREGATE_HAVING ||
 	                                               dispatch_refresh_type == RefreshType::FULL_REFRESH)) ||
@@ -2350,9 +2385,18 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		} else if ((view_query_type == RefreshType::AGGREGATE_GROUP ||
 		            view_query_type == RefreshType::AGGREGATE_HAVING) &&
 		           has_downstream) {
-			// By default, snapshot the affected groups in TEMP TABLEs and emit signed old/new rows. Under
-			// force_view_delta_cascade the executor splits the program per statement, so temp tables do not
-			// survive; emit inline per-key NULL retract/add-back rows (downstream SUM(NULL) stays NULL).
+			// Dispatch on force_view_delta_cascade:
+			//   false (default): build_affected_snapshot_companion(group_cols)
+			//     uses TEMP TABLEs to snapshot the affected groups and
+			//     emits signed (-1 old, +1 new) rows. Correctness path for
+			//     downstream MVs that consume the cascade delta in the same
+			//     session.
+			//   true: emit inline per-key NULL retract/add-back rows. For
+			//     callers whose downstream executor splits the refresh
+			//     program statement-by-statement and recreates each delta
+			//     table fresh per refresh, so the TEMP TABLE scratch does
+			//     not survive across the split. NULLs in non-key columns
+			//     rely on SUM(NULL)=NULL preservation downstream.
 			if (!active_facts.force_view_delta_cascade || !derived_output_expressions.empty()) {
 				build_affected_snapshot_companion(group_cols);
 			} else {

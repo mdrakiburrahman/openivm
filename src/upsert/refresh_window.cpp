@@ -280,8 +280,7 @@ BuildLinearAffectedKeysSQL(RefreshMetadata &metadata, ClientContext &context, co
 	if (covered_sources.empty()) {
 		return decline(LineageAffectedKeysResult::UNAVAILABLE, "no covered sources");
 	}
-	affected_keys_sql =
-	    "SELECT DISTINCT " + SqlUtils::QuoteIdentifier(key_col) + " FROM (" + scoped + ") openivm_changed_partitions";
+	affected_keys_sql = ChangedPartitionKeysSQL(SqlUtils::QuoteIdentifier(key_col), {scoped});
 	return LineageAffectedKeysResult::AVAILABLE;
 }
 

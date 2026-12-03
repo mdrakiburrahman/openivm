@@ -135,10 +135,18 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
                             bool emit_cascade_delta = false, const vector<string> &unique_keys = {},
                             const vector<string> &columns = {}, const vector<LogicalType> &column_types = {});
 
-/// Group-level partial recompute (`RefreshType::GROUP_RECOMPUTE`): the view query with each changed source
-/// restricted to its delta yields the affected GROUP BY keys, whose rows are deleted and re-inserted.
-/// `delta_table_specs` has one entry per source (native delta table or DuckLake snapshot diff);
-/// `catalog_prefix` qualifies the data table ("" for the default catalog, else "<cat>.<schema>.").
+/// Group-level partial recompute, used by `RefreshType::GROUP_RECOMPUTE`
+/// (inner-DISTINCT under aggregate). For each base table T_i with a non-empty
+/// delta, builds a "view query with T_i restricted to its delta" variant by
+/// substituting `<catalog><schema>.<T_i>` in `view_query_sql` with the
+/// delta-filtered subquery. The resulting affected-keys set drives a DELETE +
+/// INSERT scoped to only the GROUP BY tuples touched by deltas — strictly
+/// cheaper than full RECOMPUTE when the affected key set is small.
+///
+/// `delta_table_specs` carries one entry per source table, including whether
+/// the source is a standard DuckDB delta table or a DuckLake snapshot-diff
+/// source. `catalog_prefix` is the SQL prefix used for the MV's data table —
+/// empty for the default catalog, "<cat>.<schema>." otherwise.
 string CompileGroupRecompute(ClientContext &context, const string &view_name, const string &view_query_sql,
                              const vector<string> &group_columns,
                              const vector<GroupRecomputeDeltaSpec> &delta_table_specs,
@@ -151,11 +159,26 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 //! ORDER BY/LIMIT inputs already provide signed row changes through CompileTopKDelta.
 bool HasDerivedProjectionJoinInput(const string &sql, bool has_outer_join);
 
-/// Aux-state DBSP DISTINCT for a single-source view: materialise Δinput per DISTINCT tuple from the
-/// (timestamp- and WHERE-filtered) source delta, turn it into ±1 tuple transitions against the aux counts,
-/// MERGE those into the data table through the shared aggregate compilers, delete groups whose
-/// openivm_count_star fell to ≤ 0, then fold Δinput into the aux table and drop counts ≤ 0. The metadata
-/// comes from `openivm_views.distinct_aux_meta_json`.
+/// Aux-state DBSP-correct DISTINCT pipeline. v0: single-source view, single SUM
+/// aggregate. Generates a multi-statement SQL batch:
+///   1. Materialise Δinput per `distinct_cols` from the source delta
+///   (timestamp-filtered,
+///      WHERE-filter applied) into a temp table.
+///   2. MERGE Δagg into the data table — Δdistinct (LEFT JOIN aux + CASE → ±1)
+///   drives a
+///      per-`group_cols` SUM(<sum_arg> * dd) update, plus matching
+///      `openivm_count_star` deltas.
+///   3. DELETE rows from the data table whose `openivm_count_star` fell to ≤ 0.
+///   4. MERGE Δinput into the aux table (count = count + dmult); DELETE rows
+///   with count ≤ 0.
+///
+/// `aux_table`, `distinct_cols`, `delta_source` (the `delta_<source>` table
+/// name), and `last_update` come from `openivm_views.distinct_aux_meta_json`.
+/// `filter_sql` is the WHERE predicate of the DISTINCT body (empty if none) —
+/// applied to both Δinput (filters delta rows that wouldn't have entered the
+/// DISTINCT) and the aux MERGE source. Signed tuple transitions are projected
+/// onto raw SUM/COUNT inputs and integrated by the shared aggregate compilers.
+/// `sum_out` identifies the raw SUM output when metadata has no input lineage.
 string CompileDistinctIncremental(const string &view_name, const RefreshMetadata::DistinctAuxMeta &meta,
                                   const string &delta_source, const string &last_update,
                                   const vector<string> &column_names, AggregateGroupsOptions options,

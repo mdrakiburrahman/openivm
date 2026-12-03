@@ -433,9 +433,7 @@ bool TransactionalMVLockState::FindCachedSourceDelta(const string &catalog, cons
 	delta = nullptr;
 	if (entry.tracked) {
 		// Resolve in the caller's transaction; a different incarnation is a miss.
-		delta = Catalog::GetEntry<TableCatalogEntry>(
-		    owner, QualifiedName(Identifier(catalog), Identifier(entry.schema), Identifier(entry.name)),
-		    OnEntryNotFound::RETURN_NULL);
+		delta = SqlUtils::TryGetTable(owner, catalog, entry.schema, entry.name);
 		if (!delta || delta->oid != entry.oid) {
 			return false;
 		}
@@ -733,11 +731,7 @@ TransactionalMVLockState::FindDeferredSourceDelta(const string &catalog, const s
 		                         SqlUtils::DeltaName(table))) {
 			// Ownership was removed by an earlier replacement, but this transaction
 			// still reserves the physical delta until its post-commit cleanup check.
-			return Catalog::GetEntry<TableCatalogEntry>(owner,
-			                                            QualifiedName(Identifier(catalog),
-			                                                          Identifier(source.delta_schema_name),
-			                                                          Identifier(source.delta_table_name)),
-			                                            OnEntryNotFound::RETURN_NULL);
+			return SqlUtils::TryGetTable(owner, catalog, source.delta_schema_name, source.delta_table_name);
 		}
 	}
 	return nullptr;

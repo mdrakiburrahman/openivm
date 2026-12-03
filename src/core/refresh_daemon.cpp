@@ -164,8 +164,10 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			return;
 		}
 
+		// Read cascade setting from the DB config
 		auto cascade_mode =
 		    StringUtil::Lower(SqlUtils::GetStringSetting(*con.context, "openivm_cascade_refresh", "downstream"));
+		// Read adaptive backoff setting
 		state.adaptive_backoff =
 		    SqlUtils::GetBoolSetting(*con.context, "openivm_adaptive_backoff", state.adaptive_backoff);
 
@@ -185,7 +187,7 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			}
 		}
 
-		// Views already refreshed this cycle (directly or via cascade), to avoid double work.
+		// Track views already refreshed this cycle (directly or via cascade) to avoid double work
 		std::unordered_set<string> refreshed_this_cycle;
 		for (auto &sv : scheduled) {
 			if (state.ShuttingDown()) {
@@ -198,12 +200,14 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 			location.schema = sv.metadata_schema;
 			RefreshMetadata::UseLocation(con, location);
 			auto view_key = SqlUtils::FullName(sv.catalog_name, sv.schema_name, sv.view_name);
+			// Skip if already refreshed via cascade from an earlier view in this cycle
 			if (refreshed_this_cycle.count(view_key)) {
 				continue;
 			}
-			// The effective interval may be backed off.
+			// Determine effective interval (may be backed off)
 			auto backed_off = state.GetEffectiveInterval(view_key);
 			int64_t interval = backed_off < 0 ? sv.interval_seconds : backed_off;
+			// Check if the view is due for refresh
 			if (!sv.last_update.empty()) {
 				auto elapsed_result = con.Query("SELECT EXTRACT(EPOCH FROM (" + string(openivm::UTC_NOW_SQL) + " - '" +
 				                                sv.last_update + "'::TIMESTAMP))");
@@ -250,12 +254,13 @@ void RefreshDaemon::RunCycle(State &state, DatabaseInstance &db) {
 				Printer::Print("Warning: auto-refresh of '" + sv.view_name + "' failed: " + error);
 				continue;
 			}
-			// Mark this view and any cascaded views as done for this cycle.
+			// Mark this view and any cascaded views as done for this cycle
 			for (auto &node : metadata.CascadeOrder(sv.view_name, cascade_mode)) {
 				refreshed_this_cycle.insert(SqlUtils::FullName(sv.catalog_name, sv.schema_name, node));
 			}
 			auto duration_seconds =
 			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - before).count();
+			// Adaptive backoff
 			if (state.adaptive_backoff && duration_seconds > sv.interval_seconds) {
 				int64_t new_interval = std::min(interval * 2, MAX_BACKOFF_SECONDS);
 				{

@@ -544,9 +544,7 @@ void RefreshInsertRule::RefreshInsertRuleFunction(OptimizerExtensionInput &input
 		}
 		auto catalog_name = catalog.GetName().GetIdentifierName();
 		auto schema_name = create.schema.name.GetIdentifierName();
-		auto old_table = Catalog::GetEntry<TableCatalogEntry>(
-		    input.context, QualifiedName(Identifier(catalog_name), Identifier(schema_name), Identifier(table_name)),
-		    OnEntryNotFound::RETURN_NULL);
+		auto old_table = SqlUtils::TryGetTable(input.context, catalog_name, schema_name, table_name);
 		if (old_table && info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
 			return;
 		}

@@ -818,6 +818,19 @@ optional_ptr<CatalogEntry> SqlUtils::TryGetEntry(ClientContext &context, Catalog
 	    OnEntryNotFound::RETURN_NULL);
 }
 
+optional_ptr<TableCatalogEntry> SqlUtils::TryGetTable(ClientContext &context, const string &catalog,
+                                                      const string &schema, const string &name) {
+	return Catalog::GetEntry<TableCatalogEntry>(
+	    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)),
+	    OnEntryNotFound::RETURN_NULL);
+}
+
+TableCatalogEntry &SqlUtils::GetTable(ClientContext &context, const string &catalog, const string &schema,
+                                      const string &name) {
+	return Catalog::GetEntry<TableCatalogEntry>(
+	    context, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name)));
+}
+
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
 	auto parser = Parser::GetBuiltinParser();
 	try {
@@ -1116,6 +1129,10 @@ string SqlUtils::BuildPreviousSourceRowsSQL(const string &current, const string 
 	// Add deletions before subtracting insertions, including rows inserted and deleted in the same batch.
 	return "((SELECT " + projection + " FROM " + current + " " + alias + candidate_join + " UNION ALL " +
 	       weighted_delta(" < 0") + ") EXCEPT ALL " + weighted_delta(" > 0") + ")";
+}
+
+string SqlUtils::DeltaSinceWatermarkSQL(const string &last_update, const string &column_prefix) {
+	return column_prefix + openivm::TIMESTAMP_COL + " >= '" + EscapeValue(last_update) + "'::TIMESTAMP";
 }
 
 string SqlUtils::BuildNullSafeMatch(const vector<string> &columns, const string &lhs_alias, const string &rhs_alias) {

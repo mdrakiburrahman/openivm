@@ -404,6 +404,18 @@ public:
 	array<vector<idx_t>, ROW_ID_DEDUP_SHARDS> dedup_candidates;
 };
 
+// Makes `postimage` reference the first `width` preimage columns, with each updated column replaced by its new value.
+static void ReferenceUpdatePostimage(DataChunk &postimage, DataChunk &preimage, idx_t width,
+                                     const vector<PhysicalIndex> &update_columns, DataChunk &update_values) {
+	for (idx_t column = 0; column < width; column++) {
+		postimage.data[column].Reference(preimage.data[column]);
+	}
+	for (idx_t update_index = 0; update_index < update_columns.size(); update_index++) {
+		postimage.data[update_columns[update_index].index].Reference(update_values.data[update_index]);
+	}
+	postimage.SetCardinalityUnsafe(preimage.size());
+}
+
 class PhysicalTransactionalDeltaCapture : public PhysicalOperator {
 public:
 	PhysicalTransactionalDeltaCapture(PhysicalPlan &physical_plan, PhysicalOperator &child,
@@ -511,13 +523,8 @@ private:
 		state.update_values.Reset();
 		state.update_executor->Execute(state.selected_input, state.update_values);
 		state.new_rows.Reset();
-		for (idx_t column = 0; column < row_fetcher.Types().size(); column++) {
-			state.new_rows.data[column].Reference(state.old_rows.data[column]);
-		}
-		for (idx_t update_index = 0; update_index < update_columns.size(); update_index++) {
-			state.new_rows.data[update_columns[update_index].index].Reference(state.update_values.data[update_index]);
-		}
-		state.new_rows.SetCardinalityUnsafe(state.old_rows.size());
+		ReferenceUpdatePostimage(state.new_rows, state.old_rows, row_fetcher.Types().size(), update_columns,
+		                         state.update_values);
 		appender->Append(context.client, state.new_rows, 1, state.append_state);
 	}
 
@@ -937,13 +944,8 @@ private:
 			auto &reference = expression.Cast<BoundReferenceExpression>();
 			lstate.update_values.data[index].Reference(lstate.selected_input.data[reference.Index()]);
 		}
-		for (idx_t column = 0; column < coordinator->RowFetcher().Types().size(); column++) {
-			lstate.pending_new_rows.data[column].Reference(lstate.preimage_rows.data[column]);
-		}
-		for (idx_t index = 0; index < update.columns.size(); index++) {
-			lstate.pending_new_rows.data[update.columns[index].index].Reference(lstate.update_values.data[index]);
-		}
-		lstate.pending_new_rows.SetCardinalityUnsafe(lstate.preimage_rows.size());
+		ReferenceUpdatePostimage(lstate.pending_new_rows, lstate.preimage_rows,
+		                         coordinator->RowFetcher().Types().size(), update.columns, lstate.update_values);
 	}
 
 	PhysicalOperator &action_op;

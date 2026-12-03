@@ -237,7 +237,7 @@ string BuildStandardDeltaRowsSQL(const string &delta_table_sql, const string &la
                                  const string &extra_predicate) {
 	string predicate;
 	if (!last_update.empty()) {
-		predicate = string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP";
+		predicate = SqlUtils::DeltaSinceWatermarkSQL(last_update);
 	}
 	string where_clause = BuildGuardedDeltaWhere(predicate, extra_predicate);
 	return "(SELECT * EXCLUDE (" + string(openivm::MULTIPLICITY_COL) + ", " + string(openivm::TIMESTAMP_COL) +
@@ -468,16 +468,6 @@ string BuildSnapshotDeltaRefreshSQL(const string &data_table, const string &quer
 	       "DROP TABLE IF EXISTS " + old_table + ";\nDROP TABLE IF EXISTS " + new_table + ";\n";
 }
 
-static string BuildAffectedSourceRefreshSQL(const string &data_table, const string &view_query_sql,
-                                            const string &recompute_alias, const string &using_source,
-                                            const string &using_alias, const string &delete_match,
-                                            const string &insert_where, const string &statement_prefix) {
-	return statement_prefix + "DELETE FROM " + data_table + " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM " +
-	       using_source + " " + using_alias + " WHERE " + delete_match + ");\n" + statement_prefix + "INSERT INTO " +
-	       data_table + "\nSELECT * FROM (" + view_query_sql + ") " + recompute_alias + "\nWHERE " + insert_where +
-	       ";\n";
-}
-
 string QualifySparkRefreshStage(const string &stage, const string &data_table, SqlDialect dialect) {
 	if (stage.empty() || dialect != SqlDialect::SPARK) {
 		return stage;
@@ -518,9 +508,14 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		             : "CREATE TEMP TABLE " + affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
 	}
 	if (!upsert_keys.empty() && !recompute_temp_table.empty()) {
-		// Upsert form for indexed data tables: materialize the affected groups' recomputed rows once, delete
-		// the groups that no longer produce a row, then upsert the survivors, so no non-NULL key is deleted and
-		// re-inserted in one transaction. NULL-containing keys never conflict and are removed explicitly first.
+		// Upsert form, for data tables carrying a UNIQUE index. Materialize the recomputed rows for
+		// the affected groups ONCE (the recompute is the expensive part), then:
+		//   1. delete only the affected groups that no longer produce a row (a group can disappear
+		//      entirely, e.g. when every preserved-side row for it is deleted), and
+		//   2. upsert the survivors.
+		// The two key sets are disjoint for non-NULL keys, so those are not deleted and re-inserted
+		// in the same transaction. NULL-containing keys do not conflict in the UNIQUE index and must
+		// be removed explicitly before the upsert to avoid duplicate groups.
 		string keep_match = SqlUtils::BuildNullSafeKeyPredicate(upsert_keys, "openivm_keep.", target_alias + ".");
 		string nullable_key = SqlUtils::BuildAnyNullPredicate(upsert_keys, target_alias + ".");
 		result += BuildRefreshStageSQL(
@@ -666,10 +661,7 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection 
 			arms.push_back(BuildProjectionLineageArmSQL(arm, specs, lineage.output_col, false));
 		}
 	}
-	if (std::any_of(arms.begin(), arms.end(), [](const string &arm) { return arm.empty(); })) {
-		return false;
-	}
-	if (arms.empty()) {
+	if (arms.empty() || std::any_of(arms.begin(), arms.end(), [](const string &arm) { return arm.empty(); })) {
 		return false;
 	}
 
@@ -1268,8 +1260,11 @@ static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const s
 	OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN affected-key pushdown for %s via %s[%llu].%s\n", view_name.c_str(),
 	                    key_source.table.c_str(), static_cast<unsigned long long>(key_source.occurrence),
 	                    key_source.column.c_str());
-	return BuildAffectedSourceRefreshSQL(data_table, pushed_query, "openivm_lj", "openivm_affected", "_d", delete_match,
-	                                     all_ducklake ? "TRUE" : affected + "openivm_lj." + lk + ")", affected_cte);
+	string insert_where = all_ducklake ? "TRUE" : affected + "openivm_lj." + lk + ")";
+	return affected_cte + "DELETE FROM " + data_table +
+	       " AS openivm_delete_target\nWHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE " + delete_match + ");\n" +
+	       affected_cte + "INSERT INTO " + data_table + "\nSELECT * FROM (" + pushed_query + ") openivm_lj\nWHERE " +
+	       insert_where + ";\n";
 }
 
 static string BuildLeftJoinHybridProjectionRefresh(

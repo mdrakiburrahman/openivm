@@ -8,8 +8,11 @@ DeltaPlanFragment CompileWindowDelta(DeltaOperatorInput input) {
 	LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::WINDOW_PASSTHROUGH);
 	OPENIVM_DEBUG_PRINT("[DeltaWindow] Rewriting WINDOW node, %zu expressions\n", input.plan->expressions.size());
 
-	// Passthrough: the child's multiplicity flows through the unchanged WINDOW. WINDOW_PARTITION refresh uses partition
-	// recompute instead; this keeps the plan valid for callers that still rewrite through it.
+	// Passthrough: recurse into the child (which has scans/joins/aggregates),
+	// then pass the WINDOW operator through unchanged. The multiplicity column
+	// from the child propagates through — the window doesn't consume or produce it.
+	// WINDOW_PARTITION refresh skips ComputeDelta and uses partition recompute; this
+	// rule keeps the plan structurally valid for callers that still rewrite through it.
 	auto child_mul = input.CompileChild(input.plan->children[0], input.root);
 	input.plan->children[0] = std::move(child_mul.op);
 

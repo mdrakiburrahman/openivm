@@ -52,6 +52,12 @@ public:
 	// The catalog entry of a type at catalog.schema.name, or nullptr.
 	static optional_ptr<CatalogEntry> TryGetEntry(ClientContext &context, CatalogType type, const string &catalog,
 	                                              const string &schema, const string &name);
+	// The table at catalog.schema.name, or nullptr when there is none (a non-table entry there throws).
+	static optional_ptr<TableCatalogEntry> TryGetTable(ClientContext &context, const string &catalog,
+	                                                   const string &schema, const string &name);
+	// The table at catalog.schema.name; throws DuckDB's catalog error when it does not exist.
+	static TableCatalogEntry &GetTable(ClientContext &context, const string &catalog, const string &schema,
+	                                   const string &name);
 	// Visit real relation references, excluding CTE names in their lexical scope.
 	static void VisitSourceReferences(SQLStatement &statement, const std::function<void(BaseTableRef &)> &callback);
 	static void RewriteSourceReferences(SQLStatement &statement,
@@ -205,6 +211,10 @@ public:
 	static string EscapeValue(const string &val) {
 		return EscapeSingleQuotes(val);
 	}
+
+	/// Returns `<column_prefix>openivm_timestamp >= '<last_update>'::TIMESTAMP`, the predicate selecting the delta rows
+	/// recorded since a refresh watermark.
+	static string DeltaSinceWatermarkSQL(const string &last_update, const string &column_prefix = string());
 };
 
 // Statements that consolidate or match whole rows compare collated strings ('a' and 'A' under NOCASE), also inside
