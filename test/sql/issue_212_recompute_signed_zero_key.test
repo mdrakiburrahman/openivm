@@ -238,3 +238,52 @@ i212_having_min	4
 i212_max	0
 i212_min	0
 i212_recompute	6
+
+# Another floating-point output can change its sign without changing its SQL value.
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE i212_negated_src(k DOUBLE, v INT);
+
+statement ok
+INSERT INTO i212_negated_src VALUES ('-0.0'::DOUBLE, 9), ('+0.0'::DOUBLE, 1);
+
+statement ok
+CREATE MATERIALIZED VIEW i212_negated AS SELECT k, -k AS nk, MIN(v) AS m FROM i212_negated_src GROUP BY k;
+
+statement ok
+CREATE VIEW i212_negated_expected AS SELECT k, -k AS nk, MIN(v) AS m FROM i212_negated_src GROUP BY k;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'i212_negated';
+----
+0
+
+statement ok
+DELETE FROM i212_negated_src WHERE v = 9;
+
+statement ok
+INSERT INTO i212_negated_src VALUES ('-0.0'::DOUBLE, 8);
+
+statement ok
+PRAGMA refresh('i212_negated');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM i212_negated EXCEPT ALL SELECT * FROM i212_negated_expected)
+    UNION ALL
+    (SELECT * FROM i212_negated_expected EXCEPT ALL SELECT * FROM i212_negated)
+);
+----
+0
+
+query II
+SELECT signbit(k), signbit(nk) FROM i212_negated_expected;
+----
+false	true
+
+query II
+SELECT signbit(k), signbit(nk) FROM i212_negated;
+----
+false	true

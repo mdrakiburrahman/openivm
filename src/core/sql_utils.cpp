@@ -1205,11 +1205,10 @@ string SqlUtils::BuildRecomputedKeySignFixupSQL(const string &data_table, const 
                                                 const vector<string> &keys, const vector<string> &columns,
                                                 const vector<LogicalType> &column_types) {
 	// The upsert never rewrites a matched key, so a floating zero key would keep a sign that
-	// the recomputed group no longer has. Adopt the recomputed representative, as the plain
-	// DELETE+INSERT form does. The indexed key makes this update a delete+insert.
+	// the recomputed group no longer has. Replace the whole staged row because derived outputs can
+	// also change sign while comparing equal. The indexed key makes this update a delete+insert.
 	vector<string> zero_keys;
 	vector<string> sign_changes;
-	vector<string> assignments;
 	for (idx_t index = 0; index < columns.size() && index < column_types.size(); index++) {
 		auto id = column_types[index].id();
 		if ((id != LogicalTypeId::FLOAT && id != LogicalTypeId::DOUBLE) ||
@@ -1220,14 +1219,17 @@ string SqlUtils::BuildRecomputedKeySignFixupSQL(const string &data_table, const 
 		zero_keys.push_back("v." + key + " = 0");
 		sign_changes.push_back(NegativeZeroSQL("v." + key, SqlDialect::DUCKDB) + " <> " +
 		                       NegativeZeroSQL("openivm_new." + key, SqlDialect::DUCKDB));
-		assignments.push_back(key + " = openivm_new." + key);
 	}
-	if (assignments.empty()) {
+	if (sign_changes.empty()) {
 		return "";
 	}
-	return "UPDATE " + data_table + " AS v SET " + StringUtil::Join(assignments, ", ") + " FROM " + source +
-	       " AS openivm_new WHERE " + BuildNullSafeKeyPredicate(keys, "v.", "openivm_new.") + " AND (" +
-	       StringUtil::Join(zero_keys, " OR ") + ") AND (" + StringUtil::Join(sign_changes, " OR ") + ");\n";
+	auto assignments = JoinEach(columns, ", ", [](const string &column) {
+		auto name = QuoteIdentifier(column);
+		return name + " = openivm_new." + name;
+	});
+	return "UPDATE " + data_table + " AS v SET " + assignments + " FROM " + source + " AS openivm_new WHERE " +
+	       BuildNullSafeKeyPredicate(keys, "v.", "openivm_new.") + " AND (" + StringUtil::Join(zero_keys, " OR ") +
+	       ") AND (" + StringUtil::Join(sign_changes, " OR ") + ");\n";
 }
 
 string SqlUtils::StripTrailingSemicolon(string sql) {
