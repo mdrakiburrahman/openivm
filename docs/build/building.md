@@ -1,17 +1,17 @@
 # Building and running OpenIVM
 
-OpenIVM currently requires **DuckDB v2.0.0** and must be built from source.
-The build below produces both a DuckDB command-line
-program with OpenIVM built in and a loadable extension.
+The OpenIVM source build uses the pinned **DuckDB v2.0.0** source tree.
+It produces a DuckDB CLI with OpenIVM built in and a loadable extension for
+matching DuckDB v2.0.0 clients.
 
 You do not need to replace your existing DuckDB installation. Use the executable
 from this build for OpenIVM, and open an existing database with it as described below.
 
 ## 1. Install the build tools
 
-You need Git, CMake (>= 3.5), Make, Python 3, and a C++ compiler. Ninja is recommended.
-The commands below are for macOS and Linux; run shell commands in Terminal, and SQL
-in the DuckDB prompt after launching it.
+You need Git, CMake 3.14 or newer, Make, Python 3, and a compiler with C++17
+support. Ninja is recommended. Run shell commands in a terminal on macOS or Linux
+and run SQL at the DuckDB prompt.
 
 ### macOS (including Apple Silicon)
 
@@ -33,7 +33,7 @@ sudo apt-get install build-essential git cmake ninja-build python3
 ## 2. Clone the source and its dependencies
 
 ```bash
-git clone --recurse-submodules https://github.com/ila/openivm.git
+git clone --recurse-submodules https://github.com/openivm/openivm.git
 cd openivm
 ```
 

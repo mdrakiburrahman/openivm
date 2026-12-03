@@ -25,9 +25,16 @@ ALTER MATERIALIZED VIEW mv SET REFRESH EVERY '1 hour';
 ALTER MATERIALIZED VIEW mv SET REFRESH MANUAL;  -- clears refresh_interval
 ```
 
-Manual `PRAGMA refresh()` still works on views with `REFRESH EVERY` — the two mechanisms coexist.
+Manual `PRAGMA refresh('mv')` also works on scheduled views. For a local test, use
+`REFRESH EVERY '1 minute'` and `SET GLOBAL openivm_daemon_wake_seconds = 1`. The setting makes the
+daemon check once a second. The view becomes due on its one-minute schedule. Commit a source change,
+keep the database open, then use `PRAGMA refresh_status('mv')` to see when the refresh has run.
 
 ## How it works
+
+Scheduled refresh needs a live DuckDB process with the database open and OpenIVM loaded. The
+schedule is stored in the database, and the next process that opens it with OpenIVM can refresh
+pending changes. See [running scheduled refresh](../concurrency.md#scheduled-refresh-needs-a-running-process).
 
 Each database that loads OpenIVM gets its own refresh daemon, a background `std::thread` started at extension load and owned by that database. Several databases in one process each keep their own schedule. Closing a database stops its daemon; if a scheduling cycle is running at that moment, its refreshes finish first (as long as the process keeps running) and the daemon then closes the database. Nothing waits for a daemon at process exit: exiting during a cycle can crash the process, and the unfinished refresh's deltas stay pending for the next refresh. The daemon:
 
@@ -99,7 +106,8 @@ This adds two small UPDATE statements per refresh cycle (one before, one after t
 
 Automatic refresh uses the same database-wide mutation gate as manual `PRAGMA refresh()`:
 
-- **Reads during refresh**: native MVs are read consistently (the refresh commits in one transaction); DuckLake refreshes are not yet atomic for readers ([#88](https://github.com/ila/openivm/issues/88)). See [concurrency and operations](../concurrency.md).
+- **Reads during refresh** see the previous or the new committed result of each native or DuckLake view.
+  DuckLake control metadata can commit separately. See [concurrency and operations](../concurrency.md).
 - **Concurrent refreshes**: serialized by the mutation gate. The daemon and manual refreshes wait for the active mutation to finish.
 - **Tracked DML during refresh**: serialized by the same gate, preventing delta writes from racing with refresh bookkeeping.
 
@@ -107,7 +115,6 @@ Automatic refresh uses the same database-wide mutation gate as manual `PRAGMA re
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `openivm_adaptive_backoff` | BOOLEAN | `true` | Auto-increase refresh interval when refresh takes longer than the interval (daemon reads the global value) |
 | `openivm_disable_daemon` | BOOLEAN | `false` | Database-wide. Set at extension load, no daemon is started; set later, the daemon skips its cycles until it is cleared. Does not affect a daemon started by `PRAGMA refresh_start_daemon` |
 | `openivm_daemon_wake_seconds` | BIGINT | `30` | Database-wide; seconds between the daemon's checks for due views (1 to 86400). Takes effect immediately |
 | `openivm_profile_refresh` | BOOLEAN | `false` | Record per-step refresh timings in `openivm_refresh_profile` |

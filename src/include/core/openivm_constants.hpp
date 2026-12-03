@@ -5,7 +5,6 @@
 
 namespace duckdb {
 namespace openivm {
-constexpr const char *SOURCE_GENERATIONS_TABLE = "openivm_source_generations";
 static constexpr const char *SOURCE_DELTA_MAP_TABLE = "openivm_source_deltas";
 constexpr const char *RUNNING_INPUT_PREFIX = "openivm_running_";
 constexpr const char *ROWS_POSITION_PREFIX = "openivm_rows_position_";
@@ -32,7 +31,6 @@ constexpr const char *REFRESH_HOOKS_TABLE = "openivm_refresh_hooks";
 
 // View-matching system tables.
 constexpr const char *MV_DEPS_TABLE = "openivm_mv_dependencies";
-constexpr const char *CONSTRAINTS_CACHE_TABLE = "openivm_constraints_cache";
 constexpr const char *MATCH_LOG_TABLE = "openivm_match_log";
 
 // IVM metadata column names
@@ -85,15 +83,10 @@ constexpr const char *RIGHT_MATCH_COUNT_COL = "openivm_right_match_count";
 // Index suffix for GROUP BY unique index on MV data tables
 constexpr const char *INDEX_SUFFIX = "openivm_index";
 
-// Placeholders in the stored LEFT JOIN secondary-delta SQL, substituted at refresh time with a
-// subquery yielding (__k, __m) = (join key, signed multiplicity) for that side's pending changes.
-// They exist because the row source depends on the storage backend: a regular table reads
-// openivm_delta_<table> filtered by timestamp, while a DuckLake table has no delta table at all and
-// must read ducklake_table_insertions/deletions between two snapshot IDs -- and those IDs are only
-// known at refresh, whereas this SQL is generated once at CREATE.
-// Indexed because a chain of N tables has N-1 LEFT JOIN levels and EVERY level whose preserved side
-// is itself a join needs its own secondary delta. Handling only the outermost level left deeper
-// preserved-side counts undercounted for 4+ table chains.
+// Placeholders in the stored LEFT JOIN secondary-delta SQL, replaced at refresh by a subquery of (__k, __m) =
+// (join key, signed multiplicity) for that side's pending changes: a delta table filtered by timestamp, or for
+// DuckLake a snapshot range known only at refresh. Indexed per LEFT JOIN level, since every level whose
+// preserved side is a join needs its own secondary delta.
 constexpr const char *LJSEC_INNER_DELTA_PREFIX = "__OPENIVM_LJSEC_INNER_DELTA_";
 constexpr const char *LJSEC_PLACEHOLDER_SUFFIX = "__";
 // Quoted relation placeholder followed by the qualified source identity.

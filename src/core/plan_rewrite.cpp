@@ -135,12 +135,8 @@ static bool ExpressionUsesOnly(const Expression &expr, const unordered_set<Table
 	if (bindings.empty()) {
 		return allow_no_bindings;
 	}
-	for (auto &binding : bindings) {
-		if (!table_indexes.count(binding)) {
-			return false;
-		}
-	}
-	return true;
+	return std::all_of(bindings.begin(), bindings.end(),
+	                   [&](const TableIndex &binding) { return table_indexes.count(binding) > 0; });
 }
 
 struct SemiAntiKeyReplacement {
@@ -197,15 +193,11 @@ static bool IsDistinctCorrelationDomain(const LogicalOperator &op) {
 	return aggregate.expressions.empty() && !aggregate.groups.empty();
 }
 
-// DuckDB decorrelates simple equality EXISTS/NOT EXISTS into a SEMI/ANTI join
-// whose existence-probe side is:
-//   project(delim_key) over filter(source_key = delim_key)
-//     over cross(source, distinct(preserved_keys)).
-// That is correct but unnecessarily expands the RHS by the left key domain. When
-// the correlated predicates are equality/null-safe equality predicates, the probe
-// side only needs to expose the distinct matching source keys. Plain '='
-// additionally rejects NULL source keys to preserve SQL's UNKNOWN semantics
-// before the outer SEMI/ANTI join uses DuckDB's null-safe join condition.
+// DuckDB decorrelates equality EXISTS/NOT EXISTS into a SEMI/ANTI join probing
+// project(delim_key) over filter(source_key = delim_key) over cross(source, distinct(preserved_keys)),
+// which expands the RHS by the left key domain. With (null-safe) equality predicates the probe only
+// needs the distinct source keys; plain '=' also rejects NULL source keys, preserving UNKNOWN
+// semantics before the outer join's null-safe condition.
 static bool TryRewriteSemiAntiProbeKeyProjection(unique_ptr<LogicalOperator> &node) {
 	if (!node || node->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return false;
@@ -312,10 +304,7 @@ static bool TryRewriteSemiAntiProbeKeyProjection(unique_ptr<LogicalOperator> &no
 		return false;
 	}
 	auto &filter = old_projection.children[0]->Cast<LogicalFilter>();
-	if (!filter.children[0] || filter.children[0]->children.size() != 2) {
-		return false;
-	}
-	if (!filter.projection_map.empty()) {
+	if (!filter.children[0] || filter.children[0]->children.size() != 2 || !filter.projection_map.empty()) {
 		return false;
 	}
 	auto &inner = *filter.children[0];
@@ -404,21 +393,17 @@ static bool MarkJoinCanBecomeSemiAnti(LogicalOperator &op) {
 	    !join.convert_mark_to_semi) {
 		return false;
 	}
-	for (auto &condition : join.conditions) {
-		// Correlated EXISTS/NOT EXISTS MARK joins use null-safe delimiter comparisons.
-		// That guarantees the mark is TRUE/FALSE, not NULL, so filtering on mark is
-		// equivalent to SEMI/ANTI. Other MARK joins are left untouched.
-		if (condition.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-			return false;
-		}
-	}
-	return true;
+	// Correlated EXISTS/NOT EXISTS MARK joins use null-safe delimiter comparisons.
+	// That guarantees the mark is TRUE/FALSE, not NULL, so filtering on mark is
+	// equivalent to SEMI/ANTI. Other MARK joins are left untouched.
+	return std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &condition) {
+		return condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	});
 }
 
 static void CollectConvertibleMarkIndexes(LogicalOperator &op, unordered_set<TableIndex> &mark_indexes) {
 	if (MarkJoinCanBecomeSemiAnti(op)) {
-		auto &join = op.Cast<LogicalComparisonJoin>();
-		mark_indexes.insert(join.mark_index);
+		mark_indexes.insert(op.Cast<LogicalComparisonJoin>().mark_index);
 	}
 	for (auto &child : op.children) {
 		if (child) {
@@ -428,12 +413,9 @@ static void CollectConvertibleMarkIndexes(LogicalOperator &op, unordered_set<Tab
 }
 
 static bool IsConvertibleMarkPredicate(const Expression &expr, const unordered_set<TableIndex> &mark_indexes) {
-	for (auto &mark_index : mark_indexes) {
-		if (IsMarkColumnRef(expr, mark_index) || IsNotMarkColumnRef(expr, mark_index)) {
-			return true;
-		}
-	}
-	return false;
+	return std::any_of(mark_indexes.begin(), mark_indexes.end(), [&](const TableIndex &mark_index) {
+		return IsMarkColumnRef(expr, mark_index) || IsNotMarkColumnRef(expr, mark_index);
+	});
 }
 
 static bool TryRewriteMarkFilter(unique_ptr<LogicalOperator> &node);
@@ -546,38 +528,19 @@ static bool TryRewriteMarkFilter(unique_ptr<LogicalOperator> &node) {
 	return true;
 }
 
-/// Inline every `LOGICAL_CTE_REF` in the plan with a fresh deep copy of its CTE
-/// definition, then collapse `LOGICAL_MATERIALIZED_CTE` wrapper nodes. This
-/// makes IVM see N independent leaves for an N-way self-join through a CTE,
-/// instead of one materialized intermediate referenced N times — without it,
-/// join delta compilation's inclusion-exclusion can't generate the cross-terms
-/// (Δt ⋈ t_now and t_now ⋈ Δt) needed to produce new pairs from a single
-/// base-table delta.
+/// Inline every LOGICAL_CTE_REF with a fresh deep copy of its CTE definition, then collapse the
+/// LOGICAL_MATERIALIZED_CTE wrappers. An N-way self-join through a CTE then has N independent leaves, so join
+/// inclusion-exclusion can generate the cross-terms (Δt ⋈ t_now, t_now ⋈ Δt) a single base-table delta needs.
 ///
-/// Inlining strategy: for each CTE_REF, deep-copy the definition subtree and
-/// renumber its bindings to fresh table indices via
-/// `renumber_and_rebind_subtree`. Wrap the renumbered subtree in a passthrough
-/// projection at the CTE_REF's original `table_index` so parent operators' BCRs
-/// (which point to
-/// `(ref.table_index, i)`) keep resolving correctly with no upstream rebinding.
-///
-/// We process MATERIALIZED_CTE nodes bottom-up: at each one, fully inline the
-/// definition into the consumer (children[1]), then replace the
-/// MATERIALIZED_CTE node with the modified consumer. Bottom-up traversal
-/// ensures that nested CTEs inside the definition or consumer are resolved
-/// before this CTE is, so no captured pointer ever dangles.
-///
-/// CTEInlining (already invoked in `parser.cpp`) usually handles this for
-/// single-reference and small CTEs, but multi-reference CTEs that don't get
-/// inlined by the optimizer end up here. Recursive CTEs are not supported and
-/// are left untouched (caller catches the unsupported-operator error
-/// downstream).
+/// Each copy is renumbered (`renumber_and_rebind_subtree`) and wrapped in a passthrough projection at the
+/// CTE_REF's original table_index, so parent BCRs `(ref.table_index, i)` keep resolving without rebinding.
+/// MATERIALIZED_CTE nodes are processed bottom-up, so nested CTEs in the definition or consumer are resolved
+/// first and no captured pointer dangles. CTEInlining in parser.cpp handles single-reference and small CTEs;
+/// multi-reference ones it keeps end up here. Recursive CTEs are left untouched (rejected downstream).
 void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
 	if (!plan) {
 		return;
 	}
-	// Process this node's children first (bottom-up). Each child may itself be
-	// a MATERIALIZED_CTE — handle each independently.
 	for (auto &c : plan->children) {
 		InlineMaterializedCteRefs(context, binder, c);
 	}
@@ -586,10 +549,7 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 	}
 	auto &cte = plan->Cast<LogicalMaterializedCTE>();
 	auto cte_index = cte.table_index;
-	// Definition is now fully inlined (recursion above ran on cte.children[0] too).
-	// Walk the consumer (cte.children[1]) and replace every CTE_REF with this
-	// cte_index with a fresh deep-copied + renumbered + passthrough-projected copy
-	// of the definition.
+	// The definition is already inlined; replace each of the consumer's refs to it with a renumbered copy.
 	std::function<void(unique_ptr<LogicalOperator> &)> visit = [&](unique_ptr<LogicalOperator> &node) {
 		if (!node) {
 			return;
@@ -601,11 +561,8 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 			}
 			auto deep_copy = plan->children[0]->Copy(context);
 			auto renumbered = renumber_and_rebind_subtree(std::move(deep_copy), binder);
-			// `types` only gets populated by ResolveOperatorTypes — call it once on the
-			// renumbered subtree before reading types for the wrapper projection.
+			// Populate `types` before reading them for the passthrough wrapper.
 			renumbered.op->ResolveOperatorTypes();
-			// Wrap in a passthrough projection at ref.table_index so parent BCRs
-			// (ref.table_index, i) keep resolving with no upstream rebind.
 			auto subtree_bindings = renumbered.op->GetColumnBindings();
 			auto subtree_types = renumbered.op->types;
 			vector<unique_ptr<Expression>> proj_exprs;
@@ -620,8 +577,7 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 			auto wrapper = make_uniq<LogicalProjection>(ref.table_index, std::move(proj_exprs));
 			wrapper->children.push_back(std::move(renumbered.op));
 			wrapper->ResolveOperatorTypes();
-			OPENIVM_DEBUG_PRINT("[PlanRewrite] Inlined CTE_REF cte_index=%lu "
-			                    "(table_index=%lu, %zu cols)\n",
+			OPENIVM_DEBUG_PRINT("[PlanRewrite] Inlined CTE_REF cte_index=%lu (table_index=%lu, %zu cols)\n",
 			                    (unsigned long)ref.cte_index.index, (unsigned long)ref.table_index.index, (size_t)cols);
 			node = std::move(wrapper);
 			return;
@@ -640,23 +596,15 @@ void InlineMaterializedCteRefs(ClientContext &context, Binder &binder, unique_pt
 // ===========================================================================
 // Constant scalar-subquery folding
 //
-// An uncorrelated scalar subquery in a projection (e.g. `(SELECT k FROM params)`
-// where `params` is a one-row constants CTE) plans, in the unoptimized logical
-// plan OpenIVM classifies, as a CROSS_PRODUCT whose subquery side is a single-row
-// guard: PROJECTION(CASE WHEN count>1 THEN error() ELSE value END) over an
-// ungrouped AGGREGATE(first(arg), count_star()) over a constant subtree. The
-// ungrouped `first()` aggregate is unsupported by the incremental checker, so the
-// whole view degrades to FULL_REFRESH. When the subquery resolves to a constant,
-// folding it to a literal is value-preserving and lets the view incrementalize.
-//
-// Hard restriction: only fold provably-constant single-row subtrees (PROJECTION /
-// ungrouped AGGREGATE(first|count_star) / DUMMY_SCAN, all expressions foldable and
-// non-volatile). A subquery that scans base tables changes with deltas and must
-// never be folded.
+// An uncorrelated scalar subquery over a one-row constant (e.g. `(SELECT k FROM params)`) plans as a
+// CROSS_PRODUCT whose subquery side is a single-row guard: PROJECTION(CASE WHEN count>1 THEN error() ELSE value
+// END) over an ungrouped AGGREGATE(first(arg), count_star()) over a constant subtree. The checker rejects the
+// ungrouped first(), degrading the view to FULL_REFRESH; folding the constant to a literal is value-preserving.
+// Only provably-constant single-row subtrees (PROJECTION / ungrouped AGGREGATE(first|count_star) / DUMMY_SCAN,
+// all expressions foldable and non-volatile) are folded: a subquery that scans base tables changes with deltas.
 // ===========================================================================
 
-// Replace every BoundColumnRef matching `target` in `expr` with a constant whose
-// foldable child references (those in `consts`) have been substituted first.
+// Replace each column ref found in `consts` with its constant value.
 static void SubstituteConstants(unique_ptr<Expression> &expr, const column_binding_map_t<Value> &consts) {
 	if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 		auto &bcr = expr->Cast<BoundColumnRefExpression>();
@@ -840,8 +788,7 @@ static bool FoldConstantScalarSubqueriesOnce(ClientContext &context, unique_ptr<
 		for (auto &b : bindings) {
 			auto value = values.find(b);
 			D_ASSERT(value != values.end());
-			OPENIVM_DEBUG_PRINT("[PlanRewrite] Folded constant scalar subquery "
-			                    "binding (%lu.%lu) = %s\n",
+			OPENIVM_DEBUG_PRINT("[PlanRewrite] Folded constant scalar subquery binding (%lu.%lu) = %s\n",
 			                    (unsigned long)b.table_index.index, (unsigned long)b.column_index.GetIndex(),
 			                    value->second.ToString().c_str());
 		}
@@ -855,9 +802,8 @@ void FoldConstantScalarSubqueries(ClientContext &context, unique_ptr<LogicalOper
 	if (!plan) {
 		return;
 	}
-	// Map cte_index -> definition subtree so scalar subqueries that bottom out in a
-	// CTE_REF (the full CREATE plan keeps multi-referenced CTEs materialized) can still
-	// be resolved to a constant.
+	// Map cte_index -> definition so scalar subqueries ending in a CTE_REF (the full CREATE plan keeps
+	// multi-referenced CTEs materialized) can still be resolved to a constant.
 	unordered_map<TableIndex, LogicalOperator *> cte_defs;
 	std::function<void(LogicalOperator &)> collect = [&](LogicalOperator &n) {
 		if (n.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && n.children.size() == 2) {
@@ -1053,20 +999,9 @@ bool RemoveDistinctOnWinnerFilters(unique_ptr<LogicalOperator> &plan) {
 	return true;
 }
 
-/// Inject a hidden COUNT(*) (alias `openivm_count_star`) into AGGREGATE_GROUP
-/// aggregates that don't already have a reliable total-row-count aggregate.
-///
-/// Why: the post-MERGE cleanup in CompileAggregateGroups needs a per-group
-/// cardinality column to delete rows whose group has dropped to zero tuples.
-/// Views with only SUM/MIN/MAX have no such column; views with only FILTERED
-/// counts (COUNT(*) FILTER (WHERE p) → COUNT(CASE WHEN p THEN 1 END)) also
-/// lack a reliable indicator — filtered counts reach 0 when no rows match the
-/// predicate, even though the group still exists. We can't use SUM=0 either
-/// (CASE expressions can legitimately yield 0).
-///
-/// The column is prefixed `openivm_` so `column_hider` auto-excludes it from
-/// the user-facing VIEW; `CompileAggregateGroups` already recognizes it
-/// via openivm::COUNT_STAR_COL.
+/// Inject a hidden COUNT(*) (`openivm_count_star`, hidden by column_hider) into AGGREGATE_GROUP
+/// aggregates without a reliable group-size count. CompileAggregateGroups' cleanup needs one to delete
+/// emptied groups: SUM/MIN/MAX give none, and filtered counts or SUMs can be 0 for a live group.
 static void InjectGroupCountStar(unique_ptr<LogicalOperator> &plan) {
 	// Only inject into the aggregate on the top-level output path. ORDER BY/LIMIT/TOP_N
 	// preserve the projection schema; inner aggregates under joins or set operations
@@ -1084,13 +1019,8 @@ static void InjectGroupCountStar(unique_ptr<LogicalOperator> &plan) {
 	if (agg.groups.empty()) {
 		return;
 	}
-	// Skip if a reliable group-size count is already present:
-	//   - A true COUNT(*): function name "count_star", no children, no filter.
-	//     COUNT(col) / COUNT(CASE WHEN p THEN x END) have function name "count"
-	//     (with children) and are unreliable: they return 0 when no rows match
-	//     the condition even though the group is non-empty. Do NOT skip for those.
-	//   - openivm_count_star or openivm_distinct_count already injected by an earlier
-	//     pass (e.g. DISTINCT rewrite).
+	// Skip when a reliable group-size count exists: an unfiltered count_star (COUNT(col) can be 0 for a
+	// live group), or an openivm_count_star/openivm_distinct_count injected by an earlier pass.
 	bool has_argminmax = false;
 	for (auto &expr : agg.expressions) {
 		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
@@ -1183,19 +1113,10 @@ void InjectDerivedAggregateInputs(unique_ptr<LogicalOperator> &plan) {
 	}
 }
 
-/// Propagate hidden aggregate columns (openivm_sum_*, openivm_count_*, …) added
-/// by DecomposeAvgStddev up through any chain of pass-through PROJECTIONs that
-/// sits between the decomposed projection and the plan root.
-///
-/// Why: CTE inlining + projection stacking can leave a plan like
-///   PROJECTION (user SELECT: ROUND(avg_bal, 2), cnt, …)   <- top
-///     PROJECTION (pass-through BCRs)                       <- middle
-///       PROJECTION (CTE body, holds openivm_sum_* from decomp) <- inner
-///         AGGREGATE
-/// Without propagation, middle and top strip the hidden columns, so the MV
-/// data table stores only the final AVG and the MERGE computes `v.avg + d.avg`
-/// — wrong for non-summable aggregates. Propagation lets CompileAggregateGroups
-/// see the hidden SUM/COUNT columns and maintain them separately.
+/// Propagate hidden aggregate columns (openivm_sum_*, openivm_count_*, …) added by DecomposeAvgStddev
+/// through the projections between the decomposed projection and the root. CTE inlining can stack
+/// projections (e.g. ROUND(avg_bal, 2) over pass-through refs over the CTE body); without this they strip
+/// the hidden columns and the MERGE would compute the non-summable `v.avg + d.avg`.
 static void PropagateHiddenAggregateColumns(unique_ptr<LogicalOperator> &plan) {
 	for (auto &child : plan->children) {
 		PropagateHiddenAggregateColumns(child);
@@ -1954,16 +1875,21 @@ static const Expression *ResolveDerivedOutputPassThrough(const Expression &expr,
 void InjectGroupSignCounts(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
 	auto spine = FindAggregateOutputSpine(plan.get());
 	auto *aggregate = SpineAggregate(spine);
-	if (!aggregate || spine.projections.empty()) {
+	// A rewritten DISTINCT publishes its aggregate directly: output i is group i.
+	const bool direct = aggregate && spine.projections.empty() && spine.bottom == aggregate;
+	if (!aggregate || (spine.projections.empty() && !direct)) {
 		return;
 	}
 	auto projections = spine.ProjectionMap();
 	Optimizer optimizer(binder, context);
-	auto &output = *spine.projections.front();
-	const auto output_count = output.expressions.size();
+	const auto output_count = direct ? aggregate->groups.size() : spine.projections.front()->expressions.size();
 	idx_t injected = 0;
 	for (idx_t index = 0; index < output_count; index++) {
-		auto expression = ResolveDerivedOutputPassThrough(*output.expressions[index], projections);
+		BoundColumnRefExpression group_ref(LogicalType::SQLNULL,
+		                                   ColumnBinding(aggregate->group_index, ProjectionIndex(index)));
+		auto expression =
+		    direct ? &group_ref
+		           : ResolveDerivedOutputPassThrough(*spine.projections.front()->expressions[index], projections);
 		if (!expression || expression->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 			continue;
 		}
@@ -2205,21 +2131,13 @@ static void CollectFilterBindings(Expression &expr, std::set<pair<TableIndex, Pr
 }
 
 string StripHavingFilter(ClientContext &context, unique_ptr<LogicalOperator> &plan, vector<string> &output_names) {
-	// Find PROJECTION → FILTER → AGGREGATE pattern. Only descend through transparent
-	// operators (PROJECTION, FILTER, ORDER, LIMIT, DISTINCT) and — for MATERIALIZED_CTE —
-	// the outer query (children[1]) only. Stripping a FILTER that's nested inside a
-	// MATERIALIZED_CTE body, a UNION branch, or below a JOIN would extract a predicate
-	// whose bindings and output_names don't line up with the view's top-level columns
-	// (e.g. the CTE's internal SUM output would be aliased to the outer's I_NAME column,
-	// producing a view WHERE clause like `(I_NAME > 100)` on a VARCHAR).
+	// Find PROJECTION → FILTER → AGGREGATE along the output spine. A FILTER inside a CTE body, a
+	// UNION branch or below a JOIN has bindings that do not line up with the view's columns (e.g. a
+	// CTE's SUM aliased to the outer I_NAME, giving `(I_NAME > 100)` on a VARCHAR).
 	auto spine = FindOutputSpine(plan.get(), [](const LogicalOperator &op) {
-		// Only descend through transparent operators. Stop at JOIN, UNION, GET, AGGREGATE, etc.
-		// AGGREGATE is intentionally excluded: HAVING is always a FILTER *above* its AGGREGATE,
-		// never inside it. Descending into AGGREGATE children would find a nested HAVING from
-		// an inner subquery or a DISTINCT-rewrite-introduced outer AGGREGATE, and erroneously
-		// expose openivm_having_N columns that are invisible in the outer output.
-		// Materialized CTE: only descend into the outer query (children[1]); a FILTER
-		// in the CTE body is the CTE's own HAVING and must stay where it is.
+		// Stop at JOIN, UNION, GET and AGGREGATE: HAVING sits above its AGGREGATE, so one below
+		// would be a nested HAVING whose openivm_having_N columns the outer output never shows.
+		// A MATERIALIZED_CTE descends only into its outer query (children[1]).
 		if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 			return op.children.empty() || op.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
 		}
@@ -2294,15 +2212,9 @@ string StripHavingFilter(ClientContext &context, unique_ptr<LogicalOperator> &pl
 		}
 		if (added_hidden_having_column) {
 			proj_ptr->ResolveOperatorTypes();
-			// proj_ptr (the projection directly above the FILTER) is not necessarily the
-			// view's output projection: e.g. `rollup AS (... GROUP BY ... HAVING ...)
-			// SELECT ..., COALESCE(agg, 0) ... FROM rollup` plans as an outer projection
-			// on top of the HAVING aggregate. Propagate the new hidden columns up through
-			// every projection between proj_ptr and the root so they reach the data table
-			// the user view's HAVING WHERE clause reads from. Transparent operators
-			// (ORDER/LIMIT/DISTINCT/FILTER) pass column bindings through unchanged, so only
-			// projections need extending.
-			// proj_chain.back() == proj_ptr carries the freshly added hidden columns.
+			// proj_ptr need not be the output projection (e.g. `rollup AS (... HAVING ...) SELECT
+			// COALESCE(agg, 0) FROM rollup`), so extend every projection up to the root; the other
+			// transparent operators pass bindings through. proj_chain.back() == proj_ptr.
 			vector<LogicalProjection *> upper_chain(proj_chain.begin(), proj_chain.end() - 1);
 			for (idx_t i = hidden_start_idx; i < proj_ptr->expressions.size(); i++) {
 				auto &hidden = *proj_ptr->expressions[i];

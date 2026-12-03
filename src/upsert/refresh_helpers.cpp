@@ -62,10 +62,9 @@ string ResolveDeltaMetadataKey(RefreshMetadata &metadata, const string &view_nam
 		for (auto &dt : delta_table_names) {
 			auto loc = metadata.GetSourceLocation(view_name, dt);
 			auto parts = ParseLineageSourceName(table_name, BaseTableNameFromDeltaKey(loc.table_name));
-			bool matches = false;
-			for (const auto &candidate : candidates) {
-				matches = matches || StringUtil::CIEquals(loc.table_name, candidate);
-			}
+			bool matches = std::any_of(candidates.begin(), candidates.end(), [&](const string &candidate) {
+				return StringUtil::CIEquals(loc.table_name, candidate);
+			});
 			if (matches == by_public_name) {
 				continue;
 			}
@@ -122,9 +121,21 @@ struct FojJoinInfo {
 	string left_table, left_col, right_table, right_col;
 	string dt_left_name, dt_right_name; // delta table names
 
-	static vector<FojJoinInfo> ParseAll(RefreshMetadata &metadata, const string &view_name,
-	                                    const vector<string> &delta_table_names) {
-		vector<FojJoinInfo> joins;
+	// The first complete FULL OUTER JOIN edge, with its sources resolved to their delta metadata.
+	static FojJoinInfo Parse(RefreshMetadata &metadata, const string &view_name,
+	                         const vector<string> &delta_table_names) {
+		auto resolve_source = [&](string &table, string &delta_name) {
+			if (table.empty()) {
+				return;
+			}
+			auto key = ResolveDeltaMetadataKey(metadata, view_name, table, delta_table_names);
+			if (std::find(delta_table_names.begin(), delta_table_names.end(), key) != delta_table_names.end()) {
+				auto loc = metadata.GetSourceLocation(view_name, key);
+				table =
+				    SqlUtils::FullName(loc.catalog_name, loc.schema_name, BaseTableNameFromDeltaKey(loc.table_name));
+				delta_name = key;
+			}
+		};
 		auto raw = metadata.GetFullOuterJoinCols(view_name);
 		for (const auto &object : MetadataJson::ExtractJsonObjectsFromArray(raw, "edges")) {
 			FojJoinInfo info;
@@ -132,36 +143,18 @@ struct FojJoinInfo {
 			    MetadataJson::ExtractJsonString(object, "left_column", info.left_col) &&
 			    MetadataJson::ExtractJsonString(object, "right_table", info.right_table) &&
 			    MetadataJson::ExtractJsonString(object, "right_column", info.right_col)) {
-				joins.push_back(std::move(info));
+				resolve_source(info.left_table, info.dt_left_name);
+				resolve_source(info.right_table, info.dt_right_name);
+				return info;
 			}
 		}
-		auto resolve_source = [&](string &table, string &delta_name) {
-			if (table.empty()) {
-				return;
-			}
-			auto key = ResolveDeltaMetadataKey(metadata, view_name, table, delta_table_names);
-			for (auto &dt_name : delta_table_names) {
-				if (dt_name != key) {
-					continue;
-				}
-				auto loc = metadata.GetSourceLocation(view_name, dt_name);
-				table =
-				    SqlUtils::FullName(loc.catalog_name, loc.schema_name, BaseTableNameFromDeltaKey(loc.table_name));
-				delta_name = dt_name;
-				return;
-			}
-		};
-		for (auto &info : joins) {
-			resolve_source(info.left_table, info.dt_left_name);
-			resolve_source(info.right_table, info.dt_right_name);
-		}
-		return joins;
+		return FojJoinInfo();
 	}
 
-	static FojJoinInfo Parse(RefreshMetadata &metadata, const string &view_name,
-	                         const vector<string> &delta_table_names) {
-		auto joins = ParseAll(metadata, view_name, delta_table_names);
-		return joins.empty() ? FojJoinInfo() : std::move(joins.front());
+	// A DuckLake change feed already covers exactly the refreshed snapshot range.
+	string DeltaWhere(RefreshMetadata &metadata, const string &view_name, const string &delta_name,
+	                  const string &delta_where) const {
+		return !delta_name.empty() && metadata.IsDuckLakeTable(view_name, delta_name) ? "" : delta_where;
 	}
 };
 
@@ -185,25 +178,23 @@ string BaseTableNameFromDeltaKey(const string &delta_key) {
 
 string BuildDuckLakeSignedDeltaRelation(const DuckLakeSourceLocation &loc, int64_t last_snapshot_id,
                                         int64_t current_snapshot_id) {
-	constexpr const char *DUCKLAKE_SYNTHETIC_DELTA_TS = "1970-01-02 00:00:00";
-	string delta_columns = ", 1::INTEGER AS " + string(openivm::MULTIPLICITY_COL) + ", TIMESTAMP '" +
-	                       DUCKLAKE_SYNTHETIC_DELTA_TS + "' AS " + string(openivm::TIMESTAMP_COL);
+	auto signed_rows = [](const string &weight, const string &relation) {
+		return "SELECT *, " + weight + "::INTEGER AS " + string(openivm::MULTIPLICITY_COL) +
+		       ", TIMESTAMP '1970-01-02 00:00:00' AS " + string(openivm::TIMESTAMP_COL) + " FROM " + relation;
+	};
 	if (last_snapshot_id == current_snapshot_id) {
 		// The next snapshot does not exist yet. Retain the source's column types
 		// without binding a change scan with an invalid snapshot range.
-		return "(SELECT *" + delta_columns + " FROM " +
-		       SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name) + " WHERE false)";
+		return "(" + signed_rows("1", SqlUtils::FullName(loc.catalog_name, loc.schema_name, loc.table_name)) +
+		       " WHERE false)";
 	}
 	// Change scans include the lower bound; the stored snapshot was already consumed.
-	auto start_snapshot_id = last_snapshot_id + 1;
-	string insertions = "SELECT *" + delta_columns + " FROM " +
-	                    SqlUtils::DuckLakeTableFunction("ducklake_table_insertions", loc.catalog_name, loc.schema_name,
-	                                                    loc.table_name, start_snapshot_id, current_snapshot_id);
-	string deletions = "SELECT *, -1::INTEGER AS " + string(openivm::MULTIPLICITY_COL) + ", TIMESTAMP '" +
-	                   DUCKLAKE_SYNTHETIC_DELTA_TS + "' AS " + string(openivm::TIMESTAMP_COL) + " FROM " +
-	                   SqlUtils::DuckLakeTableFunction("ducklake_table_deletions", loc.catalog_name, loc.schema_name,
-	                                                   loc.table_name, start_snapshot_id, current_snapshot_id);
-	return "(" + insertions + "\nUNION ALL\n" + deletions + ")";
+	auto changes = [&](const char *function) {
+		return SqlUtils::DuckLakeTableFunction(function, loc.catalog_name, loc.schema_name, loc.table_name,
+		                                       last_snapshot_id + 1, current_snapshot_id);
+	};
+	return "(" + signed_rows("1", changes("ducklake_table_insertions")) + "\nUNION ALL\n" +
+	       signed_rows("-1", changes("ducklake_table_deletions")) + ")";
 }
 
 RefreshMetadata::DeltaChangeStats GetDuckLakeDeltaChangeStats(RefreshMetadata &metadata,
@@ -231,19 +222,24 @@ static string ResolveFullOuterDeltaSource(RefreshMetadata &metadata, const strin
 	    current_snapshot);
 }
 
-string BuildStandardDeltaRowsSQL(const string &delta_table_sql, const string &last_update,
-                                 const string &extra_predicate) {
-	string predicate;
-	if (!last_update.empty()) {
-		predicate = string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP";
-	}
+static string BuildGuardedDeltaWhere(const string &delta_ts_filter, const string &extra_predicate) {
+	string predicate = delta_ts_filter;
 	if (!extra_predicate.empty()) {
 		if (!predicate.empty()) {
 			predicate += " AND ";
 		}
 		predicate += extra_predicate;
 	}
-	string where_clause = predicate.empty() ? "" : " WHERE " + predicate;
+	return predicate.empty() ? "" : " WHERE " + predicate;
+}
+
+string BuildStandardDeltaRowsSQL(const string &delta_table_sql, const string &last_update,
+                                 const string &extra_predicate) {
+	string predicate;
+	if (!last_update.empty()) {
+		predicate = string(openivm::TIMESTAMP_COL) + " >= '" + SqlUtils::EscapeValue(last_update) + "'::TIMESTAMP";
+	}
+	string where_clause = BuildGuardedDeltaWhere(predicate, extra_predicate);
 	return "(SELECT * EXCLUDE (" + string(openivm::MULTIPLICITY_COL) + ", " + string(openivm::TIMESTAMP_COL) +
 	       ") FROM " + delta_table_sql + where_clause + ")";
 }
@@ -295,15 +291,12 @@ static string BuildFullOuterAffectedGroupsSubquery(RefreshMetadata &metadata, co
                                                    const string &delta_ts_filter, const string &catalog_prefix) {
 	auto foj = FojJoinInfo::Parse(metadata, view_name, delta_table_names);
 	string delta_where = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
-	bool dt_left_is_ducklake = !foj.dt_left_name.empty() && metadata.IsDuckLakeTable(view_name, foj.dt_left_name);
-	bool dt_right_is_ducklake = !foj.dt_right_name.empty() && metadata.IsDuckLakeTable(view_name, foj.dt_right_name);
-	string delta_where_left = dt_left_is_ducklake ? "" : delta_where;
-	string delta_where_right = dt_right_is_ducklake ? "" : delta_where;
+	string delta_where_left = foj.DeltaWhere(metadata, view_name, foj.dt_left_name, delta_where);
+	string delta_where_right = foj.DeltaWhere(metadata, view_name, foj.dt_right_name, delta_where);
 
 	string keys_tuple = SqlUtils::JoinQuotedColumns(group_cols);
-	string affected;
 	string qdv = catalog_prefix + SqlUtils::QuoteIdentifier(SqlUtils::DeltaName(view_name));
-	affected = "SELECT DISTINCT " + keys_tuple + " FROM " + qdv + delta_where;
+	string affected = "SELECT DISTINCT " + keys_tuple + " FROM " + qdv + delta_where;
 
 	auto key_group_col = FindFullOuterJoinKeyGroupColumn(group_cols, foj);
 	if (!key_group_col.empty()) {
@@ -355,13 +348,12 @@ string BuildFullOuterAffectedGroupRefresh(RefreshMetadata &metadata, const strin
 	string affected = BuildFullOuterAffectedGroupsSubquery(metadata, view_name, delta_table_names, group_cols,
 	                                                       view_query_sql, delta_ts_filter, catalog_prefix);
 	string null_check = SqlUtils::BuildAllNullPredicate(group_cols);
-	string ncmp_del = SqlUtils::BuildNullSafeKeyPredicate(group_cols, "_a.", data_table + ".");
-	string ncmp_ins = SqlUtils::BuildNullSafeKeyPredicate(group_cols, "_a.", recompute_alias + ".");
-	string where_delete =
-	    "EXISTS (SELECT 1 FROM (" + affected + "\n) _a WHERE " + ncmp_del + ") OR (" + null_check + ")";
-	string where_insert =
-	    "EXISTS (SELECT 1 FROM (" + affected + "\n) _a WHERE " + ncmp_ins + ") OR (" + null_check + ")";
-	return BuildDeleteInsertRefreshSQL(data_table, view_query_sql, recompute_alias, where_delete, where_insert);
+	auto affected_where = [&](const string &target) {
+		return "EXISTS (SELECT 1 FROM (" + affected + "\n) _a WHERE " +
+		       SqlUtils::BuildNullSafeKeyPredicate(group_cols, "_a.", target + ".") + ") OR (" + null_check + ")";
+	};
+	return BuildDeleteInsertRefreshSQL(data_table, view_query_sql, recompute_alias, affected_where(data_table),
+	                                   affected_where(recompute_alias));
 }
 
 string BuildDeltaTimestampFilter(Connection &con, const string &view_name, bool has_ts_col) {
@@ -526,14 +518,9 @@ string BuildAffectedKeyRefreshSQL(const string &data_table, const string &view_q
 		             : "CREATE TEMP TABLE " + affected_temp_table + " AS\n" + affected_subquery + ";\n\n";
 	}
 	if (!upsert_keys.empty() && !recompute_temp_table.empty()) {
-		// Upsert form, for data tables carrying a UNIQUE index. Materialize the recomputed rows for
-		// the affected groups ONCE (the recompute is the expensive part), then:
-		//   1. delete only the affected groups that no longer produce a row (a group can disappear
-		//      entirely, e.g. when every preserved-side row for it is deleted), and
-		//   2. upsert the survivors.
-		// The two key sets are disjoint for non-NULL keys, so those are not deleted and re-inserted
-		// in the same transaction. NULL-containing keys do not conflict in the UNIQUE index and must
-		// be removed explicitly before the upsert to avoid duplicate groups.
+		// Upsert form for indexed data tables: materialize the affected groups' recomputed rows once, delete
+		// the groups that no longer produce a row, then upsert the survivors, so no non-NULL key is deleted and
+		// re-inserted in one transaction. NULL-containing keys never conflict and are removed explicitly first.
 		string keep_match = SqlUtils::BuildNullSafeKeyPredicate(upsert_keys, "openivm_keep.", target_alias + ".");
 		string nullable_key = SqlUtils::BuildAnyNullPredicate(upsert_keys, target_alias + ".");
 		result += BuildRefreshStageSQL(
@@ -673,21 +660,14 @@ bool TryBuildDuckLakeProjectionKeyRefresh(RefreshMetadata &metadata, Connection 
 
 	vector<string> arms;
 	for (auto &arm : lineage.arms) {
-		if (arm.steps.empty()) {
-			string direct = BuildProjectionLineageArmSQL(arm, specs, lineage.output_col, true);
-			if (direct.empty()) {
-				return false;
-			}
-			arms.push_back(std::move(direct));
-			continue;
+		// A lookup arm also reads the keys its lookups mapped to at the old snapshot.
+		arms.push_back(BuildProjectionLineageArmSQL(arm, specs, lineage.output_col, true));
+		if (!arm.steps.empty()) {
+			arms.push_back(BuildProjectionLineageArmSQL(arm, specs, lineage.output_col, false));
 		}
-		string current = BuildProjectionLineageArmSQL(arm, specs, lineage.output_col, true);
-		string old = BuildProjectionLineageArmSQL(arm, specs, lineage.output_col, false);
-		if (current.empty() || old.empty()) {
-			return false;
-		}
-		arms.push_back(std::move(current));
-		arms.push_back(std::move(old));
+	}
+	if (std::any_of(arms.begin(), arms.end(), [](const string &arm) { return arm.empty(); })) {
+		return false;
 	}
 	if (arms.empty()) {
 		return false;
@@ -744,15 +724,9 @@ bool IsEmptyDeltaPlan(LogicalOperator *op) {
 	case LogicalOperatorType::LOGICAL_DISTINCT:
 		return op->children.size() == 1 && IsEmptyDeltaPlan(op->children[0].get());
 	case LogicalOperatorType::LOGICAL_UNION:
-		if (op->children.empty()) {
-			return false;
-		}
-		for (auto &child : op->children) {
-			if (!IsEmptyDeltaPlan(child.get())) {
-				return false;
-			}
-		}
-		return true;
+		return !op->children.empty() &&
+		       std::all_of(op->children.begin(), op->children.end(),
+		                   [](const unique_ptr<LogicalOperator> &child) { return IsEmptyDeltaPlan(child.get()); });
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 		auto &agg = op->Cast<LogicalAggregate>();
 		return !agg.groups.empty() && op->children.size() == 1 && IsEmptyDeltaPlan(op->children[0].get());
@@ -839,7 +813,6 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
 	string group_by = identity.KeyList(column_names, types);
 
 	string where_clause = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
-	string delete_filter = delta_ts_filter.empty() ? "" : " WHERE " + delta_ts_filter;
 	string temp_name = string(openivm::TEMP_TABLE_PREFIX) + "compact_" + view_name;
 	string qtemp = SqlUtils::QuoteIdentifier(temp_name);
 	string qmul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
@@ -847,7 +820,7 @@ string BuildCompactDeltaViewSQL(const string &view_name, const string &delta_vie
 	string sql;
 	sql += "CREATE TEMP TABLE " + qtemp + " AS SELECT " + data_select + ", SUM(" + qmul + ")::INTEGER AS " + qmul +
 	       " FROM " + delta_view_name + where_clause + " GROUP BY " + group_by + " HAVING SUM(" + qmul + ") <> 0;\n";
-	sql += "DELETE FROM " + delta_view_name + delete_filter + ";\n";
+	sql += "DELETE FROM " + delta_view_name + where_clause + ";\n";
 	sql += "INSERT INTO " + delta_view_name + " (" + col_list + ") SELECT " + col_list + " FROM " + qtemp + ";\n";
 	sql += "DROP TABLE " + qtemp + ";\n";
 	return sql;
@@ -859,10 +832,8 @@ static string ResolveDuckLakeCatalogName(Connection &con, const string &view_cat
 		return attached_db_catalog_name;
 	}
 	RefreshMetadata metadata(con);
-	if (!view_catalog_name.empty() && view_catalog_name != "memory") {
-		if (metadata.IsDuckLakeCatalog(view_catalog_name)) {
-			return view_catalog_name;
-		}
+	if (!view_catalog_name.empty() && view_catalog_name != "memory" && metadata.IsDuckLakeCatalog(view_catalog_name)) {
+		return view_catalog_name;
 	}
 	auto ducklake_catalogs = MetadataLocator::AttachedCatalogs(*con.context->db, "ducklake");
 	if (ducklake_catalogs.size() == 1) {
@@ -932,17 +903,6 @@ string BuildRecomputeQuery(RefreshMetadata &metadata, const string &view_name, c
 		*out_post_meta += update_ts_sql;
 	}
 	return query + "\n" + delta_cleanup;
-}
-
-static string BuildGuardedDeltaWhere(const string &delta_ts_filter, const string &extra_predicate) {
-	string predicate = delta_ts_filter;
-	if (!extra_predicate.empty()) {
-		if (!predicate.empty()) {
-			predicate += " AND ";
-		}
-		predicate += extra_predicate;
-	}
-	return predicate.empty() ? "" : " WHERE " + predicate;
 }
 
 struct FullOuterScopeRelation {
@@ -1198,10 +1158,8 @@ static string BuildFullOuterProjectionRefresh(RefreshMetadata &metadata, const s
 	string rk = SqlUtils::QuoteIdentifier(string(openivm::RIGHT_KEY_COL));
 
 	auto foj = FojJoinInfo::Parse(metadata, view_name, delta_table_names);
-	bool dt_left_is_ducklake = !foj.dt_left_name.empty() && metadata.IsDuckLakeTable(view_name, foj.dt_left_name);
-	bool dt_right_is_ducklake = !foj.dt_right_name.empty() && metadata.IsDuckLakeTable(view_name, foj.dt_right_name);
-	string delta_where_left = dt_left_is_ducklake ? "" : delta_where;
-	string delta_where_right = dt_right_is_ducklake ? "" : delta_where;
+	string delta_where_left = foj.DeltaWhere(metadata, view_name, foj.dt_left_name, delta_where);
+	string delta_where_right = foj.DeltaWhere(metadata, view_name, foj.dt_right_name, delta_where);
 
 	string union_parts;
 	if (!foj.dt_left_name.empty() && !foj.left_col.empty()) {
@@ -1279,19 +1237,19 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
 	return pushed_query;
 }
 
+static bool AllDuckLakeSources(RefreshMetadata &metadata, const string &view_name,
+                               const vector<string> &delta_table_names) {
+	return !delta_table_names.empty() &&
+	       std::all_of(delta_table_names.begin(), delta_table_names.end(),
+	                   [&](const string &delta_table) { return metadata.IsDuckLakeTable(view_name, delta_table); });
+}
+
 static string TryBuildLeftJoinLineagePushdown(RefreshMetadata &metadata, const string &view_name,
                                               const vector<string> &delta_table_names, const string &data_table,
                                               const string &view_query_sql, const string &qdv,
                                               const string &delta_ts_filter, const string &lk,
                                               const string &negative_delta_guard) {
-	bool all_ducklake = !delta_table_names.empty();
-	for (auto &delta_table : delta_table_names) {
-		if (!metadata.IsDuckLakeTable(view_name, delta_table)) {
-			all_ducklake = false;
-			break;
-		}
-	}
-
+	bool all_ducklake = AllDuckLakeSources(metadata, view_name, delta_table_names);
 	string affected_where = BuildGuardedDeltaWhere(delta_ts_filter, negative_delta_guard);
 	string affected_cte =
 	    "WITH openivm_affected AS (\n  SELECT DISTINCT " + lk + " FROM " + qdv + affected_where + "\n)\n";
@@ -1324,13 +1282,8 @@ static string BuildLeftJoinHybridProjectionRefresh(
 	// primary cardinality prediction with the current query. Exact tuple deltas are safe for matching
 	// keys; only transition keys need the existing delete/recompute path. Multiple outer joins are not
 	// eligible because cardinality corrections at different levels or join predicates can cancel.
-	if (!can_use_runtime_delta_shape || delta_table_names.empty()) {
+	if (!can_use_runtime_delta_shape || !AllDuckLakeSources(metadata, view_name, delta_table_names)) {
 		return "";
-	}
-	for (auto &delta_table : delta_table_names) {
-		if (!metadata.IsDuckLakeTable(view_name, delta_table)) {
-			return "";
-		}
 	}
 	RefreshMetadata::LeftJoinKeySource key_source;
 	string affected_table = SqlUtils::QuoteIdentifier("openivm_lj_affected_" + view_name);
@@ -1351,11 +1304,7 @@ static string BuildLeftJoinHybridProjectionRefresh(
 	}
 
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
-	string delta_source = "(SELECT * FROM " + qdv;
-	if (!delta_ts_filter.empty()) {
-		delta_source += " WHERE " + delta_ts_filter;
-	}
-	delta_source += ')';
+	string delta_source = "(SELECT * FROM " + qdv + BuildGuardedDeltaWhere(delta_ts_filter, "") + ")";
 
 	auto data_columns = SqlUtils::WithoutMultiplicity(column_names);
 	if (data_columns.empty()) {
@@ -1495,11 +1444,11 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 	string lk = SqlUtils::QuoteIdentifier(string(openivm::LEFT_KEY_COL));
 	string mul = SqlUtils::QuoteIdentifier(string(openivm::MULTIPLICITY_COL));
 	string negative_delta_guard;
+	string guarded_where = delta_ts_filter.empty() ? " WHERE " : " WHERE " + delta_ts_filter + " AND ";
 	// Primary deltas omit NULL-padding retractions when nullable-side inserts
 	// create a first match. Positive weights alone do not prove an append.
 	if (can_use_runtime_delta_shape && nullable_side_quiet) {
-		string negative_where = delta_ts_filter.empty() ? " WHERE " : " WHERE " + delta_ts_filter + " AND ";
-		negative_delta_guard = "EXISTS (SELECT 1 FROM " + qdv + " openivm_delta_shape" + negative_where +
+		negative_delta_guard = "EXISTS (SELECT 1 FROM " + qdv + " openivm_delta_shape" + guarded_where +
 		                       "openivm_delta_shape." + mul + " < 0 LIMIT 1)";
 	}
 	string hybrid_refresh = BuildLeftJoinHybridProjectionRefresh(
@@ -1526,10 +1475,9 @@ static string BuildLeftJoinProjectionRefresh(RefreshMetadata &metadata, const st
 	}
 
 	string select_columns = SqlUtils::JoinQuotedColumns(SqlUtils::WithoutMultiplicity(column_names));
-	string append_where = delta_ts_filter.empty() ? " WHERE " : " WHERE " + delta_ts_filter + " AND ";
-	append_where += mul + " > 0 AND NOT (" + negative_delta_guard + ")";
 	string append_sql = "INSERT INTO " + data_table + " SELECT " + select_columns + "\nFROM " + qdv +
-	                    "\nCROSS JOIN generate_series(1, " + mul + "::BIGINT)\n" + append_where + ";\n";
+	                    "\nCROSS JOIN generate_series(1, " + mul + "::BIGINT)\n" + guarded_where + mul +
+	                    " > 0 AND NOT (" + negative_delta_guard + ");\n";
 	OPENIVM_DEBUG_PRINT("[UPSERT] LEFT JOIN runtime output-delta append guard for %s\n", view_name.c_str());
 	return pushed_refresh + append_sql;
 }
@@ -1661,26 +1609,19 @@ ResolvedViewCatalog ResolveViewCatalogFromContext(ClientContext &context, Connec
 ViewLocation ResolveViewLocation(Connection &con, const string &view_name, const string &fallback_catalog,
                                  const string &fallback_schema) {
 	auto location = RefreshMetadata(con).GetStoredViewLocation(view_name, fallback_catalog, fallback_schema);
-	auto &catalog_name = location.catalog_name;
-	auto &schema_name = location.schema_name;
 	auto current_database = SqlUtils::CurrentDatabase(con);
-	bool cross_system = !catalog_name.empty() && !current_database.empty() && catalog_name != current_database;
-	return {catalog_name, schema_name, cross_system};
+	return {location.catalog_name, location.schema_name,
+	        !location.catalog_name.empty() && !current_database.empty() && location.catalog_name != current_database};
 }
 
 DuckLakeSourceLocation ResolveDuckLakeSourceLocation(Connection &con, const string &view_name, const string &table_name,
                                                      const string &fallback_catalog, const string &fallback_schema,
                                                      const string &attached_catalog, const string &attached_schema) {
-	DuckLakeSourceLocation loc;
-	loc.catalog_name = attached_catalog.empty() ? fallback_catalog : attached_catalog;
-	loc.schema_name = attached_schema.empty() ? fallback_schema : attached_schema;
-	loc.table_name = table_name;
-
 	RefreshMetadata metadata(con);
-	auto source_location = metadata.GetSourceLocation(view_name, table_name, loc.catalog_name, loc.schema_name);
-	loc.catalog_name = source_location.catalog_name;
-	loc.schema_name = source_location.schema_name;
-	loc.table_name = source_location.table_name;
+	auto source_location = metadata.GetSourceLocation(view_name, table_name,
+	                                                  attached_catalog.empty() ? fallback_catalog : attached_catalog,
+	                                                  attached_schema.empty() ? fallback_schema : attached_schema);
+	DuckLakeSourceLocation loc {source_location.catalog_name, source_location.schema_name, source_location.table_name};
 
 	if (StringUtil::StartsWith(table_name, openivm::DATA_TABLE_PREFIX)) {
 		// A parent MV's backing table lives in its internal location.

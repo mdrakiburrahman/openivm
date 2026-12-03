@@ -3,6 +3,7 @@
 #include "core/openivm_constants.hpp"
 #include "core/openivm_debug.hpp"
 #include "duckdb.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -403,7 +404,7 @@ static void SourceVisitQueryNode(QueryNode &node, const SourceRefVisitor &visito
 	// Each CTE body sees preceding siblings, but not its own name.
 	SourceRefVisitor scoped {visitor.callback, visitor.cte_names, visitor.node_callback};
 	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node && cte.second->query_node) {
+		if (cte.second->query_node) {
 			SourceVisitQueryNode(*cte.second->query_node, scoped);
 		}
 		scoped.cte_names.insert(cte.first.GetIdentifierName());
@@ -706,25 +707,16 @@ static bool ReadIdentifierSegmentSpan(const string &sql, idx_t &pos, IdentifierS
 	return true;
 }
 
-static bool ReadIdentifierSegment(const string &sql, idx_t &pos, string &segment) {
-	IdentifierSegmentSpan span;
-	if (!ReadIdentifierSegmentSpan(sql, pos, span)) {
-		return false;
-	}
-	segment = std::move(span.value);
-	return true;
-}
-
 vector<string> SqlUtils::ParseQualifiedIdentifier(const string &name) {
 	vector<string> parts;
 	idx_t pos = 0;
 	while (true) {
 		pos = SkipWhitespace(name, pos);
-		string part;
-		if (!ReadIdentifierSegment(name, pos, part)) {
+		IdentifierSegmentSpan part;
+		if (!ReadIdentifierSegmentSpan(name, pos, part)) {
 			throw ParserException("Invalid qualified identifier '%s'", name);
 		}
-		parts.push_back(std::move(part));
+		parts.push_back(std::move(part.value));
 		pos = SkipWhitespace(name, pos);
 		if (pos == name.size()) {
 			return parts;
@@ -768,9 +760,6 @@ vector<string> SqlUtils::ReadQualifiedIdentifier(const string &sql, idx_t start,
 }
 
 static bool QualifierMatches(const vector<IdentifierSegmentSpan> &segments, const unordered_set<string> &qualifiers) {
-	if (segments.size() <= 1) {
-		return false;
-	}
 	for (idx_t i = 0; i + 1 < segments.size(); i++) {
 		if (qualifiers.count(StringUtil::Lower(segments[i].value))) {
 			return true;
@@ -820,6 +809,13 @@ void SqlUtils::ForEachNodeExpression(QueryNode &node, const std::function<void(P
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
 	    node, [&](unique_ptr<ParsedExpression> &expression) { callback(*expression); });
+}
+
+optional_ptr<CatalogEntry> SqlUtils::TryGetEntry(ClientContext &context, CatalogType type, const string &catalog,
+                                                 const string &schema, const string &name) {
+	return Catalog::GetEntry(
+	    context, EntryLookupInfo(type, QualifiedName(Identifier(catalog), Identifier(schema), Identifier(name))),
+	    OnEntryNotFound::RETURN_NULL);
 }
 
 unique_ptr<SelectStatement> SqlUtils::TryParseSelect(const string &sql) {
@@ -1053,8 +1049,7 @@ string SqlUtils::DeleteViewRowsSQL(const string &table, const string &view_name,
 }
 
 bool SqlUtils::IsDelta(const string &name) {
-	static const string prefix(openivm::DELTA_PREFIX);
-	return name.size() >= prefix.size() && name.rfind(prefix, 0) == 0;
+	return StringUtil::StartsWith(name, openivm::DELTA_PREFIX);
 }
 
 vector<string> SqlUtils::WithoutMultiplicity(const vector<string> &columns) {
@@ -1092,11 +1087,10 @@ string SqlUtils::BuildAnyNullPredicate(const vector<string> &columns, const stri
 
 string SqlUtils::BuildRowRepetitionSQL(const string &count, const string &alias, SqlDialect dialect) {
 	auto quoted_alias = DialectQuoteIdent(alias, dialect);
-	auto bound = "CAST(" + count + " AS BIGINT)";
 	if (dialect == SqlDialect::SPARK) {
 		return " LATERAL VIEW explode(" + SparkRepetitionArraySQL(count) + ") " + quoted_alias + " AS `range`";
 	}
-	return " CROSS JOIN range(" + bound + ") " + quoted_alias;
+	return " CROSS JOIN range(CAST(" + count + " AS BIGINT)) " + quoted_alias;
 }
 
 string SqlUtils::SparkRepetitionArraySQL(const string &count) {
@@ -1519,18 +1513,9 @@ int64_t SqlUtils::ParseRefreshInterval(const string &interval_str) {
 	if (value <= 0) {
 		throw ParserException("REFRESH EVERY interval must be a positive number (got " + to_string(value) + ")");
 	}
+	// The regex admits only minute, hour and day units.
 	string unit = StringUtil::Lower(match[2].str());
-	int64_t seconds;
-	if (unit == "minute" || unit == "minutes" || unit == "min") {
-		seconds = value * 60;
-	} else if (unit == "hour" || unit == "hours") {
-		seconds = value * 3600;
-	} else if (unit == "day" || unit == "days") {
-		seconds = value * 86400;
-	} else {
-		throw ParserException("Unknown time unit: '" + unit + "'");
-	}
-	return seconds;
+	return value * (StringUtil::StartsWith(unit, "min") ? 60 : StringUtil::StartsWith(unit, "hour") ? 3600 : 86400);
 }
 
 } // namespace duckdb

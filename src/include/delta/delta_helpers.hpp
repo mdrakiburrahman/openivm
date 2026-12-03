@@ -36,6 +36,10 @@ int64_t LoadDuckLakeLastSnapshot(Connection &con, const string &view_name, Table
 // An empty relation of `types`, whose last column is the multiplicity.
 DeltaPlanFragment EmptyDeltaResult(Binder &binder, const vector<LogicalType> &types);
 
+// A projection of input's columns (types already resolved) plus a constant INTEGER multiplicity, under a fresh index.
+unique_ptr<LogicalOperator> AppendConstantMultiplicity(Binder &binder, unique_ptr<LogicalOperator> input,
+                                                       int32_t weight);
+
 // A grouping key that separates values SQL equality merges but projections can observe (signed zeros, collated
 // strings, interval components, nested floats), or nullptr when equality is already identity.
 unique_ptr<Expression> MakeValueIdentityExpression(ClientContext &context, Optimizer &optimizer,

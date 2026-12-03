@@ -24,8 +24,7 @@ DeltaPlanFragment CompileFilterDelta(DeltaOperatorInput input) {
 		if (walk->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) { // mull-ignore: cxx_eq_to_ne
 			LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::FILTER_HAVING_STRIP);
 			OPENIVM_DEBUG_PRINT("[DeltaFilter] HAVING filter above AGGREGATE -- stripping from delta\n");
-			auto child_mul = input.CompileChild(input.plan->children[0], input.root);
-			return child_mul;
+			return input.CompileChild(input.plan->children[0], input.root);
 		}
 	}
 

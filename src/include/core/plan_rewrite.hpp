@@ -62,25 +62,15 @@ bool RemoveDistinctOnWinnerFilters(unique_ptr<LogicalOperator> &plan);
 /// Apply to both the SELECT serialization plan and the full CREATE analysis plan.
 void RewriteAggregateFilters(ClientContext &context, unique_ptr<LogicalOperator> &plan);
 
-/// Fold uncorrelated constant scalar subqueries (e.g. `(SELECT k FROM
-/// constants_cte)`) to literals. Must be called on both the SELECT plan (so
-/// LPTS emits the folded query) and the full CREATE plan (so AnalyzePlan
-/// doesn't see the scalar-subquery guard's ungrouped `first()` aggregate and
-/// degrade the view to FULL_REFRESH). Requires CTEs already inlined. Only folds
-/// provably-constant single-row subtrees — never a subquery that scans base
-/// tables.
+/// Fold provably-constant uncorrelated scalar subqueries (e.g. `(SELECT k FROM constants_cte)`) to literals,
+/// on both the SELECT plan (LPTS output) and the CREATE plan (so AnalyzePlan does not see the guard's ungrouped
+/// `first()` and degrade to FULL_REFRESH). Requires inlined CTEs; never folds a subquery that scans base tables.
 void FoldConstantScalarSubqueries(ClientContext &context, unique_ptr<LogicalOperator> &plan);
 
-/// Rewrite a materialized view's logical plan for IVM compatibility.
-/// Modifies the plan in place:
-/// - DISTINCT → AGGREGATE + COUNT(*) as openivm_distinct_count
-/// - AVG(x) → SUM(x) as openivm_sum_<alias>, COUNT(x) as openivm_count_<alias>,
-/// SUM/COUNT as <alias>
-/// - LEFT/RIGHT JOIN → add projection with openivm_left_key column
-/// planner_names: column names from Planner.names (user aliases). These are set
-/// on aggregate expressions so LPTS can pick them up. Unaliased aggregates get
-/// auto-generated names. needs is collected by InlineCtesIfPresent so passes
-/// that cannot match the plan are skipped without another preflight traversal.
+/// Rewrite a materialized view's logical plan in place for IVM: DISTINCT → AGGREGATE + openivm_distinct_count,
+/// AVG(x) → openivm_sum_<alias>/openivm_count_<alias> with SUM/COUNT as <alias>, LEFT/RIGHT JOIN →
+/// openivm_left_key projection. planner_names (user aliases) name aggregate expressions for LPTS; unaliased
+/// ones get generated names. `needs` (from InlineCtesIfPresent) skips passes that cannot match.
 void PlanRewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan,
                  vector<string> &planner_names, const PlanRewriteNeeds &needs);
 
@@ -98,14 +88,9 @@ string ResolvePlanOutputColumn(ColumnBinding binding, LogicalOperator &plan, con
 
 void InjectHiddenGroupKeys(unique_ptr<LogicalOperator> &plan);
 
-/// Strip the HAVING filter (FILTER above AGGREGATE) from the plan.
-/// Returns the HAVING predicate as SQL using output column aliases, or empty if
-/// no HAVING. The plan is modified in place: the FILTER node is removed. If the
-/// HAVING predicate references aggregates not in the SELECT list (e.g.
-/// `SUM(COALESCE(x, 0))` when only `SUM(x)` is selected), those aggregates are
-/// added to the PROJECTION as hidden columns (named `openivm_having_N`) and
-/// `output_names` is extended accordingly — the predicate references the hidden
-/// column names instead of re-rendering the aggregate expression.
+/// Remove the HAVING FILTER above the aggregate and return its predicate as SQL over output aliases ("" without
+/// HAVING). Aggregates it reads that the SELECT list lacks (e.g. `SUM(COALESCE(x, 0))`) become hidden
+/// `openivm_having_N` projection columns appended to `output_names`, which the predicate references.
 string StripHavingFilter(ClientContext &context, unique_ptr<LogicalOperator> &plan, vector<string> &output_names);
 
 /// Extract deterministic scalar outputs computed by the top projection from

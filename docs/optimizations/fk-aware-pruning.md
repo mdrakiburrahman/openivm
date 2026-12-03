@@ -104,27 +104,15 @@ build + hash join probe + UNION ALL branch.
 
 ## When It Applies
 
-- An FK relationship is known from one of:
-  - a declared `FOREIGN KEY` constraint in the catalog;
-  - a trusted RELY FK declared with
-    `PRAGMA openivm_declare_rely_fk(child_table, child_columns, parent_table, parent_columns)`
-    and stored in `openivm_constraints_cache` (useful when the catalog carries no FK);
-  - `fk_relations` passed to `openivm_compile_with_facts` for compile-only calls
+- OpenIVM derives the FK relationship from a catalog `FOREIGN KEY` constraint or
+  from `fk_relations` supplied to a compile-only call to `openivm_compile_with_facts`.
 - The referenced (PK-side) table's delta contains only inserts since last refresh
   (for compile-only calls: `delta_shape` is `INSERT_ONLY` or `UNCHANGED`, or
   `assume_insert_only = true`)
 - The join is an inner join between the FK and PK tables
-- Pruning is evaluated only when it is likely to pay for the constraint inspection:
-  exactly one join input has a non-empty delta, a trusted FK/RELY_FK for a join leaf is in
-  `openivm_constraints_cache`, or compile facts supply `fk_relations`. With only catalog
-  constraints and several changed inputs, all inclusion-exclusion terms are built.
-
-```sql
-PRAGMA openivm_declare_rely_fk('fact_sales', 'product_id', 'dim_product', 'product_id');
-```
-
-Column lists are comma-separated or a JSON array of strings; both lists must have the same
-length.
+- OpenIVM checks catalog constraints for FK pruning when exactly one join input has a
+  non-empty delta. Compile-only calls that supply `fk_relations` can prune FK terms
+  with several changed inputs.
 
 For eligible external-engine projection plans, OpenIVM can also use
 [regular N-term compilation](../operators/inner-join.md#regular-table-n-term-compilation).
@@ -132,19 +120,9 @@ The compiler first checks whether FK pruning would eliminate any inclusion-exclu
 terms. If so, it keeps the smaller FK-pruned inclusion-exclusion plan. Otherwise, it
 uses the N-term plan.
 
-Trusted FK declarations resolve table names against the caller's catalog and schema
-search path and store fully qualified identities. Two-part names follow DuckDB's
-schema-or-catalog resolution: `data.fact` can refer to an attached database's default
-schema. If a schema and an attached database share that name, use the full
-`catalog.schema.table` name to resolve the ambiguity. Quoted names follow the same rules.
-A declaration for `a.fact` cannot
-authorize pruning for `b.fact`, even if their columns have identical names. Existing
-declarations stored with unqualified names are not used for pruning; redeclare them
-with the pragma to bind their identities.
-
 ## When It Does Not Apply
 
-- No FK constraints declared between join tables
+- No catalog FK or compile-only FK fact matches the join
 - PK-side delta contains deletes or updates (any row with multiplicity < 0)
 - LEFT/RIGHT joins (FK semantics don't guarantee empty results)
 - Self-referencing FKs (both sides are the same table)
@@ -162,9 +140,8 @@ with the pragma to bind their identities.
 
 ## How it works
 
-1. **FK detection:** Walk the join tree, inspect each base table's declared constraints
-   and trusted `openivm_constraints_cache` entries (or the compile facts) for FK references
-   to other tables in the join whose columns are all joined by equality.
+1. **FK detection:** Find relationships in catalog constraints or compile facts whose
+   columns are all joined by equality.
 2. **Insert-only check:** For each referenced (PK-side) table, check whether its delta
    contains any deletions since the last refresh. If not, the delta is insert-only.
 3. **Skip bits:** Build a bitmask of all insert-only PK leaves.
@@ -186,15 +163,38 @@ CREATE MATERIALIZED VIEW sales_by_product AS
     FROM fact_sales f JOIN dim_product p ON f.product_id = p.product_id
     GROUP BY p.name;
 
--- Mixed batch: dim insert + fact insert + fact delete.
--- Both inputs changed, so pruning is evaluated only with a trusted RELY FK.
-PRAGMA openivm_declare_rely_fk('fact_sales', 'product_id', 'dim_product', 'product_id');
--- dim_product delta is insert-only → 2/3 terms pruned, 1 remaining.
--- The surviving term (ΔF ⋈ D_current) correctly picks up the new product.
+-- With only the dimension insert pending, there are no new join rows.
 INSERT INTO dim_product VALUES (99, 'NewProduct');
+PRAGMA refresh('sales_by_product');
+
+-- A later fact insert joins to the new dimension row.
 INSERT INTO fact_sales VALUES (100, 99, 500.0);
-DELETE FROM fact_sales WHERE sale_id = 1;
-PRAGMA refresh('sales_by_product');  -- 2 terms pruned, 1 remaining
+PRAGMA refresh('sales_by_product');
+```
+
+### Compile-only FK facts
+
+An external compiler caller can supply a relationship for one compilation. Use
+`rely: true` only when the caller can guarantee the FK holds. The child and parent
+column arrays have the same length and list corresponding columns in the same order.
+Qualify table names if the view uses tables with the same name in different schemas
+or catalogs. See [compiled refresh facts](../spark.md#compile-only-output).
+
+```sql
+SELECT stmt_order, sql
+FROM openivm_compile_with_facts('sales_by_product', '{
+  "target_dialect": "duckdb",
+  "compile_only": true,
+  "delta_shape": {"fact_sales": "GENERAL", "dim_product": "INSERT_ONLY"},
+  "fk_relations": [{
+    "child_table": "fact_sales",
+    "child_columns": ["product_id"],
+    "parent_table": "dim_product",
+    "parent_columns": ["product_id"],
+    "rely": true
+  }]
+}')
+ORDER BY stmt_order;
 ```
 
 ## References
@@ -206,21 +206,3 @@ PRAGMA refresh('sales_by_product');  -- 2 terms pruned, 1 remaining
 - Ahmet Kara, Milos Nikolic, Dan Olteanu, Haozhe Zhang. "Insert-Only versus
   Insert-Delete in Dynamic Query Evaluation." Proc. ACM Manag. Data 2(3), 2024
   (SIGMOD). https://dl.acm.org/doi/10.1145/3695837
-
-## Declaration lifetime
-
-Native declarations bind both endpoints to durable table-incarnation tokens in
-`main.openivm_source_generations` of each source database. DROP, replacement, and column schema changes
-invalidate tokens locally, including while the control metadata catalog is
-detached. Rolling back the lifecycle change restores the token. Recreating a
-same-named table does not inherit its predecessor's assertions; declare them again.
-The tokens survive reopening the database. DuckLake endpoints use their durable
-DuckLake table IDs instead.
-
-A declaration whose sources and control metadata share one native catalog is
-transactional. Declarations spanning catalogs require autocommit and allocate
-local tokens before publishing the assertion through the existing staged DDL
-executor. A failed publication can leave an unused token, which grants no pruning
-rights without a matching assertion. Runtime declarations require native DuckDB or
-DuckLake identities; other target engines can supply FK facts explicitly to the
-compile-only interface.

@@ -1,11 +1,10 @@
 # Limitations
 
-Materialized views can be created using any SQL construct. Unsupported operators
-automatically fall back to full refresh (the entire view is recomputed from scratch
-on each `PRAGMA refresh()` call). This page consolidates all known limitations.
-
-The IVM-compatibility check lives in `src/core/incremental_checker.cpp` (`AnalyzeNode`);
-anything it flags as `incremental_compatible = false` routes to `RefreshType::FULL_REFRESH`.
+OpenIVM classifies each materialized view at creation. Many query shapes that
+cannot be maintained incrementally use full refresh, which recomputes the view
+from its defining query. Some definitions and catalog arrangements are rejected
+at creation. Use `PRAGMA refresh_status('view_name')` to see the strategy of an
+existing view.
 
 ## Constructs that trigger full refresh
 
@@ -13,7 +12,7 @@ anything it flags as `incremental_compatible = false` routes to `RefreshType::FU
 
 | Construct | Why |
 |---|---|
-| `<agg>(...) FILTER (WHERE predicate)` | Rewritten to `AGG(CASE WHEN p THEN arg END)` by `RewriteAggregateFilters` before the checker sees the plan. Fully incremental — **no full refresh**. Exception: a `FILTER` that survives normalization (e.g. on a DISTINCT aggregate) triggers full refresh; `LIST(...) FILTER` uses group recompute. |
+| An aggregate `FILTER` that survives normalization and cannot use group recompute | Most supported aggregates rewrite `FILTER` to a conditional input and keep their usual strategy. Grouped `COUNT(DISTINCT x) FILTER (WHERE p)` and `LIST(x) FILTER (WHERE p)` can use affected-group recompute. |
 | `GROUPING SETS`, `CUBE`, `ROLLUP` without visible group keys | Our delta pipeline groups once; can't emit the cross-grouped subtotal rows. Detected via `LogicalAggregate::grouping_sets.size() > 1`. With visible group keys these views use `GROUP_RECOMPUTE` instead (see below). LPTS doesn't round-trip the ROLLUP annotation, so the parser substitutes the user's original SQL for both initial populate and recompute. |
 | Aggregates not in `SUPPORTED_AGGREGATES` (STRING_AGG, LISTAGG, GROUP_CONCAT, MEDIAN, percentiles, APPROX_*, QUANTILE_*, ANY_VALUE, …) | Order-dependent, holistic, or non-decomposable; no known delta formula. Supported set: `count_star`, `count`, `sum`, `min`, `max`, `avg`, `list`, `stddev`, `stddev_samp`, `stddev_pop`, `variance`, `var_samp`, `var_pop`, `bool_and`, `bool_or`, `arg_min`, and `arg_max`. |
 | Correlation / regression aggregates: `CORR`, `COVAR_POP`, `COVAR_SAMP`, `REGR_*` (`REGR_AVGX`, `REGR_AVGY`, `REGR_COUNT`, `REGR_INTERCEPT`, `REGR_R2`, `REGR_SLOPE`, `REGR_SXX`, `REGR_SXY`, `REGR_SYY`) | LPTS does not round-trip these aggregates back to SQL, so the delta plan can't be serialised. Routed to FULL_REFRESH. |
@@ -29,7 +28,7 @@ anything it flags as `incremental_compatible = false` routes to `RefreshType::FU
 | `MARK` joins and semi/anti shapes outside the aux-state extractor | Complex correlated shapes need state OpenIVM does not maintain. Supported `SEMI JOIN`, `ANTI JOIN`, `EXISTS`, `NOT EXISTS`, `IN (subquery)`, and NULL-aware `NOT IN (subquery)` projection shapes use the aux-state path; see [Semi and anti join](operators/semi-anti-join.md). |
 | `POSITIONAL JOIN`, `TABLESAMPLE` / `USING SAMPLE` | Output depends on physical row positions or sampling, not on a local delta rule. A sample without a fixed seed is also volatile. |
 | `ASOF JOIN` outside window or grouped-aggregate shapes | ASOF joins are maintained by partition recompute (under a window) or group recompute (under a grouped aggregate); other shapes use full refresh. |
-| `LIMIT` without deterministic `ORDER BY` (or with ties on the ORDER BY key) | Row selection is non-deterministic between MV creation and recompute — the MV and the base query can legitimately return different subsets, so recompute and the `EXCEPT ALL` verify diverge. Not a code bug; add a unique `ORDER BY` to make the view deterministic. |
+| `LIMIT` without `ORDER BY` | Row selection depends on input order. For an ordered limit, use a unique tie-breaker to make selection deterministic. See [Top-k](operators/top-k.md). |
 | Any operator the plan walk doesn't recognize (falls into the `default:` branch of the compatibility check) | Conservatively treated as unsupported until a rewrite rule lands. |
 | Any plan that LPTS (`LogicalPlanToString`) can't serialise back to SQL | Caught at refresh-plan compile time; OpenIVM falls back to full recompute (`DELETE FROM data; INSERT INTO data SELECT * FROM view_query`). Subsumes ordered-set aggregates and a few other corner cases — covered without per-construct enumeration. |
 
@@ -47,11 +46,11 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 | Construct | Strategy |
 |---|---|
 | `GROUP BY … ORDER BY col LIMIT k` (aggregate top-k) | All groups are maintained in `openivm_data_<view>` via the normal `AGGREGATE_GROUP` path; `ORDER BY … LIMIT k` is applied when the visible rows are published to `openivm_visible_<view>` after each refresh. Empty-delta skip avoids any work when no rows changed. See [operators/top-k.md](operators/top-k.md). |
-| `SELECT cols … ORDER BY col LIMIT k` (projection top-k, no GROUP BY) | Incremental maintenance over the unlimited `SIMPLE_PROJECTION` result. `ORDER BY … LIMIT k` is applied when the visible rows are published. See [operators/top-k.md](operators/top-k.md). |
+| `SELECT cols … ORDER BY col LIMIT k` (projection top-k, no GROUP BY) | Incremental maintenance over the unlimited `SIMPLE_PROJECTION` result. `ORDER BY … LIMIT k` is applied when the visible rows are published. An unchanged backing row can enter the selection when a published row leaves. See [Top-k](operators/top-k.md). |
 | `UNION ALL` over per-branch aggregates | Classified as `SIMPLE_AGGREGATE` when there is no reliable single group-key set. The MERGE formula applies delta sums over all output columns without a per-group key index. Z-set-correct, but less precise than a branch-aware aggregate path. |
 | `COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, other DISTINCT aggregates with GROUP BY | `GROUP_RECOMPUTE` of the affected groups by default. With `SET openivm_stateful_auxstate = true`, a single-source grouped `COUNT(DISTINCT x)` uses `COUNT_DISTINCT_INCREMENTAL` with per-(group, value) multiplicity state. |
 | `GROUPING SETS`, `CUBE`, `ROLLUP` with visible group keys | `GROUP_RECOMPUTE` of the affected keys. |
-| Inner `DISTINCT` directly inside a subquery feeding an outer `AGGREGATE` (e.g. `SELECT g, SUM(c) FROM (SELECT DISTINCT g, m, c FROM t) GROUP BY g`) | Two paths are available. **Default (`GROUP_RECOMPUTE`)**: for each base table with a non-empty delta, the LPTS view query is scoped to delta-touched rows; the affected-keys set drives `DELETE` + `INSERT` on `openivm_data_<view>`. Correct but does more work than strictly necessary. **Aux-state path (`openivm_distinct_aux_state = true`, `RefreshType::DISTINCT_INCREMENTAL`)**: DBSP-correct Z-set maintenance via a per-tuple count auxiliary table `openivm_distinct_count_<view>`. Δdistinct fires only when the input count crosses zero (`sgn(R[t])`), driving ±1 into the parent SUM/COUNT MERGE. Strictly minimal delta; only v0 (single base-table DISTINCT, single SUM aggregate). Multi-source DISTINCT demotes to `GROUP_RECOMPUTE`. |
+| Inner `DISTINCT` directly inside a subquery feeding an outer aggregate (e.g. `SELECT g, SUM(c) FROM (SELECT DISTINCT g, m, c FROM t) GROUP BY g`) | The default path recomputes affected groups. With `openivm_distinct_aux_state = true`, supported views over one physical source with one SUM use persisted DISTINCT state (`DISTINCT_INCREMENTAL`). This includes some limited and non-unary inputs. See [Grouped aggregates](operators/grouped-aggregates.md#expressions-over-aggregates). |
 | `LATERAL` / correlated subquery shapes represented as `DELIM_JOIN` / `DEPENDENT_JOIN` | Affected-key `GROUP_RECOMPUTE`: visible correlated output columns are used as recompute keys, then only those keys are deleted/reinserted from the view query. This supports correlated aggregate lateral shapes and scalar correlated subqueries planned as `SINGLE` `DELIM_JOIN`. It is correct and incremental, but less precise than a fully algebraic correlated delta. |
 | Window functions (`ROW_NUMBER`, `RANK`, `NTILE`, `LAG`, `LEAD`, …) on a single table | Partition-recompute: only partitions with delta rows are re-evaluated. See [operators/window-functions.md](operators/window-functions.md). **Caveat**: NTILE / RANK / ROW_NUMBER with ties on the `ORDER BY` key are inherently non-deterministic — multiple recomputes of the same data may legitimately produce different bucket / rank assignments. |
 | `ROW_NUMBER` per child followed by an aggregate per parent | Scoped to the affected parents (old and new rows of changed children) when the ranking keys cover every consumed column and have a total order; otherwise the window is recomputed unscoped. See [operators/window-functions.md](operators/window-functions.md#rank-per-child-aggregate-per-parent). |
@@ -97,7 +96,7 @@ Note: **`ORDER BY` + `LIMIT k`** (top-k) is now supported — see the partial-re
 | `MIN`, `MAX` | Partial | Insert-only deltas for a group: incremental via `GREATEST`/`LEAST`. Any delete touching a group: group-recompute (delete the affected groups from the data table, re-insert from the view query). |
 | `BOOL_AND`, `BOOL_OR` | Yes (via group-recompute) | BOOLEAN is a non-summable type; detected in `CompileAggregateGroups` and routed to group-recompute. Z-set correct: `BOOL_AND` = `false_count = 0`, `BOOL_OR` = `true_count > 0`. |
 | `AGG(...) FILTER (WHERE p)` | Yes | Rewritten by `RewriteAggregateFilters` to `AGG(CASE WHEN p THEN arg END)` before plan analysis. All COUNT/SUM/AVG/MIN/MAX/STDDEV variants work; group-recompute is used when the rewritten aggregate makes the column non-summable. |
-| `LIST`, `LIST(x ORDER BY y)` | Yes | Numeric fixed-shape list-valued outputs can use element-wise list arithmetic. `LIST(...) FILTER` and non-summable list shapes use affected-group recompute so DuckDB's NULL-element semantics are preserved. |
+| `LIST`, `LIST(x ORDER BY y)` | Partial | Grouped views use affected-group recompute; ungrouped views recompute their single row. `LIST(...) FILTER` preserves DuckDB's NULL-element semantics. |
 | Any visible MV column with a non-summable type (VARCHAR literal, UPPER(group_col), CASE over aggregate, BOOLEAN predicate on aggregate, LIST) | Yes (via group-recompute) | The delta `SUM(openivm_multiplicity * col)` formula can't type-check for these columns; detected in `CompileAggregateGroups` via the delta-view column types and routed to group-recompute. Unified path with `LIST` and `MIN`/`MAX` above. |
 | `HAVING` | Partial | Group-recompute for affected groups; `openivm_having_merge=true` (default) uses the MERGE path when the stored data table holds all groups. |
 
@@ -256,9 +255,9 @@ other dialects.
   transaction ends early. Views without recorded creation collation generally follow the
   refreshing session's collation, including `SET SESSION` overrides. Legacy window definitions
   without partition metadata that proves their stored semantics keep using the database default.
-  Parts of the user-facing
-  view evaluated at read time (a HAVING predicate, an `ORDER BY ... LIMIT` wrapper) follow
-  the reading session's collation, like any DuckDB view.
+  Published `HAVING` and `ORDER BY ... LIMIT` results use the view's creation collation.
+  When a query on the MV adds expressions that use DuckDB's default collation,
+  those expressions use the reading session's default.
 
 - **Refresh after overlapping native writes inside an explicit transaction.** A native
   refresh that runs in the caller's transaction reports a conflict if another connection

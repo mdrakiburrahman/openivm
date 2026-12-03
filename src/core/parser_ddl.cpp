@@ -1462,14 +1462,9 @@ static void ExecuteDropView(ClientContext &context, TableFunctionInput &input, D
 	bool source_delta_drop =
 	    info.type == CatalogType::TABLE_ENTRY &&
 	    SqlUtils::IsDelta(info.GetQualifiedName().Name().GetIdentifierName()) &&
-	    Catalog::GetEntry(
-	        context,
-	        SqlUtils::QualifyLookup(
-	            EntryLookupInfo(CatalogType::TABLE_ENTRY,
-	                            QualifiedName(Identifier(info.GetQualifiedName().Name().GetIdentifierName()))),
-	            Identifier(info.GetQualifiedName().Catalog().GetIdentifierName()),
-	            Identifier(info.GetQualifiedName().Schema().GetIdentifierName())),
-	        OnEntryNotFound::RETURN_NULL);
+	    SqlUtils::TryGetEntry(context, CatalogType::TABLE_ENTRY, info.GetQualifiedName().Catalog().GetIdentifierName(),
+	                          info.GetQualifiedName().Schema().GetIdentifierName(),
+	                          info.GetQualifiedName().Name().GetIdentifierName());
 	vector<reference<TableCatalogEntry>> schema_tables;
 	if (info.type == CatalogType::SCHEMA_ENTRY && info.cascade && catalog.IsDuckCatalog()) {
 		auto schema = catalog.GetSchema(context, info.GetQualifiedName().Name(), OnEntryNotFound::RETURN_NULL);
@@ -1480,13 +1475,6 @@ static void ExecuteDropView(ClientContext &context, TableFunctionInput &input, D
 				}
 			});
 		}
-	}
-	if (catalog.IsDuckCatalog() && (info.type == CatalogType::TABLE_ENTRY || info.type == CatalogType::SCHEMA_ENTRY)) {
-		RefreshMetadata::InvalidateSourceGeneration(
-		    context, catalog.GetName().GetIdentifierName(),
-		    info.type == CatalogType::SCHEMA_ENTRY ? info.GetQualifiedName().Name().GetIdentifierName()
-		                                           : info.GetQualifiedName().Schema().GetIdentifierName(),
-		    info.GetQualifiedName().Name().GetIdentifierName(), info.type == CatalogType::SCHEMA_ENTRY);
 	}
 	catalog.DropEntry(context, info);
 	if (catalog.IsDuckCatalog() && (info.type == CatalogType::TABLE_ENTRY || info.type == CatalogType::SCHEMA_ENTRY)) {

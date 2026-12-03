@@ -200,16 +200,7 @@ static void ReplaceScansWithOldState(const DeltaOperatorInput &input, ClientCont
 static unique_ptr<LogicalOperator> WeightSelection(Binder &binder, unique_ptr<LogicalOperator> selection,
                                                    int32_t weight) {
 	selection->ResolveOperatorTypes();
-	auto bindings = selection->GetColumnBindings();
-	vector<unique_ptr<Expression>> columns;
-	for (idx_t i = 0; i < bindings.size(); i++) {
-		columns.push_back(make_uniq<BoundColumnRefExpression>(selection->types[i], bindings[i]));
-	}
-	columns.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(weight)));
-	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
-	projection->children.push_back(std::move(selection));
-	projection->ResolveOperatorTypes();
-	return std::move(projection);
+	return AppendConstantMultiplicity(binder, std::move(selection), weight);
 }
 
 // ΔTopK(R) = TopK(R_new) - TopK(R_old) as a signed relation. R_new reads the current base tables. R_old evaluates
@@ -272,8 +263,7 @@ DeltaPlanFragment CompileTopKDelta(DeltaOperatorInput input) {
 	// recurse into the only child, take its rewritten plan + multiplicity binding, and return them directly.
 	OPENIVM_DEBUG_PRINT("[DeltaTopK] Stripping %s -- order is not maintained state\n",
 	                    LogicalOperatorToString(input.plan->type).c_str());
-	auto child_mul = input.CompileChild(input.plan->children[0], input.root);
-	return {std::move(child_mul.op), child_mul.mul_binding};
+	return input.CompileChild(input.plan->children[0], input.root);
 }
 
 } // namespace duckdb
