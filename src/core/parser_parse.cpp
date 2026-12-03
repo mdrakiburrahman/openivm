@@ -5,6 +5,7 @@
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -21,7 +22,8 @@ namespace duckdb {
 namespace {
 
 static bool MaterializedViewGrammarEnabled(const ParserOptions &options) {
-	if (!options.context || options.parser_override_setting != AllowParserOverride::DEFAULT_OVERRIDE) {
+	if (!options.context ||
+	    Settings::Get<AllowParserOverrideExtensionSetting>(*options.context) != AllowParserOverride::DEFAULT_OVERRIDE) {
 		return true;
 	}
 	auto &selected = ClientConfig::GetConfig(*options.context).active_grammar_extensions;

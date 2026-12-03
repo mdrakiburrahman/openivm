@@ -1,4 +1,5 @@
 #include "core/incremental_checker.hpp"
+#include "core/openivm_debug.hpp"
 #include "core/spark_expression_marker.hpp"
 #include "core/vector_utils.hpp"
 
@@ -241,26 +242,35 @@ static bool AnyExpression(vector<unique_ptr<Expression>> &expressions,
 	return false;
 }
 
-static bool IsFixedOffsetTimestampCast(const BoundFunctionExpression &cast) {
+static optional<bool> TimestampLiteralVolatility(const BoundFunctionExpression &cast) {
 	if (cast.GetReturnType() != LogicalType::TIMESTAMP_TZ || !BoundCastExpression::IsCast(cast)) {
-		return false;
+		return {};
 	}
 	auto &child = BoundCastExpression::Child(cast);
 	if (child.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-		return false;
+		return {};
 	}
 	auto &value = child.Cast<BoundConstantExpression>().GetValue();
 	if (value.type() != LogicalType::VARCHAR || value.IsNull()) {
-		return false;
+		return {};
 	}
-	// DuckDB's time-zone cast is session-dependent unless the literal supplies an offset.
 	auto &literal = StringValue::Get(value);
 	timestamp_t timestamp;
-	string_t timezone;
+	string_t timezone {};
 	bool has_offset = false;
-	return Timestamp::TryConvertTimestampTZ(literal.data(), literal.size(), timestamp, true, has_offset, timezone) ==
-	           TimestampCastResult::SUCCESS &&
-	       has_offset;
+	if (Timestamp::TryConvertTimestampTZ(literal.data(), literal.size(), timestamp, true, has_offset, timezone) !=
+	    TimestampCastResult::SUCCESS) {
+		return {};
+	}
+	if (has_offset) {
+		return false;
+	}
+	if (timestamp.IsFinite() && timezone.Empty()) {
+		// DuckDB 2.0.0 can report this cast as consistent even though it reads TimeZone.
+		OPENIVM_DEBUG_PRINT("[INCREMENTAL CHECKER] Timestamp literal depends on the session time zone\n");
+		return true;
+	}
+	return {};
 }
 
 bool IsVolatileExpression(const Expression &expr) {
@@ -274,11 +284,10 @@ bool IsVolatileExpression(const Expression &expr) {
 	    name == "error") {
 		return false;
 	}
-	auto stability = function.GetStability();
-	if (stability == FunctionStability::CONSISTENT_WITHIN_QUERY && IsFixedOffsetTimestampCast(bound)) {
-		return false;
+	if (auto timestamp_volatility = TimestampLiteralVolatility(bound)) {
+		return *timestamp_volatility;
 	}
-	return stability != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
+	return function.GetStability() != FunctionStability::CONSISTENT && !IsSparkExpressionMarker(bound);
 }
 
 static bool IsNonFoldableUnnestExpression(const Expression &expr) {
