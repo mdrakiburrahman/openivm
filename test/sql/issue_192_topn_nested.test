@@ -1610,3 +1610,87 @@ WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'topk_legacy_sum_mv');
 ----
 true	true
+
+
+# Scoping a preserved-side scan before a global Top-K changes the winners (#277).
+statement ok
+SET openivm_archive_compiled_sql = true;
+CREATE TABLE map_277(category INTEGER);
+CREATE TABLE items_277(item_id INTEGER, category INTEGER, score INTEGER);
+INSERT INTO map_277 VALUES (2);
+INSERT INTO items_277 VALUES (101, 2, 9), (102, 2, -5), (103, 0, 2);
+CREATE VIEW expected_277 AS
+    SELECT ranked.item_id
+    FROM (SELECT item_id, category, score FROM items_277
+          ORDER BY score DESC NULLS LAST, item_id LIMIT 2) ranked
+    LEFT JOIN map_277 m ON ranked.category = m.category;
+CREATE MATERIALIZED VIEW mv_277 AS SELECT * FROM expected_277;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_277';
+----
+2
+
+statement ok
+UPDATE map_277 SET category = 3;
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+statement ok
+INSERT INTO map_277 VALUES (2), (2), (0), (0), (NULL);
+INSERT INTO items_277 VALUES (104, NULL, 11), (105, 2, 20);
+UPDATE items_277 SET score = -6 WHERE item_id = 101;
+DELETE FROM map_277 WHERE category = 3;
+DELETE FROM items_277 WHERE item_id = 105;
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+statement ok
+DELETE FROM map_277;
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+statement ok
+INSERT INTO map_277 VALUES (0), (0), (NULL);
+PRAGMA refresh('mv_277');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
+       (SELECT count(*) FROM (FROM expected_277 EXCEPT ALL FROM mv_277));
+----
+0	0
+
+query III
+WITH archived AS (
+    SELECT view_name, operation, version,
+           bool_or(starts_with(sql, 'INSERT INTO ')
+               AND contains(split_part(sql, chr(10), 1), 'openivm_data_')
+               AND contains(sql, 'LIMIT') AND contains(sql, ') openivm_lj' || chr(10) || 'WHERE EXISTS')) AS scoped,
+           bool_or(contains(sql, 'openivm_lj_src')) AS pushed
+    FROM openivm_compiled_statements
+    GROUP BY view_name, operation, version
+)
+SELECT sum(committed_count), sum(committed_count) FILTER (WHERE scoped), count(*) FILTER (WHERE pushed)
+FROM openivm_compiled_programs LEFT JOIN archived USING (view_name, operation, version)
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_277');
+----
+4	4	0
+
+statement ok
+RESET openivm_archive_compiled_sql;
