@@ -11,6 +11,10 @@
 namespace duckdb {
 
 DeltaPlanFragment CompileDistinctDelta(DeltaOperatorInput input) {
+	if (input.context.storage_type == RefreshType::SIMPLE_PROJECTION) {
+		// Projection upserts (including UNION ALL) consume set membership changes, without DISTINCT count state.
+		return CompileSelectionDiff(input);
+	}
 	auto &distinct_node = input.plan->Cast<LogicalDistinct>();
 	LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::DISTINCT_COUNT_AGGREGATE);
 	OPENIVM_DEBUG_PRINT("[DeltaDistinct] Rewriting DISTINCT node, %zu targets\n",

@@ -15,12 +15,13 @@ struct DeltaCompileContext {
 	Connection &metadata_con;
 	const string &view;
 	const DeltaViewModel &model;
+	RefreshType storage_type;
 };
 
 class DeltaCompiler {
 public:
 	DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-	              const DeltaViewModel &model);
+	              const DeltaViewModel &model, RefreshType storage_type);
 
 	// A copied subtree has no model nodes: it is compiled by operator kind.
 	DeltaPlanFragment Compile(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root, bool copied_subtree = false);
