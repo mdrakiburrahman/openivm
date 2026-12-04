@@ -471,6 +471,7 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	Planner planner(context);
 	PlanWithSourceColumns(planner, statement->Copy());
 	auto plan = std::move(planner.plan);
+	RejectRowIdReferences(*plan);
 	add_create_profile_step("create_compile_full_plan", full_plan_start);
 
 	// Inline CTEs so create-MV facts see the folded structure.

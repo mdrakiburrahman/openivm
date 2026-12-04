@@ -63,6 +63,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/expression/bound_subquery_expression.hpp"
 #include "duckdb/planner/expression_nullability.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
@@ -208,20 +209,20 @@ TableFunction SourceColumnsFunction() {
 		auto binder = Binder::CreateBinder(context, input.binder);
 		auto index = binder->GenerateTableIndex();
 		BoundStatement bound;
-		vector<ColumnIndex> columns;
 		for (auto &column : table.GetColumns().Logical()) {
 			bound.names.push_back(column.Name());
 			bound.types.push_back(column.Type());
-			columns.emplace_back(column.Oid());
 		}
 		auto function = SourceColumnsFunction();
 		auto get = make_uniq<LogicalGet>(index, BoundTableFunction(function), make_uniq<SourceColumnsBindData>(table),
-		                                 bound.types, bound.names);
-		get->SetColumnIds(std::move(columns));
-		bound.plan = std::move(get);
+		                                 bound.types, bound.names, table.GetVirtualColumns());
 		auto binding_names = BindContext::AliasColumnNames(table.name, bound.names, input.ref.column_name_alias);
-
-		binder->bind_context.AddEntryBinding(index, input.ref.alias, binding_names, bound.types, table);
+		// A table binding keeps native virtual columns such as rowid bindable. The entry only
+		// supplies the qualified alias: without it, generated columns bind as stored source values.
+		binder->bind_context.AddTableFunction(index, input.ref.alias, binding_names, bound.types,
+		                                      get->GetMutableColumnIds(), table, get->virtual_columns);
+		binder->bind_context.GetBindingsList().back()->Cast<TableBinding>().entry = nullptr;
+		bound.plan = std::move(get);
 		OPENIVM_DEBUG_PRINT("[SOURCE COLUMNS] Preserving generated identities in %s.%s.%s\n",
 		                    table.catalog.GetName().c_str(), table.schema.name.GetIdentifierName().c_str(),
 		                    table.name.GetIdentifierName().c_str());
@@ -315,6 +316,29 @@ static void RewriteSourceColumns(Binder &binder, SQLStatement &statement) {
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement) {
 	RewriteSourceColumns(*planner.binder, *statement);
 	planner.CreatePlan(std::move(statement));
+}
+
+void RejectRowIdReferences(LogicalOperator &op) {
+	// Before optimization a scan lists only the columns the query bound, so a rowid id here is a
+	// user reference. Row-id placeholders (e.g. for COUNT(*)) are added later by the optimizer.
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		for (auto &id : op.Cast<LogicalGet>().GetColumnIds()) {
+			if (id.IsRowIdColumn()) {
+				throw BinderException("OpenIVM: materialized views cannot reference rowid (row identifiers are not "
+				                      "stable across updates, deletes and checkpoints); use a key column instead");
+			}
+		}
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [](unique_ptr<Expression> *root) {
+		ExpressionIterator::VisitExpression<BoundSubqueryExpression>(**root, [](const BoundSubqueryExpression &sub) {
+			if (sub.Subquery().plan) {
+				RejectRowIdReferences(*sub.Subquery().plan);
+			}
+		});
+	});
+	for (auto &child : op.children) {
+		RejectRowIdReferences(*child);
+	}
 }
 
 static bool IsExplicitBinaryCollation(const LogicalType &type) {

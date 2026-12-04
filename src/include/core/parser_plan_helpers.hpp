@@ -26,6 +26,8 @@ class Planner;
 
 // Compiler-only source boundary; generated columns retain their logical identity.
 void PlanWithSourceColumns(Planner &planner, unique_ptr<SQLStatement> statement);
+// Throws when a bound, unoptimized plan reads a source's virtual rowid (issue #136).
+void RejectRowIdReferences(LogicalOperator &op);
 TableFunction SourceColumnsFunction();
 ScalarFunction CandidateValueKeyFunction();
 
