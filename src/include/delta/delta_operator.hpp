@@ -68,6 +68,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input);
 DeltaPlanFragment CompileDelimJoinDelta(DeltaOperatorInput input);
 DeltaPlanFragment CompileUnionDelta(DeltaOperatorInput input);
 DeltaPlanFragment CompileDistinctDelta(DeltaOperatorInput input);
+DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input);
 DeltaPlanFragment CompileWindowDelta(DeltaOperatorInput input);
 DeltaPlanFragment CompileTopKDelta(DeltaOperatorInput input);
 DeltaPlanFragment CompileCteDelta(DeltaOperatorInput input);

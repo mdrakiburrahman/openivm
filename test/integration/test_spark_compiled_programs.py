@@ -72,8 +72,11 @@ def compile_program(
     shapes: dict,
     force_view_delta_cascade: bool = False,
     fk_relations=(),
+    assume_insert_only: bool = False,
 ) -> list:
     facts = {"target_dialect": dialect, "compile_only": True}
+    if assume_insert_only:
+        facts["assume_insert_only"] = True
     if shapes:
         facts["delta_shape"] = shapes
     if fk_relations:
@@ -136,6 +139,7 @@ def run_scenario(
     after_compile_sql=None,
     expected_view_type=None,
     fk_relations=(),
+    assume_insert_only=False,
 ):
     """Compile with the deltas of `changed_before_compile` pending, then add those of `changed_after_compile`.
 
@@ -156,8 +160,9 @@ def run_scenario(
         view_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';")
         if view_type != str(expected_view_type):
             raise AssertionError(f"{name}: expected view type {expected_view_type}, got {view_type}")
-    native = compile_program(binary, database, "mv", "duckdb", shapes, fk_relations=fk_relations)
-    spark = compile_program(binary, database, "mv", "spark", shapes, fk_relations=fk_relations)
+    facts = {"fk_relations": fk_relations, "assume_insert_only": assume_insert_only}
+    native = compile_program(binary, database, "mv", "duckdb", shapes, **facts)
+    spark = compile_program(binary, database, "mv", "spark", shapes, **facts)
     spark_deltas = [sql for sql in spark if is_delta_statement(sql)]
     native_delta_positions = [i for i, sql in enumerate(native) if is_delta_statement(sql)]
     if not spark_deltas or len(spark_deltas) != len(native_delta_positions):
@@ -400,6 +405,31 @@ def main():
         root = Path(temp_dir)
         run_signed_zero_snapshot_companion(binary, root)
         run_nested_zero_snapshot_companion(binary, root)
+        run_scenario(
+            binary,
+            root,
+            "distinct_union_insert_only",
+            {},
+            "SELECT x, CAST(x AS VARCHAR) AS identity FROM (SELECT DISTINCT x FROM a) selected "
+            "UNION ALL SELECT x, CAST(x AS VARCHAR) FROM b",
+            {},
+            extra_setup="CREATE TABLE a(x DOUBLE); CREATE TABLE b(x DOUBLE); INSERT INTO a VALUES (1.0);",
+            after_compile_sql="INSERT INTO a VALUES (2.0), (1.0), (NULL), ('-0.0'::DOUBLE); INSERT INTO b VALUES (1.0);",
+            expected_view_type=2,
+            assume_insert_only=True,
+        )
+        run_scenario(
+            binary,
+            root,
+            "distinct_on_union_insert_only",
+            {},
+            "(SELECT DISTINCT ON (k) k, v FROM a ORDER BY k, v DESC) UNION ALL SELECT k, v FROM b",
+            {},
+            extra_setup="CREATE TABLE a(k INT, v INT); CREATE TABLE b(k INT, v INT); INSERT INTO a VALUES (1, 10);",
+            after_compile_sql="INSERT INTO a VALUES (1, 20);",
+            expected_view_type=2,
+            assume_insert_only=True,
+        )
         # Spark normalizes signed zeros in grouping keys, including nested values. The last union
         # is the signed top-k selection and must reach the outer filter with its original payload.
         nested_zero_topk = (

@@ -7,6 +7,10 @@
 namespace duckdb {
 
 DeltaPlanFragment CompileAggregateDelta(DeltaOperatorInput input) {
+	if (input.context.storage_type == RefreshType::SIMPLE_PROJECTION) {
+		// Inlined views can express DISTINCT as a counting aggregate. A projection consumes result rows.
+		return CompileSelectionDiff(input);
+	}
 	auto &agg_node = input.plan->Cast<LogicalAggregate>();
 	LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::AGGREGATE_GROUP_BY_MULTIPLICITY);
 	OPENIVM_DEBUG_PRINT("[DeltaAggregate] Rewriting AGGREGATE node, %zu groups, %zu aggregates\n",

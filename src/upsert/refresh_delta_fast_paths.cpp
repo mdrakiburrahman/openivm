@@ -239,9 +239,9 @@ DeltaActivityResult BuildDeltaActivityResult(RefreshMetadata &metadata, Connecti
 }
 
 DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                             const string &view_name, const vector<string> &delta_table_names,
-                                             const string &view_catalog_name, const string &view_schema_name,
-                                             const string &attached_db_catalog_name,
+                                             const string &view_name, RefreshType view_type,
+                                             const vector<string> &delta_table_names, const string &view_catalog_name,
+                                             const string &view_schema_name, const string &attached_db_catalog_name,
                                              const string &attached_db_schema_name,
                                              const DeltaActivityResult *precomputed_delta_activity,
                                              const openivm::CompileFacts *facts) {
@@ -262,11 +262,10 @@ DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMeta
 		flags.active_delta_table_names = summary.active_delta_table_names;
 	}
 	if (flags.insert_only || (facts && facts->assume_insert_only)) {
-		// A top-k in the stored query evicts a selected row when a better one is inserted, so the view's delta
-		// retracts rows even when every source delta is insert-only.
-		flags.retracts_on_insert = SqlUtils::HasRowLimit(metadata.GetViewQuery(view_name));
+		flags.retracts_on_insert =
+		    SqlUtils::CanRetractOnInsert(metadata.GetViewQuery(view_name), view_type == RefreshType::SIMPLE_PROJECTION);
 		if (flags.retracts_on_insert) {
-			OPENIVM_DEBUG_PRINT("[UPSERT] Stored query of %s has a top-k: insert-only fast paths disabled\n",
+			OPENIVM_DEBUG_PRINT("[UPSERT] Stored query of %s can retract on insert: insert-only fast paths disabled\n",
 			                    view_name.c_str());
 			flags.insert_only = false;
 		}

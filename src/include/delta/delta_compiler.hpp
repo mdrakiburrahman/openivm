@@ -15,12 +15,14 @@ struct DeltaCompileContext {
 	Connection &metadata_con;
 	const string &view;
 	const DeltaViewModel &model;
+	// The persisted type decides if DISTINCT and aggregates emit result rows or aggregate state.
+	RefreshType storage_type;
 };
 
 class DeltaCompiler {
 public:
 	DeltaCompiler(OptimizerExtensionInput &input, Connection &metadata_con, const string &view,
-	              const DeltaViewModel &model);
+	              const DeltaViewModel &model, RefreshType storage_type);
 
 	// A copied subtree has no model nodes: it is compiled by operator kind.
 	DeltaPlanFragment Compile(unique_ptr<LogicalOperator> &plan, LogicalOperator *&root, bool copied_subtree = false);
@@ -30,8 +32,7 @@ private:
 	unordered_map<const LogicalOperator *, idx_t> node_by_plan;
 };
 
-// Refresh-time model: node kinds, max table index and a refresh type whose only consumer is the SIMPLE_PROJECTION
-// check in the join rule. Aux-state metadata and lineage are not loaded, so aux-dependent types are not refined.
+// Refresh-time model for dispatch and join planning. The persisted storage type lives in DeltaCompileContext.
 DeltaViewModel BuildRefreshDeltaViewModel(OptimizerExtensionInput &input, LogicalOperator *optimized_plan,
                                           const vector<string> &output_names);
 

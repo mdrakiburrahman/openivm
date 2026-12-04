@@ -151,11 +151,12 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	                                                       "IVM: missing view definition for '" + view + "'"));
 	RefreshMetadata metadata(con);
 	metadata.UseView(RefreshMetadata::PlanningView(input.context, view));
+	// The normalized stored SQL may contain counting aggregates absent in the original definition.
+	auto storage_type = metadata.GetViewType(view);
 	if (!window_partition_keys &&
 	    openivm::CompileFactsContextSlot::Get(input.context).target_dialect == SqlDialect::DUCKDB &&
 	    !HasObservableTopKOrder(input.context, *planner.binder, *planner.plan)) {
-		auto type = metadata.GetViewType(view);
-		if (type == RefreshType::SIMPLE_PROJECTION || type == RefreshType::SIMPLE_AGGREGATE) {
+		if (storage_type == RefreshType::SIMPLE_PROJECTION || storage_type == RefreshType::SIMPLE_AGGREGATE) {
 			auto data_table = SqlUtils::FullName(view_catalog, view_schema, IncrementalTableNames::DataTableName(view));
 			plan = DiffStoredResult(input.context, input.optimizer.binder, metadata.GetViewQuery(view), data_table);
 			AddInsertNode(input.context, input.optimizer.binder, plan, view, view_catalog, view_schema);
@@ -240,7 +241,7 @@ void IncrementalRewriteRule::IncrementalRewriteRuleFunction(OptimizerExtensionIn
 	while (input.optimizer.binder.GenerateTableIndex().index <= delta_model.max_table_index) {
 	}
 
-	DeltaCompiler compiler(input, con, view, delta_model);
+	DeltaCompiler compiler(input, con, view, delta_model, storage_type);
 
 	OPENIVM_DEBUG_PRINT("[IVM Rewrite] === Starting IR delta compilation ===\n");
 	auto root = optimized_plan.get();

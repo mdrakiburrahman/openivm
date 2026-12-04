@@ -203,17 +203,19 @@ static unique_ptr<LogicalOperator> WeightSelection(Binder &binder, unique_ptr<Lo
 	return AppendConstantMultiplicity(binder, std::move(selection), weight);
 }
 
-// ΔTopK(R) = TopK(R_new) - TopK(R_old) as a signed relation. R_new reads the current base tables. R_old evaluates
-// the same subtree over each base table's pre-delta state, so it is exact whatever the input computes (an
-// aggregate's delta, for one, is not a row delta of its output). CREATE appends every input column to the ORDER BY
-// as a tie-breaker, so both selections pick the same tuples among ties.
-static DeltaPlanFragment CompileTopKDiff(DeltaOperatorInput input) {
+} // namespace
+
+// A non-linear selection produces a row delta by evaluating it over current and pre-delta base tables.
+DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
 	ClientContext &context = input.context.input.context;
 	Binder &binder = input.context.input.optimizer.binder;
-	OPENIVM_DEBUG_PRINT("[DeltaTopK] %s: diffing the selection over current and pre-delta base tables\n",
+	OPENIVM_DEBUG_PRINT("[DeltaSelection] %s: diffing the selection over current and pre-delta base tables\n",
 	                    LogicalOperatorToString(input.plan->type).c_str());
-	// Views created before CREATE totalized top-k orders still need both selections to agree on ties.
-	TotalizeTopKOrder(*input.plan);
+	const bool top_k = IsTopKSelection(*input.plan);
+	if (top_k) {
+		// Legacy views still need both selections to agree on top-k ties.
+		TotalizeTopKOrder(*input.plan);
+	}
 	input.plan->ResolveOperatorTypes();
 	const auto original_bindings = input.plan->GetColumnBindings();
 	auto types = input.plan->types;
@@ -229,9 +231,10 @@ static DeltaPlanFragment CompileTopKDiff(DeltaOperatorInput input) {
 	terms.push_back(WeightSelection(binder, std::move(old_selection), -1));
 	types.push_back(input.mul_type);
 	auto result = AssembleJoinUnionAll(terms, types, binder);
-	// Spark grouping can normalize signed zeros inside the payload before an enclosing operator reads it.
+	// Top-k can pass signed rows through; its upsert never assumes inserts only. DISTINCT and aggregate
+	// result diffs need compaction before an append upsert. Spark compaction preserves floating payloads.
 	bool preserve_payload =
-	    openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::SPARK &&
+	    top_k && openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::SPARK &&
 	    std::any_of(types.begin(), types.end(), [](const LogicalType &type) {
 		    return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
 	    });
@@ -242,13 +245,11 @@ static DeltaPlanFragment CompileTopKDiff(DeltaOperatorInput input) {
 
 	auto mul_binding =
 	    ReplaceJoinOutputBindings(*input.root, *input.plan, original_bindings, result->GetColumnBindings());
-	OPENIVM_DEBUG_PRINT("[DeltaTopK] Done, mul_binding: table=%lu col=%lu\n",
+	OPENIVM_DEBUG_PRINT("[DeltaSelection] Done, mul_binding: table=%lu col=%lu\n",
 	                    (unsigned long)mul_binding.table_index.index,
 	                    (unsigned long)mul_binding.column_index.GetIndex());
 	return {std::move(result), mul_binding};
 }
-
-} // namespace
 
 DeltaPlanFragment CompileTopKDelta(DeltaOperatorInput input) {
 	// A top-k is not linear: ΔTopK(R) != TopK(ΔR). CREATE moves the view's outermost ORDER BY/LIMIT to the
@@ -256,7 +257,7 @@ DeltaPlanFragment CompileTopKDelta(DeltaOperatorInput input) {
 	// a nested top-k), and its selection must be maintained exactly.
 	if (IsTopKSelection(*input.plan)) {
 		LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::TOPK_DIFF);
-		return CompileTopKDiff(std::move(input));
+		return CompileSelectionDiff(std::move(input));
 	}
 	LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::TOPK_STRIP);
 	// A standalone ORDER BY is stripped: a materialized view is a table, and tables have no inherent order. We
