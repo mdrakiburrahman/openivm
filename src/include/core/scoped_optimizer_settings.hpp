@@ -19,6 +19,11 @@ inline string FinalPlanDisabledOptimizers(ClientContext &context, bool cross_sys
 	return openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS;
 }
 
+inline string RefreshExecutionDisabledOptimizers(bool disable_row_group_pruner) {
+	return disable_row_group_pruner ? string(openivm::REFRESH_DISABLED_OPTIMIZERS) + ",row_group_pruner"
+	                                : openivm::REFRESH_DISABLED_OPTIMIZERS;
+}
+
 // Disables optimizers for the lifetime of the object. The option is database-wide, so concurrent
 // scopes share it: a starting scope adds each optimizer it needs that is missing, and the last scope
 // needing one removes it on release, only if a scope added it. A value set by the user since OpenIVM
