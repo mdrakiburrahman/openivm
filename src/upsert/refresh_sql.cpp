@@ -1380,6 +1380,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 	bool use_transient_mv_delta = target_is_ducklake && !has_downstream && !insert_only && has_left_join &&
 	                              dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && duckdb_target;
 	bool skip_proj_delete = fast_paths.skip_proj_delete;
+	inner_facts_slot_facts->append_projection_delta =
+	    dispatch_refresh_type == RefreshType::SIMPLE_PROJECTION && (skip_proj_delete || (insert_only && has_left_join));
 	bool minmax_incremental = fast_paths.minmax_incremental;
 	bool running_window_incremental =
 	    (active_facts.running_window_incremental && active_facts.assume_insert_only &&

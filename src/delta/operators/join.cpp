@@ -1603,12 +1603,11 @@ static bool RegularNtermPreservesFKPruning(ClientContext &context, const openivm
 // ============================================================================
 // BuildInclusionExclusionTerms: create 2^N - 1 delta terms
 // ============================================================================
-static vector<unique_ptr<LogicalOperator>>
-BuildInclusionExclusionTerms(DeltaOperatorInput input, ClientContext &context, Binder &binder,
-                             const vector<JoinLeafInfo> &leaves, bool has_left_join,
-                             const vector<ColumnBinding> &existing_multiplicity_bindings,
-                             vector<TransitioningKeyCTEDefinition> &transition_ctes,
-                             const vector<vector<DeltaJoinKeyProbe>> &key_probes, DeltaSourceCache &source_cache) {
+static vector<unique_ptr<LogicalOperator>> BuildInclusionExclusionTerms(
+    DeltaOperatorInput input, ClientContext &context, Binder &binder, const vector<JoinLeafInfo> &leaves,
+    bool has_left_join, const vector<ColumnBinding> &existing_multiplicity_bindings,
+    vector<TransitioningKeyCTEDefinition> &transition_ctes, const vector<vector<DeltaJoinKeyProbe>> &key_probes,
+    DeltaSourceCache &source_cache, bool &has_negative_term) {
 	size_t N = leaves.size();
 	vector<unique_ptr<LogicalOperator>> terms;
 
@@ -1790,6 +1789,7 @@ BuildInclusionExclusionTerms(DeltaOperatorInput input, ClientContext &context, B
 			}
 		}
 
+		has_negative_term |= mul_bindings.size() % 2 == 0;
 		terms.push_back(FinalizeJoinTerm(binder, std::move(term),
 		                                 RenumberBindings(existing_multiplicity_bindings, renumbered.idx_map),
 		                                 mul_bindings, input.mul_type, true));
@@ -2072,6 +2072,7 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	vector<unique_ptr<LogicalOperator>> terms;
 	// Source watermarks and delta tables are read once per compile, not once per term and leaf.
 	DeltaSourceCache source_cache;
+	bool has_negative_term = false;
 	if (all_ducklake) {
 		TransitionKeyCTEIndexes transition_cte_indexes;
 		DuckLakeNullPaddingGuard guard;
@@ -2096,14 +2097,22 @@ DeltaPlanFragment CompileJoinDelta(DeltaOperatorInput input) {
 	} else if (regular_nterm) {
 		terms = BuildRegularJoinTerms(input, context, binder, leaves, unchanged_mask, has_left_join,
 		                              join_facts.existing_multiplicity_bindings, source_cache);
+		has_negative_term = terms.size() > 1; // Reconstructed old inputs carry negative delta rows.
 	} else {
 		terms = BuildInclusionExclusionTerms(input, context, binder, leaves, has_left_join,
 		                                     join_facts.existing_multiplicity_bindings, transition_ctes, key_probes,
-		                                     source_cache);
+		                                     source_cache, has_negative_term);
 	}
 
 	// 4. UNION ALL
 	auto result = AssembleJoinUnionAll(terms, types, binder);
+	// An append-only upsert consumes positive rows directly. A single physical source can contribute
+	// multiple delta leaves (a self-join), so cancel algebraic retractions before they reach that upsert.
+	if (compile_facts.append_projection_delta && has_negative_term) {
+		OPENIVM_DEBUG_PRINT("[DeltaJoin] Consolidating signed terms for projection append\n");
+		auto mul = result->GetColumnBindings().back();
+		result = CompactDeltaNode(context, binder, std::move(result), binder.GenerateTableIndex(), mul).op;
+	}
 	for (auto definition = transition_ctes.rbegin(); definition != transition_ctes.rend(); definition++) {
 		result = make_uniq<LogicalMaterializedCTE>(Identifier(definition->name), definition->cte_index,
 		                                           definition->types.size(), std::move(definition->node),
