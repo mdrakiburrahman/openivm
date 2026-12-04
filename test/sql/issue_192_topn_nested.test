@@ -1642,7 +1642,7 @@ SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
 0	0
 
 statement ok
-INSERT INTO map_277 VALUES (2), (2), (NULL);
+INSERT INTO map_277 VALUES (2), (2), (0), (0), (NULL);
 INSERT INTO items_277 VALUES (104, NULL, 11), (105, 2, 20);
 UPDATE items_277 SET score = -6 WHERE item_id = 101;
 DELETE FROM map_277 WHERE category = 3;
@@ -1675,14 +1675,17 @@ SELECT (SELECT count(*) FROM (FROM mv_277 EXCEPT ALL FROM expected_277)),
 ----
 0	0
 
-query I
-SELECT bool_or(contains(sql, 'openivm_lj.') AND contains(sql, 'LIMIT'))
-   AND NOT bool_or(contains(sql, 'openivm_lj_src'))
+query III
+SELECT count(DISTINCT version),
+       count(DISTINCT version) FILTER (WHERE starts_with(sql, 'INSERT INTO ')
+           AND contains(split_part(sql, chr(10), 1), 'openivm_data_')
+           AND contains(sql, 'LIMIT') AND contains(sql, ') openivm_lj' || chr(10) || 'WHERE EXISTS')),
+       count(*) FILTER (WHERE contains(sql, 'openivm_lj_src'))
 FROM openivm_compiled_statements
 WHERE operation = 'refresh'
   AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_277');
 ----
-true
+4	4	0
 
 statement ok
 RESET openivm_archive_compiled_sql;
