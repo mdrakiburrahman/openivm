@@ -1482,6 +1482,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                             internal_catalog_prefix, emit_cascade, affected_mode, affected_query,
 		                             has_source_deletes, row_identity, output);
 	};
+	auto render_spark_group_query = [&](const string &query, const vector<string> &names) {
+		return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
+		                                       /*infer_spark_case_null_type=*/true);
+	};
 	auto compile_join_recompute = [&](const vector<string> &keys, GroupRecomputeAffectedMode affected_mode,
 	                                  bool indexed = false) {
 		// The join's primary delta cannot name every changed key through a derived input.
@@ -1516,10 +1520,7 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			}
 		}
 		if (target_dialect == SqlDialect::SPARK) {
-			output.render_query = [&](const string &query, const vector<string> &names) {
-				return RenderStoredViewQueryForDialect(con, query, names, target_dialect, view_time_travel_pins,
-				                                       /*infer_spark_case_null_type=*/true);
-			};
+			output.render_query = render_spark_group_query;
 		}
 		return compile_group_recompute(keys, affected_mode, "", emit_cascade_delta_for_recompute, output);
 	};
@@ -2143,9 +2144,16 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		throw InvalidInputException("SEMI_ANTI_RECOMPUTE view '%s' has no aux metadata", view_name);
 	}
 	case RefreshType::GROUP_RECOMPUTE: {
-		upsert_query = compile_group_recompute(group_cols, metadata.GetGroupRecomputeAffectedMode(view_name),
-		                                       metadata.GetGroupRecomputeAffectedQuery(view_name),
-		                                       emit_cascade_delta_for_recompute);
+		auto affected_mode = metadata.GetGroupRecomputeAffectedMode(view_name);
+		GroupRecomputeOutputOptions output;
+		if (target_dialect == SqlDialect::SPARK && !emit_cascade_delta_for_recompute &&
+		    affected_mode == GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER) {
+			output.data_columns = SqlUtils::WithoutMultiplicity(column_names);
+			output.render_query = render_spark_group_query;
+		}
+		upsert_query =
+		    compile_group_recompute(group_cols, affected_mode, metadata.GetGroupRecomputeAffectedQuery(view_name),
+		                            emit_cascade_delta_for_recompute, output);
 		break;
 	}
 	case RefreshType::TOP_K:

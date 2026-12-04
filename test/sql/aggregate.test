@@ -7735,3 +7735,91 @@ WHERE v.view_sql_name = 'orphan_avg_mv';
 
 statement ok
 RESET openivm_archive_compiled_sql;
+
+
+# Discover changed groups even when the outer filter hides their partial aggregate (#288).
+statement ok
+SET openivm_archive_compiled_sql=true;
+CREATE TABLE amounts_288(id INTEGER, group_id INTEGER, amount INTEGER);
+INSERT INTO amounts_288 VALUES (1,1,6);
+CREATE MATERIALIZED VIEW mv_288 AS SELECT id, group_id, total FROM (SELECT group_id AS id, group_id, SUM(amount) AS total FROM amounts_288 GROUP BY group_id) q WHERE total > 5;
+CREATE VIEW expected_288 AS SELECT id, group_id, total FROM (SELECT group_id AS id, group_id, SUM(amount) AS total FROM amounts_288 GROUP BY group_id) q WHERE total > 5;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_288';
+----
+6
+
+statement ok
+CREATE TEMP TABLE spark_288_before AS
+SELECT stmt_order, regexp_replace(sql, '(openivm_affected_[a-z0-9_]+__)[0-9]+', '\1', 'g') AS sql
+FROM openivm_compile_with_facts('mv_288', '{"target_dialect":"spark","compile_only":true}');
+
+statement ok
+INSERT INTO amounts_288 VALUES (2,1,-2);
+
+query III
+WITH compiled AS (
+    SELECT stmt_order, regexp_replace(sql, '(openivm_affected_[a-z0-9_]+__)[0-9]+', '\1', 'g') AS sql
+    FROM openivm_compile_with_facts('mv_288', '{"target_dialect":"spark","compile_only":true}')
+)
+SELECT bool_or(contains(sql, 'openivm_delta_amounts_288') AND contains(sql, 'openivm_affected_')),
+       bool_or(contains(sql, '"system".main.') OR contains(sql, ' AS HUGEINT')),
+       (SELECT count(*) FROM (
+           (FROM compiled EXCEPT ALL FROM spark_288_before)
+           UNION ALL (FROM spark_288_before EXCEPT ALL FROM compiled)))
+FROM compiled;
+----
+true	false	0
+
+statement ok
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+statement ok
+INSERT INTO amounts_288 VALUES (3,1,6),(4,NULL,9),(5,1,22);
+UPDATE amounts_288 SET amount=10 WHERE id=4;
+DELETE FROM amounts_288 WHERE id IN (2,5);
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+statement ok
+DELETE FROM amounts_288;
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+statement ok
+INSERT INTO amounts_288 VALUES (6,1,12),(7,NULL,6);
+PRAGMA refresh('mv_288');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_288 EXCEPT ALL FROM expected_288)),
+       (SELECT count(*) FROM (FROM expected_288 EXCEPT ALL FROM mv_288));
+----
+0	0
+
+query II
+SELECT bool_or(contains(sql, 'openivm_affected_')), bool_or(contains(sql, 'openivm_current_'))
+FROM openivm_compiled_statements
+WHERE operation = 'refresh'
+  AND view_name = (SELECT view_name FROM openivm_views WHERE view_sql_name = 'mv_288');
+----
+true	false
+
+statement ok
+RESET openivm_archive_compiled_sql;

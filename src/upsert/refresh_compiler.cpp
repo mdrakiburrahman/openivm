@@ -94,8 +94,8 @@ static bool HasHaving(QueryNode &node) {
 }
 
 // Affected groups are found by evaluating the view over source deltas, where a predicate on an
-// aggregate would test the delta's partial aggregate. Dropping the top-level HAVING and every CTE
-// that filters a grouped CTE (LPTS's form of HAVING) yields a superset of the affected groups.
+// aggregate would test the delta's partial aggregate. Drop the top-level HAVING and WHERE
+// clauses over grouped CTEs (LPTS's form of HAVING) to find a superset of affected groups.
 // Returns false when another HAVING remains, so the caller diffs the current view instead.
 static bool TryBuildGroupRecomputeAffectedQuery(const string &view_query_sql, string &affected_query_sql) {
 	affected_query_sql = view_query_sql;
@@ -108,25 +108,28 @@ static bool TryBuildGroupRecomputeAffectedQuery(const string &view_query_sql, st
 		auto &root = *parser.statements[0]->Cast<SelectStatement>().node;
 		bool relaxed = false;
 		auto &ctes = root.cte_map.map;
-		for (auto &cte : ctes) {
-			auto &body = *cte.second->query_node;
+		auto relax_group_filter = [&](QueryNode &body) {
 			if (body.type != QueryNodeType::SELECT_NODE) {
-				continue;
+				return;
 			}
 			auto &filter = body.Cast<SelectNode>();
 			if (!filter.where_clause || !filter.from_table ||
 			    filter.from_table->type != TableReferenceType::BASE_TABLE) {
-				continue;
+				return;
 			}
 			auto &source = filter.from_table->Cast<BaseTableRef>();
 			auto aggregate = ctes.find(source.Table());
 			if (!source.GetQualifiedName().Schema().GetIdentifierName().empty() || aggregate == ctes.end() ||
 			    aggregate->second->query_node->type != QueryNodeType::SELECT_NODE ||
 			    aggregate->second->query_node->Cast<SelectNode>().groups.group_expressions.empty()) {
-				continue;
+				return;
 			}
 			filter.where_clause.reset();
 			relaxed = true;
+		};
+		relax_group_filter(root);
+		for (auto &cte : ctes) {
+			relax_group_filter(*cte.second->query_node);
 		}
 		if (root.type == QueryNodeType::SELECT_NODE && root.Cast<SelectNode>().having) {
 			root.Cast<SelectNode>().having.reset();
