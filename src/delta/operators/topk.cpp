@@ -211,7 +211,8 @@ DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
 	Binder &binder = input.context.input.optimizer.binder;
 	OPENIVM_DEBUG_PRINT("[DeltaSelection] %s: diffing the selection over current and pre-delta base tables\n",
 	                    LogicalOperatorToString(input.plan->type).c_str());
-	if (IsTopKSelection(*input.plan)) {
+	const bool top_k = IsTopKSelection(*input.plan);
+	if (top_k) {
 		// Legacy views still need both selections to agree on top-k ties.
 		TotalizeTopKOrder(*input.plan);
 	}
@@ -230,9 +231,10 @@ DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
 	terms.push_back(WeightSelection(binder, std::move(old_selection), -1));
 	types.push_back(input.mul_type);
 	auto result = AssembleJoinUnionAll(terms, types, binder);
-	// Spark grouping can normalize signed zeros inside the payload before an enclosing operator reads it.
+	// Top-k can pass signed rows through; its upsert never assumes inserts only. DISTINCT and aggregate
+	// result diffs need compaction before an append upsert. Spark compaction preserves floating payloads.
 	bool preserve_payload =
-	    openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::SPARK &&
+	    top_k && openivm::CompileFactsContextSlot::Get(context).target_dialect == SqlDialect::SPARK &&
 	    std::any_of(types.begin(), types.end(), [](const LogicalType &type) {
 		    return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsFloating(); });
 	    });
