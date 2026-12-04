@@ -193,6 +193,15 @@ other dialects.
   are no longer shared, and metadata rows. DuckLake targets retain the existing
   restriction on cross-catalog DROP inside an explicit transaction.
 
+- **`rowid` is rejected.** A materialized view whose definition reads a source's virtual
+  `rowid` (anywhere: output, `WHERE`, join, `GROUP BY`, `ORDER BY`, window, subquery, CTE, or
+  through an ordinary view or table macro) fails at `CREATE [OR REPLACE] MATERIALIZED VIEW`.
+  Row identifiers are not stable across updates, deletes and checkpoints (an inserted row's
+  rowid is only assigned at commit, and an update of an indexed column moves the row), so
+  deltas cannot carry them. Use a key column instead. A real column named `rowid` is an
+  ordinary column and is allowed. A failed `CREATE OR REPLACE` leaves the existing view
+  unchanged.
+
 - **Schema evolution** is supported for `ADD COLUMN`, `DROP COLUMN`, and `RENAME COLUMN`
   on base tables. `RENAME TO` and `ALTER COLUMN TYPE` are rejected on tracked sources. Dropping a referenced column is
   blocked with an error. Renaming a referenced column rewrites stored MV SQL and refresh
