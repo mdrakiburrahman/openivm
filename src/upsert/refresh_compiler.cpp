@@ -2189,6 +2189,7 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 				inserted_column_expressions[raw_column] = BuildAvgFormula("d." + sum_col, "d." + count_col);
 			}
 		} else {
+			inserted_column_expressions[raw_column] = "d." + column;
 			string agg_type = agg_type_of(column);
 			auto sum_count = sum_null_count_cols.find(column);
 			if (sum_count != sum_null_count_cols.end()) {
@@ -2202,7 +2203,6 @@ string CompileAggregateGroups(const string &view_name, const vector<string> &col
 			} else {
 				updated_column_expressions[raw_column] = BuildUpdatedAggregateColumn(column);
 			}
-			inserted_column_expressions[raw_column] = "d." + column;
 		}
 	}
 
