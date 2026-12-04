@@ -1204,6 +1204,10 @@ static string BuildLeftJoinLineagePushedQuery(RefreshMetadata &metadata, const s
                                               const vector<string> &delta_table_names, const string &view_query_sql,
                                               const string &affected_source, const string &affected_alias,
                                               const string &lk, const RefreshMetadata::LeftJoinKeySource &key_source) {
+	// Filtering a source below a global limit can promote rows the view never selected.
+	if (SqlUtils::HasRowLimit(view_query_sql)) {
+		return "";
+	}
 	// Lineage stores either a raw table name or a qualified SQL identity. Use
 	// source metadata to disambiguate embedded dots/quotes, then quote only raw names.
 	auto delta_key = ResolveDeltaMetadataKey(metadata, view_name, key_source.table, delta_table_names);
