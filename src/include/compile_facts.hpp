@@ -44,6 +44,7 @@ public:
 	// re-enables the insert-only fast paths that compile_only otherwise disables.
 	// Defaults false — conservative.
 	bool assume_insert_only = false;
+	bool append_projection_delta = false; // Internal upsert decision, never supplied by the caller.
 	bool running_window_incremental = false;
 	bool emit_spark_hints = false;
 

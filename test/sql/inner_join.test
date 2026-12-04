@@ -1453,3 +1453,72 @@ SELECT COUNT(*) FROM (
 );
 ----
 0
+
+
+# One changed source contributes two independently changed join inputs (#275).
+statement ok
+CREATE TABLE customers_275(customer_id INTEGER);
+CREATE TABLE orders_275(order_id INTEGER, customer_id INTEGER);
+INSERT INTO customers_275 VALUES (1);
+CREATE VIEW expected_275 AS
+    SELECT a.order_id AS first_order, b.order_id AS second_order
+    FROM orders_275 a JOIN orders_275 b ON a.customer_id = b.customer_id
+    JOIN customers_275 c ON a.customer_id = c.customer_id;
+CREATE MATERIALIZED VIEW mv_275 AS SELECT * FROM expected_275;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_275';
+----
+2
+
+statement ok
+INSERT INTO orders_275 VALUES (20, 2);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+INSERT INTO orders_275 VALUES (10, 1);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+INSERT INTO orders_275 VALUES (30, 1), (40, NULL), (50, 1);
+UPDATE orders_275 SET customer_id = 1 WHERE order_id = 20;
+DELETE FROM orders_275 WHERE order_id IN (10, 50);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+DELETE FROM orders_275;
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
+
+statement ok
+INSERT INTO orders_275 VALUES (10, 1), (11, 1);
+PRAGMA refresh('mv_275');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_275 EXCEPT ALL FROM expected_275)),
+       (SELECT count(*) FROM (FROM expected_275 EXCEPT ALL FROM mv_275));
+----
+0	0
