@@ -192,7 +192,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 	RefreshLease lease(context, metadata_location, vn);
 	// Every later metadata read of this attempt, including SQL generation, is served from one read.
 	// It follows the lease: until then another client sharing remote metadata may refresh or replace
-	// the view (cascaded nodes reach this point without a lease from RefreshNodeWithHooks).
+	// the view. The lease is re-entrant, so it nests under the one RefreshNodeWithHooks holds.
 	auto view_record = probe_meta.LoadView(vn);
 	// Served from the record rather than another metadata read.
 	const string display_name = DisplayViewName(probe_meta, view_schema_name, vn);
@@ -1074,8 +1074,7 @@ static bool AfterHookNeedsStaging(Connection &con, const string &hook_sql, const
 
 static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const string &view_catalog_name,
                                  const string &view_schema_name, const string &view_name, bool cross_system,
-                                 const string &attached_db_catalog_name, const string &attached_db_schema_name,
-                                 bool strict_hooks) {
+                                 const string &attached_db_catalog_name, const string &attached_db_schema_name) {
 	RefreshMetadata metadata(con);
 	// Only hook paths and their errors name the view; plain refreshes skip the metadata read.
 	auto display_name = [&]() {
@@ -1088,21 +1087,16 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 	string hook_sql;
 	string hook_mode;
 	// Hooks are user SQL under the caller's collation, re-pinned for each so one hook's SET reaches no other.
-	// Returns whether the hook succeeded; a failure throws only under strict_hooks.
+	// A failing hook fails the refresh: before/replace hooks leave the view unchanged, and a
+	// staged after-hook stays pending so the next refresh retries it.
 	auto run_hook = [&]() {
 		Value collation(Settings::Get<DefaultCollationSetting>(context));
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
 		auto result = con.Query(hook_sql);
 		Settings::Set<DefaultCollationSetting>(*con.context, SetScope::SESSION, collation);
-		if (!result->HasError()) {
-			return true;
+		if (result->HasError()) {
+			throw InvalidInputException("%s-hook for '%s' failed: %s", hook_mode, display_name(), result->GetError());
 		}
-		if (strict_hooks) {
-			throw InvalidInputException("refresh_pipeline: %s-hook for '%s' failed: %s", hook_mode, display_name(),
-			                            result->GetError());
-		}
-		Printer::Print("Warning: " + hook_mode + "-hook for '" + display_name() + "' failed: " + result->GetError());
-		return false;
 	};
 	ReadRefreshHook(con, view_name, hook_sql, hook_mode);
 	bool has_refresh_hook = !hook_sql.empty();
@@ -1152,8 +1146,11 @@ static void RefreshNodeWithHooks(ClientContext &context, Connection &con, const 
 			                      !staged_after_hook && hook_mode == "after" ? hook_sql : "");
 		}
 
-		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace") && run_hook() && staged_after_hook) {
-			mark_after_hook(false);
+		if (!hook_sql.empty() && (staged_after_hook || hook_mode == "replace")) {
+			run_hook();
+			if (staged_after_hook) {
+				mark_after_hook(false);
+			}
 		}
 	} else {
 		OPENIVM_DEBUG_PRINT("[UPSERT] Skipped refresh node '%s'; continuing cascade traversal\n", view_name.c_str());
@@ -1208,23 +1205,20 @@ static void RefreshViewsLocked(ClientContext &context, const FunctionParameters 
 			auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
 			OPENIVM_DEBUG_PRINT("[PIPELINE] Refreshing '%s'\n", node.c_str());
 			RefreshNodeWithHooks(context, con, location.catalog_name, location.schema_name, node, location.cross_system,
-			                     "", "", true);
+			                     "", "");
 		}
 		return;
 	}
 
 	// Ancestors refresh first (this may populate our delta tables), dependents after.
+	// Cascaded nodes run their hooks exactly like the named view.
 	for (auto &node : metadata.CascadeOrder(target.view_name, cascade_mode)) {
-		if (node == target.view_name) {
-			RefreshNodeWithHooks(context, con, target.view_catalog_name, target.view_schema_name, target.view_name,
-			                     target.cross_system, target.attached_db_catalog_name, target.attached_db_schema_name,
-			                     false);
-			continue;
-		}
-		auto location = ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
-		RefreshViewSerialized(context, location.catalog_name, location.schema_name, node, location.cross_system,
-		                      target.attached_db_catalog_name, target.attached_db_schema_name,
-		                      /*skip_empty_refresh=*/true);
+		auto location = node == target.view_name
+		                    ? ViewLocation {target.view_catalog_name, target.view_schema_name, target.cross_system}
+		                    : ResolveViewLocation(con, node, target.view_catalog_name, target.view_schema_name);
+		OPENIVM_DEBUG_PRINT("[CASCADE] Refreshing '%s'\n", node.c_str());
+		RefreshNodeWithHooks(context, con, location.catalog_name, location.schema_name, node, location.cross_system,
+		                     target.attached_db_catalog_name, target.attached_db_schema_name);
 	}
 }
 
