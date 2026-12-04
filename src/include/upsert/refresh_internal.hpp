@@ -288,9 +288,9 @@ openivm::TimeTravelPins PrepareViewQuerySources(Connection &con, const string &v
 string DuckLakeSnapshotPlaceholder(const string &catalog_name);
 
 DeltaFastPathFlags ResolveDeltaFastPathFlags(ClientContext &context, RefreshMetadata &metadata, Connection &con,
-                                             const string &view_name, const vector<string> &delta_table_names,
-                                             const string &view_catalog_name, const string &view_schema_name,
-                                             const string &attached_db_catalog_name,
+                                             const string &view_name, RefreshType view_type,
+                                             const vector<string> &delta_table_names, const string &view_catalog_name,
+                                             const string &view_schema_name, const string &attached_db_catalog_name,
                                              const string &attached_db_schema_name,
                                              const DeltaActivityResult *precomputed_delta_activity = nullptr,
                                              const openivm::CompileFacts *facts = nullptr);

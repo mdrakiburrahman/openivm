@@ -1366,9 +1366,9 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 		                                          ? refresh_delta_activity->active_delta_table_names
 		                                          : delta_table_names;
 	} else {
-		fast_paths = ResolveDeltaFastPathFlags(context, metadata, con, view_name, delta_table_names, view_catalog_name,
-		                                       view_schema_name, attached_db_catalog_name, attached_db_schema_name,
-		                                       refresh_delta_activity, &active_facts);
+		fast_paths = ResolveDeltaFastPathFlags(context, metadata, con, view_name, view_query_type, delta_table_names,
+		                                       view_catalog_name, view_schema_name, attached_db_catalog_name,
+		                                       attached_db_schema_name, refresh_delta_activity, &active_facts);
 	}
 	add_profile_step("generate_refresh_sql.delta_fast_paths", fast_path_start,
 	                 "insert_only=" + string(fast_paths.insert_only ? "true" : "false") +

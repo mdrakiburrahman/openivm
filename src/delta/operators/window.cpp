@@ -5,6 +5,10 @@
 namespace duckdb {
 
 DeltaPlanFragment CompileWindowDelta(DeltaOperatorInput input) {
+	if (input.context.storage_type == RefreshType::SIMPLE_PROJECTION) {
+		// A window inside a projection (including lowered DISTINCT ON) can replace existing rows.
+		return CompileSelectionDiff(input);
+	}
 	LogDeltaOperatorStrategy(input, DeltaOperatorStrategy::WINDOW_PASSTHROUGH);
 	OPENIVM_DEBUG_PRINT("[DeltaWindow] Rewriting WINDOW node, %zu expressions\n", input.plan->expressions.size());
 

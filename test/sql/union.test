@@ -952,3 +952,43 @@ SELECT (SELECT count(*) FROM (FROM mv_276 EXCEPT ALL FROM expected_276)),
        (SELECT count(*) FROM (FROM expected_276 EXCEPT ALL FROM mv_276));
 ----
 0	0
+
+# An insert can replace the existing winner of a DISTINCT ON arm.
+statement ok
+CREATE TABLE winners_276(k INTEGER, v INTEGER);
+CREATE TABLE other_276(k INTEGER, v INTEGER);
+INSERT INTO winners_276 VALUES (1, 10), (NULL, 5);
+CREATE VIEW expected_winners_276 AS
+    (SELECT DISTINCT ON (k) k, v FROM winners_276 ORDER BY k, v DESC)
+    UNION ALL SELECT k, v FROM other_276;
+CREATE MATERIALIZED VIEW mv_winners_276 AS
+    (SELECT DISTINCT ON (k) k, v FROM winners_276 ORDER BY k, v DESC)
+    UNION ALL SELECT k, v FROM other_276;
+
+query I
+SELECT type FROM openivm_views WHERE view_sql_name = 'mv_winners_276';
+----
+2
+
+statement ok
+INSERT INTO winners_276 VALUES (1, 20), (NULL, 15);
+PRAGMA refresh('mv_winners_276');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_winners_276 EXCEPT ALL FROM expected_winners_276)),
+       (SELECT count(*) FROM (FROM expected_winners_276 EXCEPT ALL FROM mv_winners_276));
+----
+0	0
+
+statement ok
+INSERT INTO winners_276 VALUES (1, 30), (NULL, 25);
+INSERT INTO other_276 VALUES (1, 10), (1, 10);
+UPDATE winners_276 SET v = 12 WHERE k = 1 AND v = 20;
+DELETE FROM winners_276 WHERE v IN (30, 15);
+PRAGMA refresh('mv_winners_276');
+
+query II
+SELECT (SELECT count(*) FROM (FROM mv_winners_276 EXCEPT ALL FROM expected_winners_276)),
+       (SELECT count(*) FROM (FROM expected_winners_276 EXCEPT ALL FROM mv_winners_276));
+----
+0	0

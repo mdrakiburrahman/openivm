@@ -413,8 +413,20 @@ def main():
             "SELECT x, CAST(x AS VARCHAR) AS identity FROM (SELECT DISTINCT x FROM a) selected "
             "UNION ALL SELECT x, CAST(x AS VARCHAR) FROM b",
             {},
-            extra_setup="CREATE TABLE a(x DOUBLE); CREATE TABLE b(x DOUBLE); INSERT INTO a VALUES (1.0), ('-0.0'::DOUBLE);",
-            after_compile_sql="INSERT INTO a VALUES (2.0), (1.0), (NULL); INSERT INTO b VALUES (1.0);",
+            extra_setup="CREATE TABLE a(x DOUBLE); CREATE TABLE b(x DOUBLE); INSERT INTO a VALUES (1.0);",
+            after_compile_sql="INSERT INTO a VALUES (2.0), (1.0), (NULL), ('-0.0'::DOUBLE); INSERT INTO b VALUES (1.0);",
+            expected_view_type=2,
+            assume_insert_only=True,
+        )
+        run_scenario(
+            binary,
+            root,
+            "distinct_on_union_insert_only",
+            {},
+            "(SELECT DISTINCT ON (k) k, v FROM a ORDER BY k, v DESC) UNION ALL SELECT k, v FROM b",
+            {},
+            extra_setup="CREATE TABLE a(k INT, v INT); CREATE TABLE b(k INT, v INT); INSERT INTO a VALUES (1, 10);",
+            after_compile_sql="INSERT INTO a VALUES (1, 20);",
             expected_view_type=2,
             assume_insert_only=True,
         )

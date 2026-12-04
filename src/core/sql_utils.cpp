@@ -565,8 +565,8 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 	return statement->ToString();
 }
 
-bool SqlUtils::HasRowLimit(const string &query_sql) {
-	auto statement = TryParseSelect(query_sql);
+static bool HasRowSelection(const string &query_sql, bool include_windows) {
+	auto statement = SqlUtils::TryParseSelect(query_sql);
 	if (!statement) {
 		// Unknown shape: report a limit, which only disables optimizations.
 		return true;
@@ -574,15 +574,30 @@ bool SqlUtils::HasRowLimit(const string &query_sql) {
 	bool found = false;
 	const std::function<void(unique_ptr<TableRef> &)> ignore_refs = [](unique_ptr<TableRef> &) {
 	};
-	const std::function<void(QueryNode &)> find_limit = [&](QueryNode &node) {
+	const std::function<void(QueryNode &)> find_selection = [&](QueryNode &node) {
 		for (auto &modifier : node.modifiers) {
 			found = found || modifier->type == ResultModifierType::LIMIT_MODIFIER ||
-			        modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER;
+			        modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER ||
+			        (include_windows && modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
+			         !modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
+		}
+		if (include_windows && !found) {
+			// The stored SQL can represent DISTINCT ON as a row_number filter.
+			SqlUtils::ForEachNodeExpression(
+			    node, [&](ParsedExpression &expression) { found = found || expression.IsWindow(); });
 		}
 	};
-	SourceRefVisitor visitor {ignore_refs, {}, &find_limit};
+	SourceRefVisitor visitor {ignore_refs, {}, &find_selection};
 	SourceVisitStatement(*statement, visitor);
 	return found;
+}
+
+bool SqlUtils::HasRowLimit(const string &query_sql) {
+	return HasRowSelection(query_sql, false);
+}
+
+bool SqlUtils::CanRetractOnInsert(const string &query_sql, bool projection) {
+	return HasRowSelection(query_sql, projection);
 }
 
 static constexpr const char *CAST_EXPRESSION_PREFIX = "openivm_expr:";
