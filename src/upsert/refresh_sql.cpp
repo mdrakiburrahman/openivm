@@ -610,7 +610,8 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
                           RefreshCostEstimate *out_adaptive_estimate, const openivm::CompileFacts *facts_in,
                           Connection *metadata_connection, ProjectionDeleteRetryPlan *delete_retry_plan,
                           bool write_query_file, vector<string> *deferred_cleanup,
-                          shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair) {
+                          shared_ptr<const RefreshMetadata::ViewRecord> view_record, bool guard_nonfinite_repair,
+                          bool *disable_row_group_pruner) {
 	// Cross-system programs journal refresh_in_progress only through these outputs.
 	if (cross_system && (!out_pre_meta || !out_post_meta)) {
 		throw InternalException("OpenIVM cross-system refresh compilation requires pre/post metadata outputs");
@@ -867,6 +868,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			                      modifier->type == ResultModifierType::ORDER_MODIFIER;
 		}
 
+		if (disable_row_group_pruner && duckdb_target && !target_is_ducklake && global_publication) {
+			// Native row-group pruning can omit a Top-N winner after deletes (#284).
+			*disable_row_group_pruner = SqlUtils::HasRowLimit(*publication_parser.statements[0]);
+		}
 		if (target_dialect == SqlDialect::SPARK) {
 			publication_source_query = RenderStoredViewQueryForDialect(con, publication_query, publication_columns,
 			                                                           target_dialect, openivm::TimeTravelPins());

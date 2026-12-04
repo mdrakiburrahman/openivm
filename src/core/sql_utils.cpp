@@ -565,12 +565,7 @@ optional<string> SqlUtils::TryAddSingleSourceFilter(const string &sql, const Qua
 	return statement->ToString();
 }
 
-static bool HasRowSelection(const string &query_sql, bool include_windows) {
-	auto statement = SqlUtils::TryParseSelect(query_sql);
-	if (!statement) {
-		// Unknown shape: report a limit, which only disables optimizations.
-		return true;
-	}
+static bool HasRowSelection(SQLStatement &statement, bool include_windows) {
 	bool found = false;
 	const std::function<void(unique_ptr<TableRef> &)> ignore_refs = [](unique_ptr<TableRef> &) {
 	};
@@ -588,8 +583,18 @@ static bool HasRowSelection(const string &query_sql, bool include_windows) {
 		}
 	};
 	SourceRefVisitor visitor {ignore_refs, {}, &find_selection};
-	SourceVisitStatement(*statement, visitor);
+	SourceVisitStatement(statement, visitor);
 	return found;
+}
+
+static bool HasRowSelection(const string &query_sql, bool include_windows) {
+	auto statement = SqlUtils::TryParseSelect(query_sql);
+	// Unknown shape: report a limit, which only disables optimizations.
+	return !statement || HasRowSelection(*statement, include_windows);
+}
+
+bool SqlUtils::HasRowLimit(SQLStatement &statement) {
+	return HasRowSelection(statement, false);
 }
 
 bool SqlUtils::HasRowLimit(const string &query_sql) {

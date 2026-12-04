@@ -326,6 +326,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		bool collect_cleanup = !cross_system || split_native || atomic_ducklake_data;
 		RefreshCompileProfile compile_profile;
 		ProjectionDeleteRetryPlan delete_retry_plan;
+		bool disable_row_group_pruner = false;
 		auto generate_start = std::chrono::steady_clock::now();
 		string sql =
 		    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, vn, cross_system, attached_db_catalog_name,
@@ -334,7 +335,7 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		                       precomputed_delta_activity, adaptive_refresh ? &cost_estimate : nullptr,
 		                       /*facts=*/nullptr, /*metadata_connection=*/nullptr, &delete_retry_plan,
 		                       /*write_query_file=*/true, collect_cleanup ? &deferred_cleanup : nullptr, view_record,
-		                       /*guard_nonfinite_repair=*/true);
+		                       /*guard_nonfinite_repair=*/true, &disable_row_group_pruner);
 		// The ranked rowid program is compiled with the primary one, before refresh_in_progress is set.
 		// It only runs when DuckLake reports that the exhaustive tuple delete removed more rows than the
 		// negative delta requested, and defers the same cleanup, so it never writes outside the data
@@ -380,7 +381,8 @@ static void RefreshViewAttempt(ClientContext &context, const string &view_catalo
 		// overflow in the optimizer before the refresh query runs.
 		// disabled_optimizers is a global option: scope it to this refresh instead of a SET, which
 		// would leave it disabled for every later query of the database.
-		ScopedDisabledOptimizers disabled_optimizers(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+		ScopedDisabledOptimizers disabled_optimizers(context,
+		                                             RefreshExecutionDisabledOptimizers(disable_row_group_pruner));
 		// Refreshes update relational MV state; physical insertion order is not part of
 		// the contract. Let DuckDB avoid large order-preservation buffers for big
 		// INSERT/CREATE TABLE style refresh plans.
@@ -1411,10 +1413,15 @@ static string BuildTransactionalRefreshViewSQL(ClientContext &context, Connectio
 	}
 	ScopedDisabledOptimizers disabled_optimizers(context, openivm::TEMPLATE_DATA_DEPENDENT_OPTIMIZERS);
 	vector<string> deferred_cleanup;
+	bool disable_row_group_pruner = false;
 	auto program =
 	    GenerateRefreshSQL(context, view_catalog_name, view_schema_name, view_name, false, attached_db_catalog_name,
 	                       attached_db_schema_name, nullptr, nullptr, nullptr, &conservative_activity, nullptr, &facts,
-	                       &metadata_con, nullptr, true, &deferred_cleanup, view_record);
+	                       &metadata_con, nullptr, true, &deferred_cleanup, view_record,
+	                       /*guard_nonfinite_repair=*/false, &disable_row_group_pruner);
+	if (disable_row_group_pruner) {
+		lock_state.DisableRefreshOptimizers(context, true);
+	}
 	lock_state.DeferDeltaCleanup(std::move(deferred_cleanup));
 	// DEFAULT now() is transaction-stable. Stamp this invocation's emitted MV deltas
 	// explicitly, and use the same boundary for its metadata, so subsequent refreshes

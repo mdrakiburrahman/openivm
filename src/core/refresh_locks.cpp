@@ -763,10 +763,11 @@ RebindQueryInfo TransactionalMVLockState::OnRebindPreparedStatement(ClientContex
 	return RebindQueryInfo::DO_NOT_REBIND;
 }
 
-void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context) {
+void TransactionalMVLockState::DisableRefreshOptimizers(ClientContext &context, bool disable_row_group_pruner) {
 	lock_guard<mutex> guard(state_lock);
 	// Replace a held scope rather than keep it: a new scope re-adds overrides a user SET removed.
-	refresh_optimizers = make_uniq<ScopedDisabledOptimizers>(context, openivm::REFRESH_DISABLED_OPTIMIZERS);
+	refresh_optimizers =
+	    make_uniq<ScopedDisabledOptimizers>(context, RefreshExecutionDisabledOptimizers(disable_row_group_pruner));
 }
 
 idx_t TransactionalMVLockState::AddCollationSwitch(string collation) {

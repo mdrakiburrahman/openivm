@@ -193,7 +193,7 @@ public:
 	void DeferDeltaCleanup(vector<string> statements);
 	//! A refresh program returned to the caller's transaction runs after the refresh pragma returns. Keep
 	//! the refresh optimizer overrides until that transaction ends.
-	void DisableRefreshOptimizers(ClientContext &context);
+	void DisableRefreshOptimizers(ClientContext &context, bool disable_row_group_pruner = false);
 	//! Such a program brackets each view's statements with SET openivm_internal_refresh_collation = id: ToggleCollation
 	//! first records the session's collation and pins `collation`, then restores it; transaction end closes leftovers.
 	idx_t AddCollationSwitch(string collation);
