@@ -7751,7 +7751,28 @@ SELECT type FROM openivm_views WHERE view_sql_name = 'mv_288';
 6
 
 statement ok
+CREATE TEMP TABLE spark_288_before AS
+SELECT stmt_order, regexp_replace(sql, '(openivm_affected_[a-z0-9_]+__)[0-9]+', '\1', 'g') AS sql
+FROM openivm_compile_with_facts('mv_288', '{"target_dialect":"spark","compile_only":true}');
+
+statement ok
 INSERT INTO amounts_288 VALUES (2,1,-2);
+
+query III
+WITH compiled AS (
+    SELECT stmt_order, regexp_replace(sql, '(openivm_affected_[a-z0-9_]+__)[0-9]+', '\1', 'g') AS sql
+    FROM openivm_compile_with_facts('mv_288', '{"target_dialect":"spark","compile_only":true}')
+)
+SELECT bool_or(contains(sql, 'openivm_delta_amounts_288') AND contains(sql, 'openivm_affected_')),
+       bool_or(contains(sql, '"system".main.') OR contains(sql, ' AS HUGEINT')),
+       (SELECT count(*) FROM (
+           (FROM compiled EXCEPT ALL FROM spark_288_before)
+           UNION ALL (FROM spark_288_before EXCEPT ALL FROM compiled)))
+FROM compiled;
+----
+true	false	0
+
+statement ok
 PRAGMA refresh('mv_288');
 
 query II
