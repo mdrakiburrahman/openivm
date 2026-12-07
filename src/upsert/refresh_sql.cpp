@@ -1471,8 +1471,10 @@ string GenerateRefreshSQL(ClientContext &context, const string &view_catalog_nam
 			OPENIVM_DEBUG_PRINT("[UPSERT] GROUP_RECOMPUTE has no active deltas after filtering\n");
 			return "";
 		}
-		if (affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS) {
-			// Scope even unchanged UNION arms to the keys discovered on the active arms.
+		if (affected_mode == GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS ||
+		    affected_mode == GroupRecomputeAffectedMode::UNION_DELTA_KEYS) {
+			// Scope even unchanged UNION arms to the keys discovered on the active arms;
+			// UNION key discovery replaces every current scan, including those with an empty delta.
 			group_recompute_sources = delta_table_names;
 		}
 		auto delta_specs = build_group_recompute_specs();

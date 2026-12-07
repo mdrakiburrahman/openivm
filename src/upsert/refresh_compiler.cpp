@@ -2877,6 +2877,20 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
 	return sql;
 }
 
+static string BuildUnionDeltaAffectedKeys(const string &view_query_sql, const string &group_csv,
+                                          const vector<GroupRecomputeDeltaSpec> &delta_table_specs) {
+	string delta_query = view_query_sql;
+	for (auto &spec : delta_table_specs) {
+		auto next =
+		    SqlUtils::ReplaceTableReferences(delta_query, spec.source_sql, BuildGroupRecomputeDeltaRowsSQL(spec));
+		if (next == delta_query) {
+			return "";
+		}
+		delta_query = std::move(next);
+	}
+	return "SELECT DISTINCT " + group_csv + " FROM (" + delta_query + ") openivm_union_delta_keys";
+}
+
 string CompileGroupRecompute(ClientContext &context, const string &view_name, const string &view_query_sql,
                              const vector<string> &group_columns,
                              const vector<GroupRecomputeDeltaSpec> &delta_table_specs, const string &catalog_prefix,
@@ -2907,11 +2921,29 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	};
 
 	string affected_temp_table = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
+	string recompute_query = view_query_sql;
+	if (affected_mode == GroupRecomputeAffectedMode::UNION_DELTA_KEYS) {
+		// In a row-local UNION tree, any changed output key comes from an old or new delta image.
+		// Current rows of every arm still participate in repairing affected keys.
+		if (affected_query_sql.empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
+			auto affected_keys = BuildUnionDeltaAffectedKeys(view_query_sql, group_csv, delta_table_specs);
+			if (!affected_keys.empty()) {
+				if (emit_cascade_delta) {
+					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table,
+					                                    affected_keys, group_columns, catalog_prefix);
+				}
+				// Spark lowers the UNION affected-key table to a session-local view.
+				auto match = SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_tgt");
+				return BuildAffectedKeyRefreshSQL(data_table, recompute_query, affected_keys, "openivm_tgt",
+				                                  "AS openivm_tgt", "openivm_aff", match, match, affected_temp_table);
+			}
+		}
+		affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
+	}
 	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
 	if (!emit_cascade_delta) {
 		affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
 	}
-	string recompute_query = view_query_sql;
 	if (affected_query_sql.empty() && affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	    ShouldUseCurrentDiffGroupRecompute(view_query_sql, delta_table_specs)) {
 		OPENIVM_DEBUG_PRINT("[CompileGroupRecompute] using current-diff affected keys for large affected query\n");

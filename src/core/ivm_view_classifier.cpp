@@ -3,14 +3,23 @@
 #include "core/ivm_delta_model.hpp"
 #include "core/openivm_debug.hpp"
 #include "core/plan_rewrite.hpp"
+#include "core/sql_utils.hpp"
+#include "core/spark_expression_marker.hpp"
 #include "core/vector_utils.hpp"
 #include "rules/column_hider.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace duckdb {
@@ -454,6 +463,138 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 	}
 }
 
+// UNION repair needs the same expression result across refresh statements.
+static bool IsStableAcrossUnionRefreshes(const Expression &expr) {
+	return expr.IsConsistent() && !expr.RequiresRebind();
+}
+
+// Abstract only explicitly proven row-local Spark placeholders on the proof copy.
+// The executable tree keeps its original marker volatility and arguments.
+static void AbstractRowLocalSparkMarkers(unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, AbstractRowLocalSparkMarkers);
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &function = expr->Cast<BoundFunctionExpression>();
+	const auto &arguments = function.GetChildren();
+	if (!IsSparkExpressionMarker(function) || arguments.empty() ||
+	    arguments[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return;
+	}
+	auto &id = arguments[0]->Cast<BoundConstantExpression>().GetValue();
+	if (id.IsNull() || !StringUtil::StartsWith(id.GetValue<string>(), "__openivm_row_local_expr_")) {
+		return;
+	}
+	if (std::all_of(arguments.begin(), arguments.end(),
+	                [](const auto &arg) { return IsStableAcrossUnionRefreshes(*arg); })) {
+		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+	}
+}
+
+static bool UnionEqualityCanHideIdentity(const LogicalType &type) {
+	return SqlUtils::EqualityCanHideValueIdentity(type) || TypeVisitor::Contains(type, [](const LogicalType &child) {
+		       return child.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(child).empty();
+	       });
+}
+
+static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression_markers,
+                                bool check_whole_tuple = true) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		if (op.Cast<LogicalGet>().GetTable().get() == nullptr || !op.children.empty()) {
+			return false;
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		break;
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_UNION:
+		if (op.type == LogicalOperatorType::LOGICAL_UNION && op.Cast<LogicalSetOperation>().setop_all) {
+			break;
+		}
+		// If equal rows can have different representations, deleting a representative can
+		// produce a key from an unchanged arm that the deleted row alone cannot discover.
+		if (op.types.empty() ||
+		    (check_whole_tuple && std::any_of(op.types.begin(), op.types.end(), UnionEqualityCanHideIdentity))) {
+			return false;
+		}
+		break;
+	default:
+		return false;
+	}
+	for (auto &expr : op.expressions) {
+		if (expr->HasSubquery()) {
+			return false;
+		}
+		if (!IsStableAcrossUnionRefreshes(*expr)) {
+			if (!spark_expression_markers) {
+				return false;
+			}
+			auto proof = expr->Copy();
+			AbstractRowLocalSparkMarkers(proof);
+			if (!IsStableAcrossUnionRefreshes(*proof)) {
+				return false;
+			}
+		}
+	}
+	return std::all_of(op.children.begin(), op.children.end(), [&](const auto &child) {
+		return IsRowLocalUnionTree(*child, spark_expression_markers, check_whole_tuple);
+	});
+}
+
+static bool CollectUnionKeyInputs(const Expression &expr, const vector<ColumnBinding> &bindings,
+                                  unordered_set<idx_t> &inputs) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &column = expr.Cast<BoundColumnRefExpression>();
+		auto match = std::find(bindings.begin(), bindings.end(), column.Binding());
+		if (column.Depth() != 0 || match == bindings.end()) {
+			return false;
+		}
+		inputs.insert(match - bindings.begin());
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return false;
+	}
+	bool valid = true;
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { valid = valid && CollectUnionKeyInputs(child, bindings, inputs); });
+	return valid;
+}
+
+// A change of UNION representative can affect the payload without changing a key
+// derived from representation-insensitive columns. Replace the entire key group.
+static bool IsRepresentationSafeUnionKey(LogicalOperator &op, const unordered_set<idx_t> &keys) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		return true;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1) {
+		auto bindings = op.children[0]->GetColumnBindings();
+		unordered_set<idx_t> inputs;
+		for (auto key : keys) {
+			if (key >= op.expressions.size() || !CollectUnionKeyInputs(*op.expressions[key], bindings, inputs)) {
+				return false;
+			}
+		}
+		return IsRepresentationSafeUnionKey(*op.children[0], inputs);
+	}
+	// A filter on a payload below the final projection could distinguish two
+	// SQL-equal representations and hide a changed row from discovery.
+	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_DISTINCT) {
+		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_DISTINCT || !op.Cast<LogicalSetOperation>().setop_all) {
+		for (auto key : keys) {
+			if (key >= op.types.size() || UnionEqualityCanHideIdentity(op.types[key])) {
+				return false;
+			}
+		}
+	}
+	return std::all_of(op.children.begin(), op.children.end(),
+	                   [&](auto &child) { return IsRepresentationSafeUnionKey(*child, keys); });
+}
+
 static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaViewModelInput &input) {
 	if (!model.group_recompute_source_key.empty()) {
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS;
@@ -463,6 +604,28 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 		model.group_recompute_affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA;
 		return;
 	}
+	auto &facts = *input.facts;
+	auto *root = facts.root;
+	if (root && root->type == LogicalOperatorType::LOGICAL_CREATE_TABLE && root->children.size() == 1) {
+		root = root->children[0].get();
+	}
+	if (facts.analysis.found_union_distinct && !facts.analysis.found_aggregation && !input.stored_query_has_top_k &&
+	    !input.has_ducklake_source && root) {
+		root->ResolveOperatorTypes();
+		if (input.spark_expression_markers && model.group_columns.size() > 1 && !root->types.empty() &&
+		    root->types[0].id() == LogicalTypeId::VARCHAR && !UnionEqualityCanHideIdentity(root->types[0]) &&
+		    model.group_columns.front() == input.output_names->front() &&
+		    IsRowLocalUnionTree(*root, true, /*check_whole_tuple=*/false) && IsRepresentationSafeUnionKey(*root, {0})) {
+			model.group_columns.resize(1);
+			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
+			return;
+		}
+		if (IsRowLocalUnionTree(*root, input.spark_expression_markers)) {
+			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
+			return;
+		}
+	}
+
 	bool aggregate_filter_join = input.stored_query_has_aggregate_filter && input.facts->analysis.found_join;
 	if (input.facts->analysis.found_asof_join || input.stored_query_has_top_k || aggregate_filter_join ||
 	    (input.stored_query_has_aggregate_filter && input.has_ducklake_source) ||
