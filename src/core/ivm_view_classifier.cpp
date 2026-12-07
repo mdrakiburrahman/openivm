@@ -486,14 +486,13 @@ static void AbstractRowLocalSparkMarkers(unique_ptr<Expression> &expr) {
 }
 
 static bool UnionEqualityCanHideIdentity(const LogicalType &type) {
-	return SqlUtils::EqualityCanHideValueIdentity(type) ||
-	       TypeVisitor::Contains(type, [](const LogicalType &child) {
+	return SqlUtils::EqualityCanHideValueIdentity(type) || TypeVisitor::Contains(type, [](const LogicalType &child) {
 		       return child.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(child).empty();
 	       });
 }
 
 static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression_markers,
-                               bool check_whole_tuple = true) {
+                                bool check_whole_tuple = true) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_GET:
 		if (op.Cast<LogicalGet>().GetTable().get() == nullptr || !op.children.empty()) {
@@ -610,8 +609,7 @@ static void SelectGroupRecomputeAffectedMode(DeltaViewModel &model, const DeltaV
 		if (input.spark_expression_markers && model.group_columns.size() > 1 && !root->types.empty() &&
 		    root->types[0].id() == LogicalTypeId::VARCHAR && !UnionEqualityCanHideIdentity(root->types[0]) &&
 		    model.group_columns.front() == input.output_names->front() &&
-		    IsRowLocalUnionTree(*root, true, /*check_whole_tuple=*/false) &&
-		    IsRepresentationSafeUnionKey(*root, {0})) {
+		    IsRowLocalUnionTree(*root, true, /*check_whole_tuple=*/false) && IsRepresentationSafeUnionKey(*root, {0})) {
 			model.group_columns.resize(1);
 			model.group_recompute_affected_mode = GroupRecomputeAffectedMode::UNION_DELTA_KEYS;
 			return;

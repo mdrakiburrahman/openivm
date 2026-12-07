@@ -1972,9 +1972,9 @@ GroupRecomputeAffectedMode RefreshMetadata::GetGroupRecomputeAffectedMode(const 
 		return GroupRecomputeAffectedMode::CURRENT_DIFF;
 	}
 	string text = value.ToString();
-	for (auto mode : {GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS, GroupRecomputeAffectedMode::UNION_DELTA_KEYS,
-	                  GroupRecomputeAffectedMode::SOURCE_DELTA,
-	                  GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER}) {
+	for (auto mode :
+	     {GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS, GroupRecomputeAffectedMode::UNION_DELTA_KEYS,
+	      GroupRecomputeAffectedMode::SOURCE_DELTA, GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER}) {
 		if (StringUtil::CIEquals(text, GroupRecomputeAffectedModeName(mode))) {
 			return mode;
 		}

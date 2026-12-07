@@ -2878,10 +2878,11 @@ string CompileFullRecompute(const string &view_name, const string &view_query_sq
 }
 
 static string BuildUnionDeltaAffectedKeys(const string &view_query_sql, const string &group_csv,
-                                         const vector<GroupRecomputeDeltaSpec> &delta_table_specs) {
+                                          const vector<GroupRecomputeDeltaSpec> &delta_table_specs) {
 	string delta_query = view_query_sql;
 	for (auto &spec : delta_table_specs) {
-		auto next = SqlUtils::ReplaceTableReferences(delta_query, spec.source_sql, BuildGroupRecomputeDeltaRowsSQL(spec));
+		auto next =
+		    SqlUtils::ReplaceTableReferences(delta_query, spec.source_sql, BuildGroupRecomputeDeltaRowsSQL(spec));
 		if (next == delta_query) {
 			return "";
 		}
