@@ -88,7 +88,8 @@ FROM (SELECT id, x FROM marker_double_left UNION SELECT id, x FROM marker_double
 query I
 SELECT COUNT(*) FROM openivm_compile_with_facts('marker_union_text_repair',
     '{"target_dialect":"spark","compile_only":true}')
-WHERE contains(sql, 'openivm_union_delta_keys');
+WHERE contains(sql, 'openivm_union_delta_keys')
+  AND starts_with(sql, 'CREATE OR REPLACE TEMP TABLE openivm_affected_');
 ----
 1
 

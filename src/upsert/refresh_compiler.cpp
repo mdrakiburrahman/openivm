@@ -2921,10 +2921,6 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	};
 
 	string affected_temp_table = SqlUtils::QuoteIdentifier("openivm_affected_" + view_name);
-	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
-	if (!emit_cascade_delta) {
-		affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
-	}
 	string recompute_query = view_query_sql;
 	if (affected_mode == GroupRecomputeAffectedMode::UNION_DELTA_KEYS) {
 		// In a row-local UNION tree, any changed output key comes from an old or new delta image.
@@ -2936,12 +2932,17 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 					return BuildAffectedGroupCascadeSQL(view_name, data_table, recompute_query, affected_temp_table,
 					                                    affected_keys, group_columns, catalog_prefix);
 				}
+				// Spark lowers the UNION affected-key table to a session-local view.
 				auto match = SqlUtils::BuildNullSafeMatch(group_columns, "openivm_aff", "openivm_tgt");
 				return BuildAffectedKeyRefreshSQL(data_table, recompute_query, affected_keys, "openivm_tgt",
 				                                  "AS openivm_tgt", "openivm_aff", match, match, affected_temp_table);
 			}
 		}
 		affected_mode = GroupRecomputeAffectedMode::SOURCE_DELTA_RELAX_AGGREGATE_FILTER;
+	}
+	// DIRECT_SOURCE_KEYS embeds this relation in the recompute query as well as its final filter.
+	if (!emit_cascade_delta) {
+		affected_temp_table = QualifySparkRefreshStage(affected_temp_table, data_table, dialect);
 	}
 	if (affected_query_sql.empty() && affected_mode != GroupRecomputeAffectedMode::DIRECT_SOURCE_KEYS &&
 	    ShouldUseCurrentDiffGroupRecompute(view_query_sql, delta_table_specs)) {

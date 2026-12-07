@@ -463,6 +463,11 @@ static void SelectRefreshType(DeltaViewModel &model, const PlanAnalysis &analysi
 	}
 }
 
+// UNION repair needs the same expression result across refresh statements.
+static bool IsStableAcrossUnionRefreshes(const Expression &expr) {
+	return expr.IsConsistent() && !expr.RequiresRebind();
+}
+
 // Abstract only explicitly proven row-local Spark placeholders on the proof copy.
 // The executable tree keeps its original marker volatility and arguments.
 static void AbstractRowLocalSparkMarkers(unique_ptr<Expression> &expr) {
@@ -480,7 +485,8 @@ static void AbstractRowLocalSparkMarkers(unique_ptr<Expression> &expr) {
 	if (id.IsNull() || !StringUtil::StartsWith(id.GetValue<string>(), "__openivm_row_local_expr_")) {
 		return;
 	}
-	if (std::all_of(arguments.begin(), arguments.end(), [](const auto &arg) { return arg->IsConsistent(); })) {
+	if (std::all_of(arguments.begin(), arguments.end(),
+	                [](const auto &arg) { return IsStableAcrossUnionRefreshes(*arg); })) {
 		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
 	}
 }
@@ -521,13 +527,13 @@ static bool IsRowLocalUnionTree(const LogicalOperator &op, bool spark_expression
 		if (expr->HasSubquery()) {
 			return false;
 		}
-		if (!expr->IsConsistent()) {
+		if (!IsStableAcrossUnionRefreshes(*expr)) {
 			if (!spark_expression_markers) {
 				return false;
 			}
 			auto proof = expr->Copy();
 			AbstractRowLocalSparkMarkers(proof);
-			if (!proof->IsConsistent()) {
+			if (!IsStableAcrossUnionRefreshes(*proof)) {
 				return false;
 			}
 		}
