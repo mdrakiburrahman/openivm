@@ -2929,8 +2929,7 @@ string CompileGroupRecompute(ClientContext &context, const string &view_name, co
 	if (affected_mode == GroupRecomputeAffectedMode::UNION_DELTA_KEYS) {
 		// In a row-local UNION tree, any changed output key comes from an old or new delta image.
 		// Current rows of every arm still participate in repairing affected keys.
-		if (affected_query_sql.empty() && additional_affected_groups.empty() &&
-		    Settings::Get<DefaultCollationSetting>(context).empty()) {
+		if (affected_query_sql.empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
 			auto affected_keys = BuildUnionDeltaAffectedKeys(view_query_sql, group_csv, delta_table_specs);
 			if (!affected_keys.empty()) {
 				if (emit_cascade_delta) {
