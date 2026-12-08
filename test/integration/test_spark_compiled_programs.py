@@ -599,6 +599,34 @@ DELETE FROM readings WHERE sensor_id = 'b2';
 """,
             expected_view_type=2,
         )
+        run_scenario(
+            binary,
+            root,
+            "projected_exists",
+            {},
+            """
+WITH staged AS (SELECT * FROM f)
+SELECT s.id,
+       CASE WHEN EXISTS (SELECT 1 FROM d WHERE d.k = s.a) THEN s.a ELSE '-1' END AS ra,
+       CASE WHEN EXISTS (SELECT 1 FROM d WHERE d.k = s.b) THEN s.b ELSE '-1' END AS rb
+FROM staged s
+""",
+            {},
+            extra_setup="""
+CREATE TABLE f (id INTEGER, a VARCHAR, b VARCHAR);
+CREATE TABLE d (k VARCHAR);
+INSERT INTO f VALUES (1, 'a', 'b'), (1, 'a', 'b'), (2, 'c', NULL), (3, 'z', 'z');
+INSERT INTO d VALUES ('a'), ('a'), (NULL);
+""",
+            after_compile_sql="""
+DELETE FROM d WHERE k = 'a';
+INSERT INTO d VALUES ('b'), ('b');
+UPDATE f SET a = 'b' WHERE id = 2;
+DELETE FROM f WHERE id = 3;
+INSERT INTO f VALUES (4, NULL, NULL), (5, 'b', 'a');
+""",
+            expected_view_type=2,
+        )
         # #242: compiled while only a has pending deltas; b changes afterwards and must still be maintained.
         run_scenario(
             binary,
