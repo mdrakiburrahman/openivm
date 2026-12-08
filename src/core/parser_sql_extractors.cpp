@@ -572,7 +572,8 @@ bool ExtractFilteredGroupCount(const string &sql, const vector<string> &output_n
 	return false;
 }
 
-bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLookupSource &describe) {
+bool RewriteProjectedExistsLookups(SelectStatement &statement, bool &exceeds_join_limit,
+                                   const DescribeLookupSource &describe) {
 	auto select = AsSelect(*statement.node);
 	if (!select || !select->from_table || select->from_table->sample || !select->modifiers.empty() ||
 	    !select->groups.grouping_sets.empty() || select->aggregate_handling != AggregateHandling::STANDARD_HANDLING ||
@@ -666,8 +667,12 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLoo
 		}
 		lookups.push_back({*expression, checks[0], *right, *left_key, *right_key});
 	}
+	if (lookups.empty()) {
+		return false;
+	}
 	// Each DISTINCT dimension is one join leaf, in addition to at least one fact leaf.
-	if (lookups.empty() || lookups.size() >= openivm::MAX_JOIN_TABLES) {
+	if (lookups.size() >= openivm::MAX_JOIN_TABLES) {
+		exceeds_join_limit = true;
 		return false;
 	}
 	case_insensitive_set_t referenced_names;
@@ -693,6 +698,7 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLoo
 	idx_t fact_leaf_bound = 0;
 	const auto left_types = describe(*select, *select->from_table, &fact_leaf_bound);
 	if (fact_leaf_bound > openivm::MAX_JOIN_TABLES - lookups.size()) {
+		exceeds_join_limit = true;
 		return false;
 	}
 	for (auto &lookup : lookups) {

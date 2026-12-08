@@ -1747,6 +1747,7 @@ SELECT resolved FROM shadowed_mv;
 ----
 1
 2
+
 statement ok
 CREATE TABLE guarded_facts(k INTEGER, payload INTEGER);
 

@@ -504,9 +504,11 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto &select_statement = *statement->Cast<CreateStatement>().info->Cast<CreateTableInfo>().query;
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
 	bool rewritten_exists = false;
+	bool projected_exists_exceeds_join_limit = false;
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
 		rewritten_exists = RewriteProjectedExistsLookups(
-		    select_statement, [&](SelectNode &scope, TableRef &source, optional_ptr<idx_t> leaf_bound) {
+		    select_statement, projected_exists_exceeds_join_limit,
+		    [&](SelectNode &scope, TableRef &source, optional_ptr<idx_t> leaf_bound) {
 			    auto probe = make_uniq<SelectStatement>();
 			    probe->node = scope.Copy();
 			    auto &select = probe->node->Cast<SelectNode>();
@@ -692,7 +694,12 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 				OPENIVM_DEBUG_PRINT("[CREATE MV] LPTS fallback to original query: %s\n", view_query.c_str());
 			}
 		};
-		if (!has_query_dependent_binding) {
+		if (projected_exists_exceeds_join_limit) {
+			// Serializing a deep correlated MARK chain can expand the plan even though refresh needs only its SQL.
+			view_query = original_view_query;
+			lpts_fallback = true;
+			OPENIVM_DEBUG_PRINT("[CREATE MV] Oversized projected EXISTS chain keeps original SQL\n");
+		} else if (!has_query_dependent_binding) {
 			try {
 				// Compaction is optional and may throw after consuming or partially
 				// rewriting its input. Run it on a candidate copy so fallback always
