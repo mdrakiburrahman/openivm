@@ -2,6 +2,7 @@
 #define OPENIVM_PARSER_SQL_EXTRACTORS_HPP
 
 #include "duckdb.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "core/refresh_metadata.hpp"
 
 namespace duckdb {
@@ -48,6 +49,10 @@ bool ExtractCountDistinctAggregate(const string &original_sql, const vector<stri
                                    const vector<string> &output_names, CountDistinctExtract &out);
 bool ExtractFilteredGroupCount(const string &original_sql, const vector<string> &output_names,
                                FilteredGroupCountExtract &out);
+class SelectNode;
+using DescribeLookupSource = std::function<case_insensitive_map_t<LogicalType>(SelectNode &, TableRef &)>;
+bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLookupSource &describe);
+
 // table_columns returns a source table's column names; it resolves bare IN-subquery columns (#206).
 bool ExtractSemiAntiQuery(const string &original_sql, SemiAntiExtract &out,
                           const std::function<vector<string>(const string &table)> &table_columns = nullptr);

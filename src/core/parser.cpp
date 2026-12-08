@@ -32,6 +32,9 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
@@ -434,6 +437,25 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 	// rendering for a foreign dialect.
 	auto &select_statement = *statement->Cast<CreateStatement>().info->Cast<CreateTableInfo>().query;
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
+	bool rewritten_exists = false;
+	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
+		rewritten_exists = RewriteProjectedExistsLookups(select_statement, [&](SelectNode &scope, TableRef &source) {
+			auto probe = make_uniq<SelectStatement>();
+			probe->node = scope.Copy();
+			auto &select = probe->node->Cast<SelectNode>();
+			select.from_table = source.Copy();
+			select.select_list.clear();
+			select.select_list.push_back(make_uniq<StarExpression>());
+			select.where_clause.reset();
+			Planner source_planner(context);
+			PlanWithSourceColumns(source_planner, std::move(probe));
+			case_insensitive_map_t<LogicalType> columns;
+			for (idx_t i = 0; i < source_planner.names.size(); i++) {
+				columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
+			}
+			return columns;
+		});
+	}
 	// Plan the full CREATE TABLE AS SELECT statement (for plan walking)
 	auto full_plan_start = create_profile_now();
 	Planner planner(context);
@@ -667,7 +689,9 @@ static ParserExtensionPlanResult PlanMaterializedView(ClientContext &context,
 		lpts_fallback = true;
 	}
 	auto classification_start = create_profile_now();
-	bool has_unsupported_incremental_construct = facts.has_unsupported_set_operation || facts.has_pivot;
+	// The original SQL still contains MARK joins if the normalized plan could not be stored.
+	bool has_unsupported_incremental_construct =
+	    facts.has_unsupported_set_operation || facts.has_pivot || (rewritten_exists && lpts_fallback);
 	if (has_unsupported_incremental_construct) {
 		// These views are maintained by full refresh, so store the user's query directly.
 		// The CREATE-time IVM rewrites can add hidden columns for incremental paths (e.g.
