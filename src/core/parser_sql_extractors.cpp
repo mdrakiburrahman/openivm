@@ -594,17 +594,23 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLoo
 	};
 	vector<Lookup> lookups;
 	vector<StarExpression *> stars;
+	auto contains_star = [](const ParsedExpression &expr) {
+		bool found = false;
+		ParsedExpressionIterator::VisitExpression<StarExpression>(expr, [&](const StarExpression &) { found = true; });
+		return found;
+	};
 	for (auto &expression : select->select_list) {
 		if (expression->GetExpressionClass() == ExpressionClass::STAR) {
 			auto &star = expression->Cast<StarExpression>();
-			if (star.IsColumns() || star.Expression() || !star.ExcludeList().empty() || !star.ReplaceList().empty() ||
-			    !star.RenameList().empty()) {
+			if (!star.RelationName().empty() || star.IsColumns() || star.Expression() || !star.ExcludeList().empty() ||
+			    !star.ReplaceList().empty() || !star.RenameList().empty()) {
 				return false;
 			}
-			if (star.RelationName().empty()) {
-				stars.push_back(&star);
-			}
+			stars.push_back(&star);
 			continue;
+		}
+		if (contains_star(*expression)) {
+			return false;
 		}
 		idx_t subqueries = 0;
 		ParsedExpressionIterator::VisitExpression<SubqueryExpression>(
@@ -677,7 +683,7 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLoo
 		bool has_subquery = false;
 		ParsedExpressionIterator::VisitExpression<SubqueryExpression>(
 		    *select->where_clause, [&](const SubqueryExpression &) { has_subquery = true; });
-		if (has_subquery) {
+		if (has_subquery || contains_star(*select->where_clause)) {
 			return false;
 		}
 		record_names(*select->where_clause);
