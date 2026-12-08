@@ -736,3 +736,486 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLoo
 }
 
 static bool InlineCommonTableExpressions(QueryNode &node);
+
+bool ExtractSemiAntiQuery(const string &sql, SemiAntiExtract &out,
+                          const std::function<vector<string>(const string &table)> &table_columns,
+                          const std::function<string(const string &relation, string &view_name)> &plain_view_sql) {
+	auto &meta = out.meta;
+	auto statement = SqlUtils::TryParseSelect(sql);
+	auto select = statement ? AsSelect(*statement->node) : nullptr;
+	// The extracted inputs become independent SQL statements, so follow CTE
+	// references while they still have their original WITH scope.
+	if (!select || !InlineCommonTableExpressions(*select) ||
+	    !ReadOutputs(*select, meta.output_cols, out.output_exprs, out.output_refs)) {
+		return false;
+	}
+
+	// An outer DISTINCT keeps each visible output once, in both the explicit join and the subquery forms.
+	for (auto &modifier : select->modifiers) {
+		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			if (!modifier->Cast<DistinctModifier>().distinct_on_targets.empty()) {
+				return false;
+			}
+			out.distinct_output = true;
+		}
+	}
+	// Plain views are inlined before any part of the query is saved as SQL.
+	InlinePlainViews(*select, plain_view_sql);
+	if (select->from_table->type == TableReferenceType::JOIN) {
+		auto &join = select->from_table->Cast<JoinRef>();
+		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
+			if (!join.condition && join.using_columns.empty()) {
+				return false;
+			}
+			string table;
+			string alias;
+			// A WHERE that reads other relations makes the left side a derived input over them.
+			bool where_reads_relations = select->where_clause && ReadsRelations(*select->where_clause);
+			if (!ReadSource(*join.left, table, alias) || !ReadSource(*join.right, table, alias) ||
+			    where_reads_relations) {
+				// A side that is not one tracked table (an inlined plain view, a subquery or a join)
+				// takes the [NOT] EXISTS form, which maintains derived inputs.
+				case_insensitive_set_t left_aliases;
+				case_insensitive_set_t right_aliases;
+				CollectAliases(*join.left, left_aliases);
+				CollectAliases(*join.right, right_aliases);
+				string condition;
+				if (join.condition) {
+					condition = join.condition->ToString();
+				} else if (left_aliases.size() == 1 && right_aliases.size() == 1) {
+					vector<string> equalities;
+					for (auto &column : join.using_columns) {
+						auto quoted = SqlUtils::QuoteIdentifier(column);
+						equalities.push_back(SqlUtils::QuoteIdentifier(*left_aliases.begin()) + "." + quoted + " = " +
+						                     SqlUtils::QuoteIdentifier(*right_aliases.begin()) + "." + quoted);
+					}
+					condition = StringUtil::Join(equalities, " AND ");
+				} else {
+					return false;
+				}
+				auto rewritten = unique_ptr_cast<QueryNode, SelectNode>(select->Copy());
+				auto exists = string(join.type == JoinType::ANTI ? "NOT " : "") + "EXISTS (SELECT 1 FROM " +
+				              join.right->ToString() + " WHERE " + condition + ")";
+				auto left = join.left->Copy();
+				string where = exists;
+				if (where_reads_relations) {
+					// The filter moves into the left input, under the left side's one name; the outer
+					// WHERE keeps only the [NOT] EXISTS.
+					auto filtered = SqlUtils::TryParseSelect("SELECT * FROM " + join.left->ToString() + " WHERE " +
+					                                         select->where_clause->ToString());
+					if (left_aliases.size() != 1 || !filtered) {
+						return false;
+					}
+					left = make_uniq<SubqueryRef>(std::move(filtered), Identifier(*left_aliases.begin()));
+				} else if (select->where_clause) {
+					where = "(" + select->where_clause->ToString() + ") AND " + exists;
+				}
+				auto filter = SqlUtils::TryParseSelect("SELECT 1 WHERE " + where);
+				if (!filter) {
+					return false;
+				}
+				rewritten->from_table = std::move(left);
+				rewritten->where_clause = std::move(filter->node->Cast<SelectNode>().where_clause);
+				OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Explicit join over a derived input as EXISTS: %s\n",
+				                    rewritten->ToString().c_str());
+				out = SemiAntiExtract();
+				return ExtractSemiAntiQuery(rewritten->ToString(), out, table_columns, plain_view_sql);
+			}
+			if (!ReadSource(*join.left, meta.left_table, meta.left_alias) ||
+			    !ReadSource(*join.right, meta.right_table, meta.right_alias)) {
+				return false;
+			}
+			meta.join_type = join.type == JoinType::SEMI ? SemiAntiJoinType::SEMI : SemiAntiJoinType::ANTI;
+			if (join.condition) {
+				meta.predicate = join.condition->ToString();
+			} else {
+				vector<string> equalities;
+				for (const auto &column : join.using_columns) {
+					auto quoted = SqlUtils::QuoteIdentifier(column);
+					equalities.push_back(SqlUtils::QuoteIdentifier(meta.left_alias) + "." + quoted + " = " +
+					                     SqlUtils::QuoteIdentifier(meta.right_alias) + "." + quoted);
+				}
+				meta.predicate = StringUtil::Join(equalities, " AND ");
+				OPENIVM_DEBUG_PRINT("[SEMI/ANTI] Expanded USING predicate: %s\n", meta.predicate.c_str());
+			}
+			meta.post_filter = ExprSQL(select->where_clause);
+			return true;
+		}
+	}
+	if (!select->where_clause) {
+		return false;
+	}
+	vector<ParsedExpression *> conjuncts;
+	Conjuncts(*select->where_clause, conjuncts);
+	SubqueryExpression *subquery = nullptr;
+	bool anti = false;
+	bool filter_reads_relations = false;
+	vector<string> filters;
+	for (auto expression : conjuncts) {
+		bool negated = expression->GetExpressionType() == ExpressionType::OPERATOR_NOT;
+		auto candidate = negated ? expression->Cast<OperatorExpression>().GetChildren()[0].get() : expression;
+		if (candidate->GetExpressionClass() != ExpressionClass::SUBQUERY) {
+			filter_reads_relations = filter_reads_relations || ReadsRelations(*expression);
+			filters.push_back("(" + expression->ToString() + ")");
+			continue;
+		}
+		if (subquery) {
+			return false;
+		}
+		subquery = &candidate->Cast<SubqueryExpression>();
+		anti = negated;
+	}
+	if (!subquery || (subquery->GetSubqueryType() != SubqueryType::EXISTS &&
+	                  (subquery->GetSubqueryType() != SubqueryType::ANY ||
+	                   subquery->GetComparisonType() != ExpressionType::COMPARE_EQUAL))) {
+		return false;
+	}
+	auto right = AsSelect(*subquery->Subquery()->node);
+	bool exists = subquery->GetSubqueryType() == SubqueryType::EXISTS;
+	if (!right || (!exists && (!subquery->GetChild() || right->select_list.size() != 1))) {
+		return false;
+	}
+	meta.join_type = anti ? SemiAntiJoinType::ANTI : SemiAntiJoinType::SEMI;
+	meta.post_filter = StringUtil::Join(filters, " AND ");
+	bool right_limited = std::any_of(right->modifiers.begin(), right->modifiers.end(), [](const auto &modifier) {
+		return modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+		       modifier->type == ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER;
+	});
+	// A relation that is not one tracked table, a subquery over relations or a LIMIT makes an input
+	// derived: refresh then maintains it from the deltas of the relations under it (#225).
+	bool simple_right = ReadSource(*right->from_table, meta.right_table, meta.right_alias) && !right_limited &&
+	                    !ExpressionsReadRelations(*right);
+	bool simple_left = ReadSource(*select->from_table, meta.left_table, meta.left_alias) && !filter_reads_relations;
+	auto right_from = right->from_table->ToString();
+	bool right_columns_known = bool(table_columns);
+	if ((!simple_left || !simple_right) && !right_columns_known) {
+		return false;
+	}
+
+	if (!simple_left) {
+		out.left_is_subquery = true;
+		out.left_from = select->from_table->ToString();
+		out.left_filter = meta.post_filter;
+		meta.post_filter.clear();
+		meta.left_table.clear();
+		meta.left_alias = "openivm_left";
+		if (out.output_exprs.empty()) {
+			out.star_output = true;
+			// A qualified star (a.*) reads only the relation it names.
+			auto source = StarSource(*select->from_table,
+			                         select->select_list[0]->Cast<StarExpression>().RelationName().GetIdentifierName());
+			if (!source || !ExpandStar(*source, table_columns, out.output_exprs, meta.output_cols)) {
+				return false;
+			}
+			for (auto &name : meta.output_cols) {
+				out.output_refs.push_back({name});
+			}
+		}
+	}
+	auto original_right_alias = meta.right_alias;
+	case_insensitive_set_t right_aliases;
+	CollectAliases(*right->from_table, right_aliases);
+	if (!simple_right) {
+		out.right_is_subquery = true;
+		meta.right_table.clear();
+		meta.right_alias = "openivm_right";
+	}
+	// Qualify bare subquery columns (right side when it has the column, else correlated) so the predicate
+	// is unambiguous; a derived input exposes only its projected columns, so its references become those.
+	auto right_columns =
+	    right_columns_known ? table_columns(simple_right ? meta.right_table : right_from) : vector<string>();
+	case_insensitive_set_t right_names(right_columns.begin(), right_columns.end());
+	auto lift = [&](vector<pair<string, string>> &refs, const string &prefix, const string &source) {
+		auto ref = std::find_if(refs.begin(), refs.end(),
+		                        [&](const pair<string, string> &entry) { return entry.second == source; });
+		if (ref == refs.end()) {
+			refs.emplace_back(prefix + std::to_string(refs.size()), source);
+			ref = refs.end() - 1;
+		}
+		return ref->first;
+	};
+	bool references_left = false;
+	std::function<void(ParsedExpression &, const case_insensitive_set_t &, bool)> qualify;
+	qualify = [&](ParsedExpression &expression, const case_insensitive_set_t &lambda_params, bool mutate) {
+		if (expression.GetExpressionClass() == ExpressionClass::LAMBDA) {
+			// Lambda parameters shadow columns inside the lambda body.
+			string error;
+			auto &lambda = expression.Cast<LambdaExpression>();
+			auto params = lambda.ExtractColumnRefExpressions(error);
+			if (error.empty()) {
+				auto inner = lambda_params;
+				for (auto &param : params) {
+					inner.insert(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+				}
+				return qualify(*lambda.RightMutable(), inner, mutate);
+			}
+		} else if (expression.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = expression.Cast<ColumnRefExpression>();
+			auto &names = column.ColumnNames();
+			auto name = column.GetColumnName().GetIdentifierName();
+			if (names.size() == 1 && lambda_params.count(name)) {
+				return;
+			}
+			bool right_owned = names.size() == 1 ? right_names.count(name) > 0
+			                                     : right_aliases.count(names[names.size() - 2].GetIdentifierName()) > 0;
+			references_left = references_left || !right_owned;
+			if (!mutate) {
+				return;
+			}
+			bool simple = right_owned ? simple_right : simple_left;
+			if (simple) {
+				if (names.size() == 1) {
+					column.ColumnNamesMutable() = {Identifier(right_owned ? original_right_alias : meta.left_alias),
+					                               column.GetColumnName()};
+				}
+				return;
+			}
+			auto col = right_owned ? lift(out.right_refs, "openivm_saj_rref_", column.ToString())
+			                       : lift(out.left_refs, "openivm_saj_ref_", column.ToString());
+			column.ColumnNamesMutable() = {Identifier(right_owned ? meta.right_alias : meta.left_alias),
+			                               Identifier(col)};
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    expression, [&](ParsedExpression &child) { qualify(child, lambda_params, mutate); });
+	};
+	// A derived right input holds its uncorrelated conditions; the correlated ones join it to the left.
+	vector<string> correlated;
+	if (right->where_clause) {
+		vector<ParsedExpression *> right_conjuncts;
+		Conjuncts(*right->where_clause, right_conjuncts);
+		for (auto conjunct : right_conjuncts) {
+			references_left = false;
+			if (right_columns_known) {
+				qualify(*conjunct, {}, false);
+			}
+			if (!simple_right && !references_left) {
+				out.right_filter.push_back("(" + conjunct->ToString() + ")");
+				continue;
+			}
+			if (!simple_right && (right_limited || ReadsRelations(*conjunct))) {
+				return false;
+			}
+			if (right_columns_known) {
+				qualify(*conjunct, {}, true);
+			}
+			correlated.push_back("(" + conjunct->ToString() + ")");
+		}
+	}
+	auto right_condition = StringUtil::Join(correlated, " AND ");
+	// Under a LIMIT the right subquery keeps its own select list, which its ORDER BY can name by position
+	// or alias; the derived input reads its key from it (it has no correlated conditions).
+	string limited_right;
+	if (!simple_right && right_limited) {
+		// The column alias names the key positionally, leaving the subquery's own names to its ORDER BY.
+		string key = exists ? "" : ", openivm_saj_rsrc.openivm_saj_key AS openivm_saj_rref_key";
+		limited_right = "(SELECT 1 AS openivm_saj_rone" + key + " FROM (" + right->ToString() + ") openivm_saj_rsrc" +
+		                (exists ? "" : "(openivm_saj_key)") + ")";
+	}
+	// The derived right input: the right subquery projecting the right-side columns the semi/anti
+	// condition uses, filtered by its uncorrelated conditions.
+	auto build_right_input = [&]() {
+		if (simple_right) {
+			return true;
+		}
+		if (!limited_right.empty()) {
+			meta.right_table = limited_right;
+			return true;
+		}
+		auto input = unique_ptr_cast<QueryNode, SelectNode>(right->Copy());
+		input->select_list.clear();
+		input->where_clause.reset();
+		auto projection = SqlUtils::TryParseSelect("SELECT 1 AS openivm_saj_rone");
+		auto &projected = projection->node->Cast<SelectNode>().select_list;
+		for (auto &ref : out.right_refs) {
+			auto parsed =
+			    SqlUtils::TryParseSelect("SELECT " + ref.second + " AS " + SqlUtils::QuoteIdentifier(ref.first));
+			if (!parsed) {
+				return false;
+			}
+			projected.push_back(std::move(parsed->node->Cast<SelectNode>().select_list[0]));
+		}
+		input->select_list = std::move(projected);
+		if (!out.right_filter.empty()) {
+			auto filter = SqlUtils::TryParseSelect("SELECT 1 WHERE " + StringUtil::Join(out.right_filter, " AND "));
+			if (!filter) {
+				return false;
+			}
+			input->where_clause = std::move(filter->node->Cast<SelectNode>().where_clause);
+		}
+		meta.right_table = "(" + input->ToString() + ")";
+		return true;
+	};
+	if (exists) {
+		meta.predicate = right_condition.empty() ? "true" : right_condition;
+		return build_right_input();
+	}
+	if (simple_right) {
+		meta.right_alias = "openivm_right";
+	}
+	if (right_columns_known) {
+		qualify(*right->select_list[0], {}, true);
+	}
+	out.left_key_col = "openivm_saj_key";
+	out.left_key_expr = simple_left
+	                        ? RenameQualifier(*subquery->GetChild(), meta.left_table, meta.left_alias, meta.left_alias)
+	                        : subquery->GetChild()->ToString();
+	out.right_key_expr =
+	    simple_right ? RenameQualifier(*right->select_list[0], meta.right_table, original_right_alias, meta.right_alias)
+	    : limited_right.empty() ? right->select_list[0]->ToString()
+	                            : meta.right_alias + ".openivm_saj_rref_key";
+	meta.predicate = out.left_key_expr + " = " + out.right_key_expr;
+	if (!right_condition.empty()) {
+		auto condition = SqlUtils::TryParseSelect("SELECT 1 WHERE " + right_condition);
+		meta.right_filter = simple_right ? RenameQualifier(*condition->node->Cast<SelectNode>().where_clause,
+		                                                   meta.right_table, original_right_alias, meta.right_alias)
+		                                 : right_condition;
+	}
+	if (!build_right_input()) {
+		return false;
+	}
+	if (anti) {
+		meta.null_aware = true;
+		meta.null_aware_left_col = "openivm_not_in_lhs_is_null";
+		out.null_aware_left_expr = "(" + out.left_key_expr + " IS NULL)";
+		meta.null_aware_right_expr = out.right_key_expr;
+	}
+	OPENIVM_DEBUG_PRINT("[EXTRACT] Parsed %s membership query\n",
+	                    SEMI_ANTI_JOIN_TYPE_NAMES[static_cast<idx_t>(meta.join_type)]);
+	return true;
+}
+
+// Replaces each reference to a CTE with the CTE's query, as a subquery under the reference's name.
+// A CTE is visible to the query and to later CTEs, not to its own body; inner WITHs shadow outer ones.
+struct CteInliner {
+	using Scope = case_insensitive_map_t<reference<CommonTableExpressionInfo>>;
+	bool supported = true;
+
+	void Inline(QueryNode &node, Scope scope) {
+		for (auto &entry : node.cte_map.map) {
+			auto &info = *entry.second;
+			if (!info.query_node || info.query_node->type == QueryNodeType::RECURSIVE_CTE_NODE ||
+			    !info.key_targets.empty() || !info.payload_aggregates.empty()) {
+				supported = false;
+				return;
+			}
+			Inline(*info.query_node, scope);
+			scope.erase(entry.first.GetIdentifierName());
+			scope.emplace(entry.first.GetIdentifierName(), info);
+		}
+		if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				Inline(*child, scope);
+			}
+		} else if (node.type == QueryNodeType::SELECT_NODE) {
+			Inline(node.Cast<SelectNode>().from_table, scope);
+		} else {
+			supported = false;
+			return;
+		}
+		SqlUtils::ForEachNodeExpression(node, [&](ParsedExpression &expression) { Inline(expression, scope); });
+		node.cte_map.map.clear();
+	}
+
+	void Inline(ParsedExpression &expression, const Scope &scope) {
+		ParsedExpressionIterator::VisitExpressionClassMutable(
+		    expression, ExpressionClass::SUBQUERY,
+		    [&](ParsedExpression &subquery) { Inline(*subquery.Cast<SubqueryExpression>().Subquery()->node, scope); });
+	}
+
+	void Inline(unique_ptr<TableRef> &ref, const Scope &scope) {
+		if (ref->type == TableReferenceType::JOIN) {
+			auto &join = ref->Cast<JoinRef>();
+			Inline(join.left, scope);
+			Inline(join.right, scope);
+			if (join.condition) {
+				Inline(*join.condition, scope);
+			}
+			return;
+		}
+		if (ref->type == TableReferenceType::SUBQUERY) {
+			Inline(*ref->Cast<SubqueryRef>().subquery->node, scope);
+			return;
+		}
+		if (ref->type == TableReferenceType::TABLE_FUNCTION) {
+			auto &function = ref->Cast<TableFunctionRef>();
+			if (function.function) {
+				Inline(*function.function, scope);
+			}
+			return;
+		}
+		if (ref->type != TableReferenceType::BASE_TABLE) {
+			return;
+		}
+		auto &base = ref->Cast<BaseTableRef>();
+		auto entry = scope.find(base.Table().GetIdentifierName());
+		if (!base.GetQualifiedName().Catalog().empty() || !base.GetQualifiedName().Schema().empty() ||
+		    entry == scope.end()) {
+			return;
+		}
+		auto &info = entry->second.get();
+		auto query = make_uniq<SelectStatement>();
+		query->node = info.query_node->Copy();
+		auto inlined = make_uniq<SubqueryRef>(std::move(query), base.alias.empty() ? base.Table() : base.alias);
+		inlined->column_name_alias = info.aliases;
+		for (idx_t i = 0; i < base.column_name_alias.size(); i++) {
+			if (i < inlined->column_name_alias.size()) {
+				inlined->column_name_alias[i] = base.column_name_alias[i];
+			} else {
+				inlined->column_name_alias.push_back(base.column_name_alias[i]);
+			}
+		}
+		ref = std::move(inlined);
+	}
+};
+
+static bool InlineCommonTableExpressions(QueryNode &node) {
+	CteInliner inliner;
+	inliner.Inline(node, {});
+	return inliner.supported;
+}
+
+string InlineCommonTableExpressions(const string &select_sql) {
+	auto statement = SqlUtils::TryParseSelect(select_sql);
+	return statement && InlineCommonTableExpressions(*statement->node) ? statement->ToString() : select_sql;
+}
+
+string QualifyRelations(const string &select_sql, const std::function<string(const BaseTableRef &relation)> &qualify) {
+	auto statement = SqlUtils::TryParseSelect(select_sql);
+	if (!statement) {
+		return select_sql;
+	}
+	case_insensitive_set_t cte_names;
+	ForEachRelation(
+	    *statement->node,
+	    [&](unique_ptr<TableRef> &ref) {
+		    if (ref->type != TableReferenceType::BASE_TABLE) {
+			    return;
+		    }
+		    auto &base = ref->Cast<BaseTableRef>();
+		    auto relation = base.Copy();
+		    relation->alias = Identifier();
+		    relation->column_name_alias.clear();
+		    auto &table = relation->Cast<BaseTableRef>();
+		    if (table.at_clause ||
+		        (cte_names.count(table.Table().GetIdentifierName()) && table.ToString().find('.') == string::npos)) {
+			    return;
+		    }
+		    auto qualified = qualify(table);
+		    vector<string> parts;
+		    try {
+			    parts = qualified.empty() ? vector<string>() : SqlUtils::ParseQualifiedIdentifier(qualified);
+		    } catch (const ParserException &) {
+		    }
+		    if (parts.size() == 3) {
+			    base.SetQualifiedName(Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
+			    if (base.alias.empty()) {
+				    base.alias = table.Table();
+			    }
+		    }
+	    },
+	    [&](const Identifier &name) { cte_names.insert(name.GetIdentifierName()); });
+	return statement->ToString();
+}
+
+} // namespace duckdb
