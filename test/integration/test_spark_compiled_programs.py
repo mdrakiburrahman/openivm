@@ -468,11 +468,14 @@ PRAGMA refresh('fact_stage'); PRAGMA refresh('dim0'); PRAGMA refresh('dim1'); PR
     largest = max(len(sql.encode()) for sql in empty_program)
     if largest > 150_000:
         raise AssertionError(f"wide_projected_exists: empty-fact compile exceeded 150 KB ({largest} bytes)")
-    replay(empty_program, """
+    replay(
+        empty_program,
+        """
 INSERT INTO f VALUES (8, NULL, 'a', '-1', 'z', 'a', NULL, 'a', 'z'), (9, 'z', 'a', 'a', 'a', 'a', 'a', 'a', 'a');
 INSERT INTO dsrc0 VALUES ('z', 10, 1), ('z', 11, 1);
 PRAGMA refresh('fact_stage'); PRAGMA refresh('dim0');
-""")
+""",
+    )
     print("wide_projected_exists: ok")
 
 
