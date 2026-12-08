@@ -505,27 +505,27 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
 	bool rewritten_exists = false;
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
-		rewritten_exists = RewriteProjectedExistsLookups(select_statement, [&](SelectNode &scope, TableRef &source,
-		                                                                      optional_ptr<idx_t> leaf_bound) {
-			auto probe = make_uniq<SelectStatement>();
-			probe->node = scope.Copy();
-			auto &select = probe->node->Cast<SelectNode>();
-			select.from_table = source.Copy();
-			select.select_list.clear();
-			select.select_list.push_back(make_uniq<StarExpression>());
-			select.where_clause.reset();
-			Planner source_planner(context);
-			PlanWithSourceColumns(source_planner, std::move(probe));
-			if (leaf_bound) {
-				InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
-				*leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
-			}
-			case_insensitive_map_t<LogicalType> columns;
-			for (idx_t i = 0; i < source_planner.names.size(); i++) {
-				columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
-			}
-			return columns;
-		});
+		rewritten_exists = RewriteProjectedExistsLookups(
+		    select_statement, [&](SelectNode &scope, TableRef &source, optional_ptr<idx_t> leaf_bound) {
+			    auto probe = make_uniq<SelectStatement>();
+			    probe->node = scope.Copy();
+			    auto &select = probe->node->Cast<SelectNode>();
+			    select.from_table = source.Copy();
+			    select.select_list.clear();
+			    select.select_list.push_back(make_uniq<StarExpression>());
+			    select.where_clause.reset();
+			    Planner source_planner(context);
+			    PlanWithSourceColumns(source_planner, std::move(probe));
+			    if (leaf_bound) {
+				    InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
+				    *leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
+			    }
+			    case_insensitive_map_t<LogicalType> columns;
+			    for (idx_t i = 0; i < source_planner.names.size(); i++) {
+				    columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
+			    }
+			    return columns;
+		    });
 	}
 	// Plan the full CREATE TABLE AS SELECT statement (for plan walking)
 	auto full_plan_start = create_profile_now();

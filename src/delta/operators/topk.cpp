@@ -397,7 +397,8 @@ std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInpu
 	// current facts; any formerly matching fact absent from the current input is already named by its own delta.
 	vector<unique_ptr<LogicalOperator>> arms;
 	if (!FactsProveSourceUnchanged(compile_facts, *fact->GetTable())) {
-		arms.push_back(ProjectKey(binder, CompileScanDeltaCopy(input, context, binder, *fact, source_cache).op, anchor));
+		arms.push_back(
+		    ProjectKey(binder, CompileScanDeltaCopy(input, context, binder, *fact, source_cache).op, anchor));
 	}
 	for (idx_t i = 0; i < keys.size(); i++) {
 		auto &key = keys[i];
@@ -415,7 +416,8 @@ std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInpu
 		auto types = input.plan->types;
 		types.push_back(input.mul_type);
 		auto empty = EmptyDeltaResult(binder, types);
-		ReplaceJoinOutputBindings(*input.root, *input.plan, input.plan->GetColumnBindings(), empty.op->GetColumnBindings());
+		ReplaceJoinOutputBindings(*input.root, *input.plan, input.plan->GetColumnBindings(),
+		                          empty.op->GetColumnBindings());
 		return empty;
 	}
 	auto affected = AssembleJoinUnionAll(arms, {fact->types[anchor]}, binder);
