@@ -270,6 +270,7 @@ namespace {
 
 struct LookupKey {
 	ColumnBinding fact;
+	idx_t fact_child;
 	LogicalGet *dimension;
 	idx_t dimension_key;
 };
@@ -293,11 +294,15 @@ static optional_idx FindLookupColumn(LogicalGet &scan, const ColumnBinding &bind
 }
 
 static bool ReadLookupKey(LogicalComparisonJoin &join, vector<LookupKey> &keys) {
-	if (join.join_type != JoinType::LEFT || join.conditions.size() != 1 ||
-	    join.children[1]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+	if ((join.join_type != JoinType::LEFT && join.join_type != JoinType::RIGHT) || join.conditions.size() != 1) {
 		return false;
 	}
-	auto &set = join.children[1]->Cast<LogicalAggregate>();
+	const idx_t fact_child = join.join_type == JoinType::LEFT ? 0 : 1;
+	auto &dimension_child = *join.children[1 - fact_child];
+	if (dimension_child.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return false;
+	}
+	auto &set = dimension_child.Cast<LogicalAggregate>();
 	if (set.children.size() != 1 || set.groups.size() != 1 || !set.expressions.empty() ||
 	    set.GetColumnBindings().size() != 1 || set.grouping_sets.size() != 1 || set.grouping_sets[0].size() != 1 ||
 	    set.groups[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
@@ -312,9 +317,11 @@ static bool ReadLookupKey(LogicalComparisonJoin &join, vector<LookupKey> &keys) 
 	}
 	auto &left = condition.GetLHS().Cast<BoundColumnRefExpression>();
 	auto &right = condition.GetRHS().Cast<BoundColumnRefExpression>();
+	auto &fact_key = fact_child == 0 ? left : right;
+	auto &dimension_key = fact_child == 0 ? right : left;
 	auto &group = set.groups[0]->Cast<BoundColumnRefExpression>();
-	const auto &type = left.GetReturnType();
-	if (right.Binding() != set.GetColumnBindings()[0] || right.GetReturnType() != type ||
+	const auto &type = fact_key.GetReturnType();
+	if (dimension_key.Binding() != set.GetColumnBindings()[0] || dimension_key.GetReturnType() != type ||
 	    group.GetReturnType() != type ||
 	    (!type.IsIntegral() && (type.id() != LogicalTypeId::VARCHAR || !StringType::GetCollation(type).empty()))) {
 		return false;
@@ -323,7 +330,7 @@ static bool ReadLookupKey(LogicalComparisonJoin &join, vector<LookupKey> &keys) 
 	if (!position.IsValid()) {
 		return false;
 	}
-	keys.push_back({left.Binding(), dimension, position.GetIndex()});
+	keys.push_back({fact_key.Binding(), fact_child, dimension, position.GetIndex()});
 	return true;
 }
 
@@ -368,7 +375,7 @@ std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInpu
 		if (!ReadLookupKey(node->Cast<LogicalComparisonJoin>(), keys)) {
 			return {};
 		}
-		node = node->children[0].get();
+		node = node->children[keys.back().fact_child].get();
 	}
 	auto fact = LookupScan(*node);
 	if (!fact || keys.empty()) {
@@ -403,8 +410,8 @@ std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInpu
 	OPENIVM_DEBUG_PRINT("[DeltaJoin] Restricting %zu set lookups to affected fact anchors\n", keys.size());
 	return CompileSelectionDiff(input, [&](unique_ptr<LogicalOperator> &selection) {
 		auto *scan = &selection;
-		for (idx_t i = 0; i < keys.size(); i++) {
-			scan = &(*scan)->children[0];
+		for (auto &key : keys) {
+			scan = &(*scan)->children[key.fact_child];
 		}
 		auto candidates = renumber_and_rebind_subtree(affected->Copy(context), binder).op;
 		*scan = MatchKey(std::move(*scan), anchor, std::move(candidates), 0, ExpressionType::COMPARE_NOT_DISTINCT_FROM);
