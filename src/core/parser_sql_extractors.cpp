@@ -1,4 +1,5 @@
 #include "core/parser_sql_extractors.hpp"
+#include "core/openivm_constants.hpp"
 #include "core/sql_utils.hpp"
 #include "core/openivm_debug.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -665,7 +666,8 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLoo
 		}
 		lookups.push_back({*expression, checks[0], *right, *left_key, *right_key});
 	}
-	if (lookups.empty()) {
+	// Each DISTINCT dimension is one join leaf, in addition to at least one fact leaf.
+	if (lookups.empty() || lookups.size() >= openivm::MAX_JOIN_TABLES) {
 		return false;
 	}
 	case_insensitive_set_t referenced_names;
@@ -688,9 +690,13 @@ bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLoo
 		}
 		record_names(*select->where_clause);
 	}
-	const auto left_types = describe(*select, *select->from_table);
+	idx_t fact_leaf_bound = 0;
+	const auto left_types = describe(*select, *select->from_table, &fact_leaf_bound);
+	if (fact_leaf_bound > openivm::MAX_JOIN_TABLES - lookups.size()) {
+		return false;
+	}
 	for (auto &lookup : lookups) {
-		const auto right_types = describe(*select, *lookup.right.from_table);
+		const auto right_types = describe(*select, *lookup.right.from_table, nullptr);
 		// A local struct field reference can take precedence over the correlated qualifier.
 		if (right_types.count(left_alias)) {
 			return false;

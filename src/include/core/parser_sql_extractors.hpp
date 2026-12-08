@@ -69,7 +69,8 @@ bool ExtractCountDistinctAggregate(const string &original_sql, const vector<stri
 bool ExtractFilteredGroupCount(const string &original_sql, const vector<string> &output_names,
                                FilteredGroupCountExtract &out);
 class SelectNode;
-using DescribeLookupSource = std::function<case_insensitive_map_t<LogicalType>(SelectNode &, TableRef &)>;
+using DescribeLookupSource =
+    std::function<case_insensitive_map_t<LogicalType>(SelectNode &, TableRef &, optional_ptr<idx_t>)>;
 bool RewriteProjectedExistsLookups(SelectStatement &statement, const DescribeLookupSource &describe);
 
 // table_columns returns a source table's column names; it resolves bare IN-subquery columns (#206).

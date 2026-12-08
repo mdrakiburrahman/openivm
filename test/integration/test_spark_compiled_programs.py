@@ -479,6 +479,31 @@ PRAGMA refresh('fact_stage'); PRAGMA refresh('dim0');
     print("wide_projected_exists: ok")
 
 
+def run_projected_exists_join_limit(binary: Path, root: Path) -> None:
+    for width, expected_type in ((15, "2"), (16, "3")):
+        database = root / f"projected_exists_join_limit_{width}.db"
+        query = setup_projected_lookup_chain(binary, database, [0] * width)
+        view_type = run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';")
+        if view_type != expected_type:
+            raise AssertionError(f"{width} lookups: expected view type {expected_type}, got {view_type}")
+        run_duckdb(
+            binary,
+            database,
+            "SET openivm_cascade_refresh = 'off'; DELETE FROM f WHERE id = 1; "
+            "INSERT INTO f SELECT 2, k0, k1, k2, k3, k4, k5, k6, k7 FROM f WHERE id = 4; "
+            "PRAGMA refresh('fact_stage'); PRAGMA refresh('mv');",
+        )
+        mismatches = run_duckdb(
+            binary,
+            database,
+            f"SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL ({query}))), "
+            f"(SELECT count(*) FROM (({query}) EXCEPT ALL SELECT * FROM mv));",
+        )
+        if mismatches != "0,0":
+            raise AssertionError(f"{width} lookups: native refresh differs from the query: {mismatches}")
+    print("projected_exists_join_limit: ok")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_spark_compiled_programs.py /path/to/duckdb")
@@ -716,6 +741,7 @@ INSERT INTO f VALUES (4, NULL, NULL), (5, 'b', 'a');
             expected_view_type=2,
         )
         run_wide_projected_exists(binary, root)
+        run_projected_exists_join_limit(binary, root)
         # #242: compiled while only a has pending deltas; b changes afterwards and must still be maintained.
         run_scenario(
             binary,

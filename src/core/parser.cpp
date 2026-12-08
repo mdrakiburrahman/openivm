@@ -61,6 +61,19 @@
 
 namespace duckdb {
 
+// Bound projections can disappear before the delta join is collected. Counting all source branches is an upper
+// bound on the number of contiguous join leaves that can be exposed by that simplification.
+static idx_t ProjectedLookupSourceLeafBound(const LogicalOperator &plan) {
+	if (plan.children.empty()) {
+		return 1;
+	}
+	idx_t leaves = 0;
+	for (const auto &child : plan.children) {
+		leaves += ProjectedLookupSourceLeafBound(*child);
+	}
+	return leaves;
+}
+
 struct MaterializedViewTarget {
 	string catalog_name;
 	string schema_name;
@@ -492,7 +505,8 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 	auto local_view_query = time_travel_pins.Empty() ? original_view_query : select_statement.ToString();
 	bool rewritten_exists = false;
 	if (time_travel_pins.Empty() && Settings::Get<DefaultCollationSetting>(context).empty()) {
-		rewritten_exists = RewriteProjectedExistsLookups(select_statement, [&](SelectNode &scope, TableRef &source) {
+		rewritten_exists = RewriteProjectedExistsLookups(select_statement, [&](SelectNode &scope, TableRef &source,
+		                                                                      optional_ptr<idx_t> leaf_bound) {
 			auto probe = make_uniq<SelectStatement>();
 			probe->node = scope.Copy();
 			auto &select = probe->node->Cast<SelectNode>();
@@ -502,6 +516,10 @@ static ParserExtensionPlanResult PlanCreateMaterializedView(ClientContext &conte
 			select.where_clause.reset();
 			Planner source_planner(context);
 			PlanWithSourceColumns(source_planner, std::move(probe));
+			if (leaf_bound) {
+				InlineCtesIfPresent(context, *source_planner.binder, source_planner.plan);
+				*leaf_bound = ProjectedLookupSourceLeafBound(*source_planner.plan);
+			}
 			case_insensitive_map_t<LogicalType> columns;
 			for (idx_t i = 0; i < source_planner.names.size(); i++) {
 				columns.emplace(source_planner.names[i].GetIdentifierName(), source_planner.types[i]);
