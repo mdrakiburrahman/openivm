@@ -396,15 +396,27 @@ std::optional<DeltaPlanFragment> TryCompileAffectedLookupDelta(DeltaOperatorInpu
 	// Every changed fact names its anchor in the raw delta, even if it was deleted. Dimension changes only name
 	// current facts; any formerly matching fact absent from the current input is already named by its own delta.
 	vector<unique_ptr<LogicalOperator>> arms;
-	arms.push_back(ProjectKey(binder, CompileScanDeltaCopy(input, context, binder, *fact, source_cache).op, anchor));
+	if (!FactsProveSourceUnchanged(compile_facts, *fact->GetTable())) {
+		arms.push_back(ProjectKey(binder, CompileScanDeltaCopy(input, context, binder, *fact, source_cache).op, anchor));
+	}
 	for (idx_t i = 0; i < keys.size(); i++) {
 		auto &key = keys[i];
+		if (FactsProveSourceUnchanged(compile_facts, *key.dimension->GetTable())) {
+			continue;
+		}
 		auto delta = CompileScanDeltaCopy(input, context, binder, *key.dimension, source_cache).op;
 		auto current_fact = renumber_and_rebind_subtree(fact->Copy(context), binder).op;
 		arms.push_back(ProjectKey(binder,
 		                          MatchKey(std::move(current_fact), fact_keys[i], std::move(delta), key.dimension_key,
 		                                   ExpressionType::COMPARE_EQUAL),
 		                          anchor));
+	}
+	if (arms.empty()) {
+		auto types = input.plan->types;
+		types.push_back(input.mul_type);
+		auto empty = EmptyDeltaResult(binder, types);
+		ReplaceJoinOutputBindings(*input.root, *input.plan, input.plan->GetColumnBindings(), empty.op->GetColumnBindings());
+		return empty;
 	}
 	auto affected = AssembleJoinUnionAll(arms, {fact->types[anchor]}, binder);
 	OPENIVM_DEBUG_PRINT("[DeltaJoin] Restricting %zu set lookups to affected fact anchors\n", keys.size());

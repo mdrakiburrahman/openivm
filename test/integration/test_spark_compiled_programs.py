@@ -504,6 +504,50 @@ def run_projected_exists_join_limit(binary: Path, root: Path) -> None:
     print("projected_exists_join_limit: ok")
 
 
+def run_projected_exists_unchanged_sources(binary: Path, root: Path) -> None:
+    database = root / "projected_exists_unchanged_sources.db"
+    query = """
+SELECT f.id,
+       CASE WHEN EXISTS (SELECT 1 FROM d1 WHERE f.k = d1.k) THEN f.k ELSE -1 END AS r1,
+       CASE WHEN EXISTS (SELECT 1 FROM d2 WHERE f.k = d2.k) THEN f.k ELSE -1 END AS r2
+FROM f
+"""
+    run_duckdb(
+        binary,
+        database,
+        f"""
+CREATE TABLE f (id INTEGER, k INTEGER);
+CREATE TABLE d1 (k INTEGER);
+CREATE TABLE d2 (k INTEGER);
+INSERT INTO f VALUES (1, 2), (1, 2), (2, NULL);
+INSERT INTO d1 VALUES (2), (2);
+INSERT INTO d2 VALUES (3), (3);
+CREATE MATERIALIZED VIEW mv AS {query};
+""",
+    )
+    fact, dim1, dim2 = (f"{database.stem}.main.{table}" for table in ("f", "d1", "d2"))
+    for fact_shape, changes_sql in (
+        (UNCHANGED, ""),
+        (GENERAL, "DELETE FROM f WHERE id = 1; UPDATE f SET k = 3 WHERE id = 2; INSERT INTO f VALUES (3, 2), (3, 2);"),
+    ):
+        program = compile_program(binary, database, "mv", "spark", {fact: fact_shape, dim1: UNCHANGED, dim2: UNCHANGED})
+        delta_sql = "\n".join(sql for sql in program if is_delta_statement(sql))
+        if re.search(r"openivm_delta_d[12]`", delta_sql):
+            raise AssertionError("the affected lookup delta must not read proven unchanged dimension deltas")
+        if ("openivm_delta_f`" in delta_sql) != (fact_shape == GENERAL):
+            raise AssertionError(f"unexpected fact delta scan for {fact_shape}")
+        run_duckdb(binary, database, changes_sql + "\n" + "\n".join(spark_to_duckdb(sql) for sql in program))
+        mismatches = run_duckdb(
+            binary,
+            database,
+            f"SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL ({query}))), "
+            f"(SELECT count(*) FROM (({query}) EXCEPT ALL SELECT * FROM mv));",
+        )
+        if mismatches != "0,0":
+            raise AssertionError(f"{fact_shape} fact: compiled refresh differs from the query: {mismatches}")
+    print("projected_exists_unchanged_sources: ok")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_spark_compiled_programs.py /path/to/duckdb")
@@ -742,6 +786,7 @@ INSERT INTO f VALUES (4, NULL, NULL), (5, 'b', 'a');
         )
         run_wide_projected_exists(binary, root)
         run_projected_exists_join_limit(binary, root)
+        run_projected_exists_unchanged_sources(binary, root)
         # #242: compiled while only a has pending deltas; b changes afterwards and must still be maintained.
         run_scenario(
             binary,
