@@ -263,7 +263,7 @@ static DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input, const Re
 
 // A non-linear selection produces a row delta by evaluating it over current and pre-delta base tables.
 DeltaPlanFragment CompileSelectionDiff(DeltaOperatorInput input) {
-	return CompileSelectionDiff(input, nullptr);
+	return CompileSelectionDiff(std::move(input), nullptr);
 }
 
 namespace {
