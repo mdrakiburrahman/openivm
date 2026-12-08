@@ -391,6 +391,76 @@ def run_distinct_repair(binary: Path, database: Path) -> None:
     print("distinct_repair: ok")
 
 
+def setup_projected_lookup_chain(binary: Path, database: Path, keys) -> str:
+    fact_columns = ", ".join(f"k{i} VARCHAR" for i in range(8))
+    fact_rows = [(1, "'a'"), (1, "'a'"), (2, "NULL"), (3, "'z'"), (4, "'-1'")]
+    fact_values = ", ".join(f"({row_id}, {', '.join([key] * 8)})" for row_id, key in fact_rows)
+    setup = f"""
+CREATE TABLE f (id INTEGER, {fact_columns});
+INSERT INTO f VALUES {fact_values};
+CREATE MATERIALIZED VIEW fact_stage AS SELECT * FROM f WHERE id > 0;
+CREATE TABLE aux (id INTEGER, category VARCHAR);
+INSERT INTO aux VALUES (1, 'standard');
+"""
+    markers = []
+    for i, key in enumerate(keys):
+        setup += f"""
+CREATE TABLE dsrc{i} (k VARCHAR, tag INTEGER, id INTEGER);
+INSERT INTO dsrc{i} VALUES ('a', 1, 1), ('a', 2, 1), ('-1', 0, 1), (NULL, 0, 1);
+CREATE MATERIALIZED VIEW dim{i} AS
+  SELECT DISTINCT COALESCE(b.k, '-1') AS primary_key, b.tag, a.category FROM dsrc{i} b LEFT JOIN aux a ON a.id = b.id;
+"""
+        markers.append(
+            f"CASE WHEN EXISTS (SELECT 1 FROM dim{i} d WHERE src.k{key} = d.primary_key) "
+            f"THEN CAST(src.k{key} AS VARCHAR) ELSE CAST('-1' AS VARCHAR) END AS resolved{i}"
+        )
+    query = f"SELECT src.id, {', '.join(markers)} FROM fact_stage src"
+    run_duckdb(binary, database, setup + f"CREATE MATERIALIZED VIEW mv AS {query};")
+    return query
+
+
+def run_wide_projected_exists(binary: Path, root: Path) -> None:
+    database = root / "wide_projected_exists.db"
+    query = setup_projected_lookup_chain(binary, database, [0, 0, 0, 1, 2, 3, 4, 5])
+    if run_duckdb(binary, database, "SELECT type FROM openivm_views WHERE view_sql_name = 'mv';") != "2":
+        raise AssertionError("the wide lookup chain must stay incremental")
+    program = compile_program(binary, database, "mv", "spark", {})
+    for changes in (
+        """
+DELETE FROM dsrc0 WHERE k = 'a' AND tag = 1;
+DELETE FROM dsrc1 WHERE k = 'a';
+INSERT INTO dsrc2 VALUES ('z', 1, 1), ('z', 2, 1);
+PRAGMA refresh('dim0'); PRAGMA refresh('dim1'); PRAGMA refresh('dim2');
+""",
+        """
+UPDATE f SET k0 = 'z', k5 = 'a' WHERE id = 1;
+DELETE FROM f WHERE id = 3;
+INSERT INTO f VALUES (6, NULL, 'a', '-1', 'z', 'a', NULL, 'a', 'z');
+PRAGMA refresh('fact_stage');
+""",
+        """
+DELETE FROM dsrc2 WHERE k = 'z';
+DELETE FROM dsrc0 WHERE k = 'a';
+INSERT INTO dsrc1 VALUES ('z', 5, 1), ('z', 6, 1);
+UPDATE f SET k1 = 'a', k4 = NULL WHERE id = 4;
+INSERT INTO f VALUES (7, 'z', 'a', 'a', 'a', 'a', 'a', 'a', 'a');
+DELETE FROM f WHERE id = 6;
+PRAGMA refresh('fact_stage'); PRAGMA refresh('dim0'); PRAGMA refresh('dim1'); PRAGMA refresh('dim2');
+""",
+    ):
+        run_duckdb(binary, database, "SET openivm_cascade_refresh = 'off';\n" + changes)
+        run_duckdb(binary, database, "\n".join(spark_to_duckdb(sql) for sql in program))
+        mismatches = run_duckdb(
+            binary,
+            database,
+            f"SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL ({query}))), "
+            f"(SELECT count(*) FROM (({query}) EXCEPT ALL SELECT * FROM mv));",
+        )
+        if mismatches != "0,0":
+            raise AssertionError(f"wide_projected_exists: compiled refresh differs from the query: {mismatches}")
+    print("wide_projected_exists: ok")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_spark_compiled_programs.py /path/to/duckdb")
@@ -627,6 +697,7 @@ INSERT INTO f VALUES (4, NULL, NULL), (5, 'b', 'a');
 """,
             expected_view_type=2,
         )
+        run_wide_projected_exists(binary, root)
         # #242: compiled while only a has pending deltas; b changes afterwards and must still be maintained.
         run_scenario(
             binary,
